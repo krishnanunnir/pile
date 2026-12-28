@@ -136,6 +136,8 @@ function printHelp(): void {
 
 Usage:
   pile [options] [prompt...]
+  pile swarm [options] "<task1> | <task2>"
+  pile swarm --list | --board [swarmId]
 
 Options:
   -a, --agent <id>       ACP agent ID or alias (e.g. vibe, claude, codex, gemini, agy, pi)
@@ -155,6 +157,12 @@ Options:
                          Auto-approve agent permission requests
   -v, --version          Print version and exit
   -h, --help             Show this help message
+
+Swarm subcommand:
+  pile swarm --list      List saved swarm boards from ~/.pile/swarms/
+  pile swarm --board [id] Show messages from a swarm board (default: latest)
+  pile swarm [--worktree] [--keep] [--yes] [-a <id>] "<task1> | <task2>"
+                         Run parallel workers on a shared board (supports @name=agent: task)
 `);
 }
 
@@ -439,10 +447,237 @@ async function createConnectedSession(
   }
 }
 
+function splitSwarmPipes(input: string): string[] {
+  const parts: string[] = [];
+  let buf = "";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "\\" && input[i + 1] === "|") {
+      buf += "|";
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      const trimmed = buf.trim();
+      if (trimmed) parts.push(trimmed);
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+async function runSwarmCli(argv: string[]): Promise<number> {
+  let list = false;
+  let showBoard = false;
+  let boardId: string | undefined;
+  let worktree = false;
+  let keepAlive = false;
+  let autoApprove = false;
+  let noSandbox = false;
+  let agentOverride: string | undefined;
+  let cwd = process.cwd();
+  const positional: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      process.stdout.write(`Usage:
+  pile swarm --list
+  pile swarm --board [swarmId]
+  pile swarm [--worktree|-w] [--keep|-k] [--yes|-y] [-a <agent>] [-C <dir>] "<task1> | <task2>"
+`);
+      return 0;
+    } else if (arg === "--list" || arg === "-l") {
+      list = true;
+    } else if (arg === "--board" || arg === "-b") {
+      showBoard = true;
+      const next = argv[i + 1];
+      if (next && !next.startsWith("-") && !next.includes("|")) {
+        boardId = next;
+        i++;
+      }
+    } else if (arg === "--worktree" || arg === "-w") {
+      worktree = true;
+    } else if (arg === "--keep" || arg === "-k") {
+      keepAlive = true;
+    } else if (arg === "--yes" || arg === "-y" || arg === "--auto-approve" || arg === "--yolo") {
+      autoApprove = true;
+    } else if (arg === "--no-sandbox") {
+      noSandbox = true;
+    } else if (arg === "-a" || arg === "--agent") {
+      agentOverride = requireValue(argv, ++i, arg);
+    } else if (arg === "-C" || arg === "--cwd") {
+      cwd = path.resolve(requireValue(argv, ++i, arg));
+    } else if (arg.startsWith("-")) {
+      process.stderr.write(`Unknown swarm flag: ${arg}\n`);
+      return 1;
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const [{ findPileHome, loadPileContext, loadSettings }, { loadTheme }, boardMod] = await Promise.all([
+    import("./env/config.js"),
+    import("./env/theme.js"),
+    import("./swarm/board.js"),
+  ]);
+  const pileHome = findPileHome();
+
+  if (list) {
+    const swarms = boardMod.listSwarms({ pileHome });
+    if (swarms.length === 0) {
+      process.stdout.write("No swarms found.\n");
+      return 0;
+    }
+    for (const s of swarms) {
+      const when = s.updatedAt > 0 ? new Date(s.updatedAt).toISOString().replace("T", " ").slice(0, 19) : "unknown";
+      process.stdout.write(
+        `${s.id}  ${s.messageCount} msgs  ${when}${s.title ? `  ${s.title}` : ""}${s.lastPreview ? `  — ${s.lastPreview}` : ""}\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (showBoard) {
+    const targetId = boardId ?? boardMod.listSwarms({ pileHome, limit: 1 })[0]?.id;
+    if (!targetId) {
+      process.stdout.write("No swarm boards found.\n");
+      return 0;
+    }
+    const board = boardMod.openSwarmBoard(targetId, { pileHome });
+    if (!board) {
+      process.stderr.write(`Swarm board not found: ${targetId}\n`);
+      return 1;
+    }
+    const theme = loadTheme("minimal", pileHome);
+    const cols = process.stdout.isTTY && process.stdout.columns ? process.stdout.columns : 100;
+    const lines = boardMod.formatBoardLines(board.read({ limit: 50 }), theme, cols, {
+      title: `Swarm Board · ${board.swarmId} (${board.getMessageCount()} msgs)`,
+    });
+    process.stdout.write(lines.join("\n") + "\n");
+    return 0;
+  }
+
+  const rawPrompt = positional.join(" ").trim();
+  const parts = splitSwarmPipes(rawPrompt);
+  if (parts.length === 0) {
+    process.stderr.write("Usage: pile swarm [--worktree] [--keep] [--yes] \"<task1> | <task2>\"\n");
+    return 1;
+  }
+
+  const cwdErr = validateCwd(cwd);
+  if (cwdErr) {
+    process.stderr.write(`${cwdErr}\n`);
+    return 1;
+  }
+
+  const { findAgent, pickDefaultAgent, resolveAgents } = await import("./acp/registry.js");
+  const { SwarmManager } = await import("./swarm/manager.js");
+  const agents = resolveAgents();
+  const settings = loadSettings(pileHome);
+  const defaultAgent = agentOverride
+    ? findAgent(agentOverride, agents)
+    : settings.defaultAgent
+      ? findAgent(settings.defaultAgent, agents) ?? pickDefaultAgent(agents)
+      : pickDefaultAgent(agents);
+
+  const specs = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    let workerName = `worker-${i + 1}`;
+    let agent = defaultAgent;
+    let taskPrompt = part;
+    const namedMatch = /^@([\w.-]+)=([\w.-]+):\s*([\s\S]+)$/.exec(part);
+    const prefixMatch = !namedMatch ? /^@([\w.-]+):\s*([\s\S]+)$/.exec(part) : null;
+    if (namedMatch) {
+      workerName = namedMatch[1];
+      agent = findAgent(namedMatch[2], agents);
+      taskPrompt = namedMatch[3].trim();
+    } else if (prefixMatch) {
+      agent = findAgent(prefixMatch[1], agents);
+      taskPrompt = prefixMatch[2].trim();
+    }
+    if (!agent) {
+      process.stderr.write(`Unknown agent for swarm task ${i + 1}.\n`);
+      return 1;
+    }
+    if (!agent.available) {
+      process.stderr.write(`Agent '${agent.id}' unavailable (${agent.launchHint}).\n`);
+      return 1;
+    }
+    specs.push({
+      name: workerName,
+      title: taskPrompt.length > 48 ? `${taskPrompt.slice(0, 47)}…` : taskPrompt,
+      prompt: taskPrompt,
+      agent,
+      cwd,
+      autoApprove,
+      worktree,
+      keepAlive,
+    });
+  }
+
+  const compat = loadPileContext({ cwd });
+  const manager = new SwarmManager();
+  const offBoard = manager.onBoardMessage((msg) => {
+    const target = msg.to.length > 0 ? ` -> ${msg.to.map((t) => `@${t}`).join(" ")}` : "";
+    const firstLine = msg.text.split(/\r?\n/)[0] ?? "";
+    process.stderr.write(`[#${msg.seq} ${msg.kind}] ${msg.from}${target}: ${firstLine}\n`);
+  });
+
+  try {
+    const results = await manager.runSwarm(specs, {
+      sandbox: { cwd, enabled: !noSandbox },
+      systemPromptAppend: compat.systemPromptAppend.trim() || undefined,
+      pileHome,
+      worktree,
+      keepAlive,
+    });
+    const swarmId = manager.getActiveSwarmId();
+    if (swarmId) {
+      process.stdout.write(`swarm ${swarmId} (${results.length} workers)\n`);
+    }
+    let allOk = true;
+    for (const r of results) {
+      const ok = (r.status === "completed" || r.status === "waiting") && !r.error;
+      if (!ok) allOk = false;
+      const wt = r.branch ? ` [${r.branch}]` : "";
+      process.stdout.write(
+        `${ok ? "✓" : "✗"} @${r.name ?? r.id} (${r.agentId})${wt} [${r.status}]${r.error ? `: ${r.error}` : ""}\n`,
+      );
+      if (r.output.trim()) {
+        process.stdout.write(r.output.trim() + "\n");
+      }
+    }
+    return allOk ? 0 : 1;
+  } catch (err) {
+    process.stderr.write(`Swarm failed: ${(err as Error).message}\n`);
+    return 1;
+  } finally {
+    offBoard();
+    await manager.close().catch(() => {});
+  }
+}
+
 async function main(): Promise<void> {
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === "swarm") {
+    try {
+      process.exitCode = await runSwarmCli(rawArgv.slice(1));
+    } catch (err) {
+      process.stderr.write(`${(err as Error).message}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   let opts: CliOptions;
   try {
-    opts = parseArgs(process.argv.slice(2));
+    opts = parseArgs(rawArgv);
   } catch (err) {
     process.stderr.write(`${(err as Error).message}\n`);
     process.exitCode = 1;

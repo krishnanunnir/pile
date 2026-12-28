@@ -12,6 +12,7 @@ import type { FileIndex } from "../src/env/files.js";
 import { PileApp } from "../src/tui/app.js";
 import type {
   AcpEvent,
+  AgentDriver,
   PermissionRequestEvent,
   PileContext,
   ResolvedAgent,
@@ -2237,7 +2238,9 @@ describe("PileApp: UX audit fixes", () => {
 
       await submit(String.raw`/swarm grep foo\|bar | second task`);
       await flushAsync(80);
-      assert.deepEqual(seenPrompts, ["grep foo|bar", "second task"]);
+      assert.equal(seenPrompts.length, 2);
+      assert.ok(seenPrompts[0].endsWith("grep foo|bar"), `got: ${seenPrompts[0]}`);
+      assert.ok(seenPrompts[1].endsWith("second task"), `got: ${seenPrompts[1]}`);
 
       await app.stop();
     } finally {
@@ -2322,6 +2325,116 @@ describe("PileApp: UX audit fixes", () => {
       const view = renderedText(app);
       assert.ok(view.includes("◇ Thought  (Ctrl+O)"), `expected no 0ms in:\n${view}`);
       assert.ok(!view.includes("◇ Thought · 0ms"));
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports first-class /swarm --keep, /board, Alt+S, /msg, and /kill", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-swarm-fc-"));
+    const pileHome = path.join(tmp, ".pile");
+    try {
+      const client = new MockAcpClient();
+      const session = makeSession("s-swarm", tmp);
+      const mockAgent: ResolvedAgent = {
+        id: "mock-agent",
+        name: "Mock Agent",
+        command: "mock",
+        args: [],
+        source: "local",
+        available: true,
+        launchHint: "local",
+      };
+      const compat: PileContext = {
+        ...makeCompat(tmp, ""),
+        pileHome,
+      };
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session,
+        compat,
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [mockAgent],
+        terminal: term,
+        swarmDriverFactory: async (agent) => {
+          const listeners: Array<(ev: AcpEvent) => void> = [];
+          const fake = {
+            emitEvent: () => {},
+            onEvent: (cb: (ev: AcpEvent) => void) => {
+              listeners.push(cb);
+              return () => {};
+            },
+            getCapabilities: () => ({}),
+            supportsSystemPrompt: () => true,
+            getSession: () => undefined,
+            start: async () => ({ protocolVersion: 1, agentCapabilities: {} }),
+            newSession: async ({ cwd }: { cwd: string }) => ({
+              sessionId: `w-${Math.random()}`,
+              cwd,
+              agentId: agent.id,
+              agentName: agent.name,
+              availableModes: [],
+              configOptions: [],
+              availableCommands: [],
+              plan: [],
+              tools: new Map(),
+              busy: false,
+            }),
+            loadSession: async () => {
+              throw new Error("unsupported");
+            },
+            listSessions: async () => [],
+            prompt: async (sessionId: string, text: string) => {
+              for (const cb of listeners) {
+                cb({
+                  type: "agent_chunk",
+                  sessionId,
+                  text: text.includes("from @user") ? "got follow-up" : "initial ready",
+                });
+              }
+              return { stopReason: "end_turn" };
+            },
+            cancel: async () => {},
+            setMode: async () => {},
+            setConfigOption: async () => [],
+            setTitle: async () => {},
+            close: async () => {},
+          };
+          return fake as unknown as AgentDriver;
+        },
+      });
+      void app.start();
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+
+      await submit("/swarm --keep @alpha=mock-agent: do part one | @beta=mock-agent: do part two");
+      await new Promise((r) => setTimeout(r, 80));
+      let view = renderedText(app, 120);
+      assert.ok(view.includes("alpha"), `expected alpha in:\n${view}`);
+      assert.ok(view.includes("beta"), `expected beta in:\n${view}`);
+      assert.ok(view.includes("waiting"), `expected waiting status in:\n${view}`);
+
+      await submit("/msg alpha ping from user");
+      await new Promise((r) => setTimeout(r, 60));
+
+      await submit("/board");
+      view = renderedText(app, 120);
+      assert.ok(view.includes("Swarm Board"), `expected board card in:\n${view}`);
+      assert.ok(view.includes("got follow-up"), `expected follow-up reply in:\n${view}`);
+
+      // Alt+S shortcut opens the board card too
+      term.onInput?.("\x1bs");
+      await new Promise((r) => setTimeout(r, 20));
+      view = renderedText(app, 120);
+      assert.ok(view.includes("msgs"), `expected msgs count in:\n${view}`);
+
+      await submit("/kill alpha");
+      await new Promise((r) => setTimeout(r, 30));
+      view = renderedText(app, 120);
+      assert.ok(view.includes("killed worker @alpha"), `expected kill notice in:\n${view}`);
 
       await app.stop();
     } finally {

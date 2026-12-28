@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { EventEmitter } from "node:events";
 import type {
@@ -739,16 +743,21 @@ describe("SwarmManager", () => {
             });
             return driver1;
           }
-          driver2 = new MockDriver(agent, "sess-c2", {
-            onPrompt: async () => {
-              promptStarted2.resolve();
-              return gate2.promise;
-            },
-            onCancel: async () => {
-              gate2.resolve({ stopReason: "cancelled" });
-            },
+          if (!driver2) {
+            driver2 = new MockDriver(agent, "sess-c2", {
+              onPrompt: async () => {
+                promptStarted2.resolve();
+                return gate2.promise;
+              },
+              onCancel: async () => {
+                gate2.resolve({ stopReason: "cancelled" });
+              },
+            });
+            return driver2;
+          }
+          return new MockDriver(agent, "sess-c3", {
+            onPrompt: async () => ({ stopReason: "cancelled" }),
           });
-          return driver2;
         },
       },
     );
@@ -951,5 +960,178 @@ describe("renderSwarmBar", () => {
     assert.equal(driver.closeCount, 1);
     assert.ok(elapsed < 1000, `close() took too long: ${elapsed}ms`);
     await taskPromise;
+  });
+
+  it("supports keepAlive waiting workers, persistent board + logs, @mention routing with hop cap, and killWorker", async () => {
+    const pileHome = mkdtempSync(path.join(os.tmpdir(), "pile-swarm-live-"));
+    const manager = new SwarmManager();
+    const seenPrompts = new Map<string, string[]>();
+    const bobGotMention = makeDeferred<string>();
+    let bobFollowUps = 0;
+    let aliceFollowUps = 0;
+    const bobFollowUpReply = makeDeferred<void>();
+
+    try {
+      const results = await manager.runSwarm(
+        [
+          { name: "alice", title: "Analyze", prompt: "check api", agent: MOCK_AGENT, cwd: "/tmp" },
+          { name: "bob", title: "Review", prompt: "stand by", agent: MOCK_AGENT, cwd: "/tmp" },
+        ],
+        {
+          pileHome,
+          keepAlive: true,
+          maxHops: 2,
+          sandbox: DEFAULT_SANDBOX,
+          driverFactory: async (agent) =>
+            new MockDriver(agent, `sess-${Math.random()}`, {
+              onPrompt: async (drv, sessionId, text) => {
+                const who = text.includes("you are @alice")
+                  ? "alice"
+                  : text.includes("you are @bob")
+                    ? "bob"
+                    : text.includes("from @alice")
+                      ? "bob"
+                      : text.includes("from @bob")
+                        ? "alice"
+                        : "user-target";
+                const list = seenPrompts.get(who) ?? [];
+                list.push(text);
+                seenPrompts.set(who, list);
+
+                if (text.includes("from @alice")) {
+                  bobFollowUps++;
+                  bobGotMention.resolve(text);
+                  drv.emitEvent({ type: "agent_chunk", sessionId, text: "ack @alice loop-check" });
+                  bobFollowUpReply.resolve();
+                  return { stopReason: "end_turn" };
+                }
+                if (text.includes("from @bob")) {
+                  aliceFollowUps++;
+                  drv.emitEvent({ type: "agent_chunk", sessionId, text: "ping @bob again" });
+                  return { stopReason: "end_turn" };
+                }
+                if (text.includes("from @user")) {
+                  drv.emitEvent({ type: "agent_chunk", sessionId, text: "follow-up received" });
+                  return { stopReason: "end_turn" };
+                }
+                if (who === "alice") {
+                  drv.emitEvent({ type: "agent_chunk", sessionId, text: "found issue, cc @bob" });
+                } else {
+                  drv.emitEvent({ type: "agent_chunk", sessionId, text: "ready" });
+                }
+                return { stopReason: "end_turn" };
+              },
+            }),
+        },
+      );
+
+      assert.equal(results.length, 2);
+      assert.equal(results[0].name, "alice");
+      assert.ok(results[0].status === "waiting" || results[0].status === "running");
+      assert.equal(results[1].name, "bob");
+      assert.ok(results[1].status === "waiting" || results[1].status === "running");
+      assert.equal(manager.hasLive(), true);
+      assert.ok(results[0].logPath && existsSync(results[0].logPath));
+      assert.match(readFileSync(results[0].logPath!, "utf8"), /found issue/);
+
+      // Wait for automatic @mention routing alice -> bob (hop 1) -> alice (hop 2, stops because maxHops=2)
+      const mentionText = await bobGotMention.promise;
+      assert.match(mentionText, /found issue, cc @bob/);
+      await bobFollowUpReply.promise;
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(manager.getWorker("alice")?.status, "waiting");
+      assert.equal(manager.getWorker("bob")?.status, "waiting");
+      assert.equal(bobFollowUps, 1);
+      assert.equal(aliceFollowUps, 1);
+
+      // Direct user follow-up via sendMessage
+      assert.equal(await manager.sendMessage("bob", "final check", { from: "user", hop: 0 }), true);
+      await new Promise((r) => setTimeout(r, 40));
+      const board = manager.getBoard();
+      assert.ok(board);
+      assert.ok(board.getMessageCount() >= 5);
+      assert.ok(board.read({ limit: 50 }).some((m) => m.text.includes("follow-up received")));
+
+      // renderSwarmBar shows [wt], waiting count, and #msgs badge
+      const barLines = renderSwarmBar(
+        [
+          {
+            ...results[0],
+            status: "waiting",
+            worktreePath: "/tmp/wt/alice",
+          },
+        ],
+        makeTheme(),
+        120,
+        0,
+        { boardCount: board.getMessageCount() },
+      );
+      assert.ok(barLines[0].includes("1 waiting"));
+      assert.ok(barLines[0].includes(`#${board.getMessageCount()} msgs`));
+      assert.ok(barLines[1].includes("alice"));
+      assert.ok(barLines[1].includes("[wt]"));
+
+      // killWorker closes waiting worker cleanly
+      assert.equal(await manager.killWorker("alice"), true);
+      assert.equal(manager.getWorker("alice")?.status, "cancelled");
+      assert.equal(await manager.sendMessage("alice", "too late"), false);
+
+      await manager.close();
+      assert.equal(manager.hasLive(), false);
+    } finally {
+      rmSync(pileHome, { recursive: true, force: true });
+    }
+  });
+
+  it("creates isolated git worktrees for --worktree workers and keeps dirty worktrees on close", async () => {
+    const repo = mkdtempSync(path.join(os.tmpdir(), "pile-swarm-wt-repo-"));
+    const pileHome = mkdtempSync(path.join(os.tmpdir(), "pile-swarm-wt-home-"));
+    const manager = new SwarmManager();
+    try {
+      execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "ignore" });
+      writeFileSync(path.join(repo, "file.txt"), "base\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+      const seenCwds: string[] = [];
+      const results = await manager.runSwarm(
+        [
+          { name: "w1", title: "Edit 1", prompt: "edit 1", agent: MOCK_AGENT, cwd: repo },
+          { name: "w2", title: "Edit 2", prompt: "edit 2", agent: MOCK_AGENT, cwd: repo },
+        ],
+        {
+          pileHome,
+          worktree: true,
+          sandbox: { cwd: repo, enabled: true },
+          driverFactory: async (agent, sandbox) => {
+            seenCwds.push(sandbox.cwd);
+            return new MockDriver(agent, `wt-${Math.random()}`, {
+              onPrompt: async () => {
+                writeFileSync(path.join(sandbox.cwd, "file.txt"), `edited by ${path.basename(sandbox.cwd)}\n`, "utf8");
+                return { stopReason: "end_turn" };
+              },
+            });
+          },
+        },
+      );
+
+      assert.equal(results.length, 2);
+      assert.ok(results[0].worktreePath && results[1].worktreePath);
+      assert.notEqual(results[0].worktreePath, results[1].worktreePath);
+      assert.equal(seenCwds.length, 2);
+      assert.notEqual(seenCwds[0], repo);
+      assert.equal(readFileSync(path.join(repo, "file.txt"), "utf8"), "base\n");
+
+      await manager.close();
+      // Dirty worktrees must remain intact on close().
+      assert.equal(existsSync(results[0].worktreePath!), true);
+      assert.equal(existsSync(results[1].worktreePath!), true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(pileHome, { recursive: true, force: true });
+    }
   });
 });

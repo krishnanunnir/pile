@@ -895,4 +895,44 @@ sys.exit(proc.returncode if proc.returncode is not None else 99)
     });
     assert.equal(res.code, 130);
   });
+
+  it("supports pile swarm --list and --board reading persisted swarm boards", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-cli-swarm-"));
+    const pileHome = path.join(tmp, ".pile");
+    try {
+      const swarmDir = path.join(pileHome, "swarms", "20261228-abc123");
+      fs.mkdirSync(swarmDir, { recursive: true });
+      const ts = Date.now();
+      fs.writeFileSync(
+        path.join(swarmDir, "board.jsonl"),
+        [
+          JSON.stringify({ seq: 1, ts, from: "user", to: ["all"], kind: "brief", text: "Kickoff" }),
+          JSON.stringify({ seq: 2, ts: ts + 100, from: "worker-1", to: ["worker-2"], kind: "done", text: "Ready @worker-2" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const listRes = await runCli(["swarm", "--list"], {
+        env: { PILE_HOME: pileHome },
+      });
+      assert.equal(listRes.code, 0);
+      assert.match(listRes.stdout, /20261228-abc123/);
+      assert.match(listRes.stdout, /2 msgs/);
+
+      const boardRes = await runCli(["swarm", "--board"], {
+        env: { PILE_HOME: pileHome },
+      });
+      assert.equal(boardRes.code, 0);
+      assert.match(boardRes.stdout, /Swarm Board · 20261228-abc123/);
+      assert.match(boardRes.stdout, /Ready @worker-2/);
+
+      const helpRes = await runCli(["--help"], {
+        env: { PILE_HOME: pileHome },
+      });
+      assert.equal(helpRes.code, 0);
+      assert.match(helpRes.stdout, /pile swarm --list/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -35,6 +35,7 @@ import {
 import type { FileIndex } from "../env/files.js";
 import { TabTitleController, notifyTurnComplete, sessionEmoji } from "../env/notify.js";
 import { listThemeNames, loadTheme } from "../env/theme.js";
+import { formatBoardLines, listSwarms, openSwarmBoard } from "../swarm/board.js";
 import {
   SwarmManager,
   renderSwarmBar,
@@ -42,6 +43,11 @@ import {
   type SwarmTaskResult,
   type SwarmTaskSpec,
 } from "../swarm/manager.js";
+import {
+  getRepoRoot,
+  getWorktreeStatus,
+  removeWorktree,
+} from "../swarm/worktree.js";
 import type {
   AcpEvent,
   AgentDriver,
@@ -768,7 +774,11 @@ export class PileApp {
       new PlainLinesComponent((width) => {
         const tasks = this.swarm.listTasks();
         if (tasks.length === 0) return [];
-        return renderSwarmBar(tasks, this.theme, width, this.swarmSpinnerFrame);
+        const board = this.swarm.getBoard();
+        return renderSwarmBar(tasks, this.theme, width, this.swarmSpinnerFrame, {
+          swarmId: this.swarm.getActiveSwarmId(),
+          boardCount: board?.getMessageCount(),
+        });
       }),
     );
 
@@ -1677,6 +1687,12 @@ export class PileApp {
       return { consume: true };
     }
 
+    // 6b. Alt+S opens the live swarm message board.
+    if (matchesKey(data, Key.alt("s"))) {
+      this.openBoardView("");
+      return { consume: true };
+    }
+
     // 7. Ctrl+C aborts active shell command, exits while connecting, cancels active turn or subagents, clears draft, or quits on double-press.
     if (matchesKey(data, Key.ctrl("c"))) {
       if (this.activeShellAbort) {
@@ -2576,14 +2592,26 @@ export class PileApp {
       this.appendNotice("no subagent or swarm tasks yet — use /subagent or /swarm", "dim");
       return;
     }
-    const items: DropdownItem[] = tasks.map((t) => ({
-      id: t.id,
-      label: `${t.title}`,
-      description: t.lastLine ?? t.error ?? "",
-      meta: `${t.agentName} · ${t.status}`,
-      active: t.status === "running",
-      keywords: `${t.id} ${t.title} ${t.agentName} ${t.status}`,
-    }));
+    const items: DropdownItem[] = tasks.map((t) => {
+      const displayName = t.name ? `@${t.name}` : t.agentName;
+      const wtTag = t.worktreePath ? " [wt]" : "";
+      return {
+        id: t.id,
+        label: `${displayName}${wtTag} — ${t.title}`,
+        description: t.lastLine ?? t.error ?? (t.branch ? `branch ${t.branch}` : ""),
+        meta: `${t.agentName} · ${t.status}`,
+        active: t.status === "running" || t.status === "waiting",
+        keywords: `${t.id} ${t.name ?? ""} ${t.title} ${t.agentName} ${t.status} ${t.branch ?? ""}`,
+      };
+    });
+    if (this.swarm.getBoard()) {
+      items.push({
+        id: "__open_board__",
+        label: "Open swarm board",
+        description: `View shared messages (${this.swarm.getBoard()!.getMessageCount()})`,
+        meta: "Alt+S",
+      });
+    }
     const hasFinished = tasks.some(
       (t) => t.status === "completed" || t.status === "failed" || t.status === "cancelled",
     );
@@ -2599,6 +2627,10 @@ export class PileApp {
       placeholder: "Filter tasks…",
       items,
       onSelect: (item) => {
+        if (item.id === "__open_board__") {
+          this.openBoardView("");
+          return;
+        }
         if (item.id === "__clear_finished__") {
           this.swarm.clearFinished();
           this.appendNotice("cleared finished subagent tasks", "dim");
@@ -2612,35 +2644,79 @@ export class PileApp {
   }
 
   private openSubagentActions(task: SwarmTaskResult): void {
-    const isActive = task.status === "running" || task.status === "pending";
+    const isActive =
+      task.status === "running" || task.status === "pending" || task.status === "waiting";
+    const handle = task.name ?? task.id;
     const items: DropdownItem[] = [
-      { id: "view", label: "View full output", description: `${task.agentName} · ${task.status}` },
-      { id: "insert", label: "Insert result into editor", description: "Paste output into composer" },
+      {
+        id: "view",
+        label: "View full output",
+        description: task.logPath ? `${task.agentName} · ${task.status} · log saved` : `${task.agentName} · ${task.status}`,
+      },
     ];
+    if (task.status === "waiting" || (task.status === "running" && task.name)) {
+      items.push({
+        id: "msg",
+        label: `Send follow-up to @${handle}`,
+        description: `Prefills /msg ${handle} …`,
+      });
+    }
+    if (task.swarmId) {
+      items.push({ id: "board", label: "View swarm board", description: `Swarm ${task.swarmId}` });
+    }
+    if (task.worktreePath) {
+      items.push({
+        id: "wt-diff",
+        label: "Inspect worktree diff",
+        description: task.branch ?? task.worktreePath,
+      });
+      items.push({
+        id: "wt-remove",
+        label: "Remove worktree",
+        description: "Refuses if uncommitted changes exist",
+      });
+    }
+    items.push({ id: "insert", label: "Insert result into editor", description: "Paste output into composer" });
     if (isActive) {
-      items.push({ id: "cancel", label: "Cancel task", description: "Stop running subagent" });
+      items.push({
+        id: "cancel",
+        label: task.status === "waiting" ? "Kill worker" : "Cancel task",
+        description: task.worktreePath ? "Close worker (keeps dirty worktree)" : "Stop worker cleanly",
+      });
     }
     items.push({ id: "clear", label: "Clear finished tasks", description: "Clean up completed entries" });
     this.openDropdown({
-      title: `Task · ${task.title}`,
+      title: `Worker · ${task.name ? `@${task.name}` : task.title}`,
       searchable: false,
       items,
       onSelect: (action) => {
         if (action.id === "view") {
-          const header = `[${task.status}] ${task.agentName} — ${task.title}`;
+          const header = `[${task.status}] ${task.name ? `@${task.name} · ` : ""}${task.agentName} — ${task.title}`;
           const parts: string[] = [];
+          if (task.branch) parts.push(`branch: ${task.branch}`);
+          if (task.worktreePath) parts.push(`worktree: ${task.worktreePath}`);
+          if (task.logPath) parts.push(`log: ${task.logPath}`);
           if (task.error) parts.push(`error: ${task.error}`);
           if (task.output.trim()) parts.push(task.output.trim());
           const body = parts.length > 0 ? parts.join("\n") : "(no output yet)";
           const style = task.status === "failed" ? "error" : task.error ? "warning" : "dim";
           this.appendNotice(`${header}\n${body}`, style);
+        } else if (action.id === "msg") {
+          this.editor.setText(`/msg ${handle} `);
+          this.tui.requestRender();
+        } else if (action.id === "board") {
+          this.openBoardView(task.swarmId ?? "");
+        } else if (action.id === "wt-diff" && task.worktreePath) {
+          void this.inspectWorkerWorktree(task);
+        } else if (action.id === "wt-remove" && task.worktreePath) {
+          void this.removeWorkerWorktree(task);
         } else if (action.id === "insert") {
           this.editor.setText(task.output.trim() || task.error || "");
           this.tui.requestRender();
         } else if (action.id === "cancel") {
-          void this.swarm.cancel(task.id).then((ok) => {
+          void this.swarm.killWorker(task.id).then((ok) => {
             this.appendNotice(
-              ok ? `cancelled task ${task.id}` : `task ${task.id} already finished`,
+              ok ? `stopped worker ${handle}` : `worker ${handle} already finished`,
               "warning",
             );
           });
@@ -2650,6 +2726,152 @@ export class PileApp {
         }
       },
     });
+  }
+
+  private async inspectWorkerWorktree(task: SwarmTaskResult): Promise<void> {
+    if (!task.worktreePath) return;
+    try {
+      const status = await getWorktreeStatus(task.worktreePath);
+      const bodyParts = [
+        `${this.theme.dim("path")}    ${status.path}`,
+        `${this.theme.dim("branch")}  ${status.branch ?? task.branch ?? "(detached)"}`,
+        `${this.theme.dim("state")}   ${status.dirty ? this.theme.warning(status.summary) : this.theme.success("clean")}`,
+      ];
+      if (status.diffStat) {
+        bodyParts.push("", this.theme.muted(sanitizeTerminalText(status.diffStat, { multiline: true })));
+      }
+      if (status.diffPreview) {
+        bodyParts.push("", sanitizeTerminalText(status.diffPreview, { multiline: true }));
+      }
+      const lines = bodyParts.join("\n").split("\n");
+      this.addTranscriptChild(
+        new PlainLinesComponent((width) =>
+          renderBoxCard(
+            `Worktree · @${task.name ?? task.id}`,
+            status.dirty ? "dirty" : "clean",
+            lines,
+            this.theme,
+            width,
+          ),
+        ),
+      );
+      this.tui.requestRender();
+    } catch (err) {
+      this.appendNotice(
+        `failed to inspect worktree: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    }
+  }
+
+  private async removeWorkerWorktree(task: SwarmTaskResult): Promise<void> {
+    if (!task.worktreePath) return;
+    try {
+      const repoRoot = (await getRepoRoot(this.session.cwd)) ?? this.session.cwd;
+      const result = await removeWorktree({
+        repoRoot,
+        path: task.worktreePath,
+        branch: task.branch,
+      });
+      if (!result.removed) {
+        this.appendNotice(`kept worktree for @${task.name ?? task.id}: ${result.reason}`, "warning");
+        return;
+      }
+      this.appendNotice(
+        `removed worktree for @${task.name ?? task.id}${result.branchDeleted ? " and branch" : ""}`,
+        "success",
+      );
+    } catch (err) {
+      this.appendNotice(
+        `failed to remove worktree: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    }
+  }
+
+  private openBoardView(rawArgs: string): void {
+    const trimmed = rawArgs.trim();
+    let limit = 20;
+    let targetSwarmId: string | undefined;
+    if (trimmed) {
+      if (/^\d+$/.test(trimmed)) {
+        limit = Math.max(1, Math.min(200, Number(trimmed)));
+      } else {
+        targetSwarmId = trimmed;
+      }
+    }
+
+    let board = targetSwarmId
+      ? openSwarmBoard(targetSwarmId, { pileHome: this.compat.pileHome })
+      : this.swarm.getBoard();
+
+    if (!board && !targetSwarmId) {
+      const recent = listSwarms({ pileHome: this.compat.pileHome, limit: 1 })[0];
+      if (recent) {
+        board = openSwarmBoard(recent.id, { pileHome: this.compat.pileHome });
+      }
+    }
+
+    if (!board) {
+      this.appendNotice(
+        targetSwarmId
+          ? `swarm board not found: ${targetSwarmId}`
+          : "no swarm board yet — start one with /swarm [--worktree] [--keep] <task1> | <task2>",
+        "dim",
+      );
+      return;
+    }
+
+    const activeBoard = board;
+    const messages = activeBoard.read({ limit });
+    const title = `Swarm Board · ${activeBoard.swarmId}`;
+    const rightMeta = `${activeBoard.getMessageCount()} msgs`;
+    this.addTranscriptChild(
+      new PlainLinesComponent((width) => {
+        const innerWidth = Math.max(20, Math.min(width, 100) - 4);
+        const body = formatBoardLines(messages, this.theme, innerWidth);
+        return renderBoxCard(title, rightMeta, body, this.theme, width);
+      }),
+    );
+    this.tui.requestRender();
+  }
+
+  private async handleMsgCommand(rawArgs: string): Promise<void> {
+    const trimmed = rawArgs.trim();
+    const match = /^@?(\S+)\s+([\s\S]+)$/.exec(trimmed);
+    if (!match) {
+      this.appendNotice("usage: /msg <worker> <message>", "warning");
+      return;
+    }
+    const target = match[1];
+    const message = match[2].trim();
+    if (!message) {
+      this.appendNotice("usage: /msg <worker> <message>", "warning");
+      return;
+    }
+    const ok = await this.swarm.sendMessage(target, message, { from: "user", hop: 0 });
+    if (!ok) {
+      const worker = this.swarm.getWorker(target);
+      const hint = worker
+        ? ` (status: ${worker.status}; start swarm with --keep for live follow-ups)`
+        : " (use /subagents to list workers)";
+      this.appendNotice(`cannot message @${target}${hint}`, "warning");
+      return;
+    }
+    this.appendNotice(`sent message to @${target}: ${message.slice(0, 100)}`, "dim");
+  }
+
+  private async handleKillCommand(rawArgs: string): Promise<void> {
+    const target = rawArgs.trim().replace(/^@+/, "");
+    if (!target) {
+      this.appendNotice("usage: /kill <worker>", "warning");
+      return;
+    }
+    const ok = await this.swarm.killWorker(target);
+    this.appendNotice(
+      ok ? `killed worker @${target}` : `no live worker named @${target}`,
+      ok ? "warning" : "dim",
+    );
   }
 
   private openCommandPalette(): void {
@@ -2662,8 +2884,9 @@ export class PileApp {
       { id: "config", label: "Config", description: "Edit session config options", group: "Quick Actions" },
       { id: "resume", label: "Resume", description: "Browse and resume saved sessions", group: "Quick Actions" },
       { id: "subagent", label: "Subagent", description: "Spawn an isolated subagent task", group: "Quick Actions" },
-      { id: "swarm", label: "Swarm", description: "Run parallel subagents (| separated)", group: "Quick Actions" },
-      { id: "subagents", label: "Subagents", description: "Inspect/cancel running or finished tasks", group: "Quick Actions" },
+      { id: "swarm", label: "Swarm", description: "Run parallel workers on a shared board", group: "Quick Actions" },
+      { id: "board", label: "Swarm Board", description: "View shared swarm messages", meta: "Alt+S", group: "Quick Actions" },
+      { id: "subagents", label: "Subagents", description: "Inspect, message, diff, or kill workers", group: "Quick Actions" },
       { id: "status", label: "Status", description: "Show session status, context, and cost", group: "Quick Actions" },
       { id: "copy", label: "Copy", description: "Copy last assistant message", group: "Quick Actions" },
       { id: "export", label: "Export", description: "Export transcript as Markdown", group: "Quick Actions" },
@@ -2946,30 +3169,48 @@ export class PileApp {
   private launchSwarm(rawArgs: string): void {
     let rest = rawArgs.trim();
     if (!rest) {
-      this.appendNotice("usage: /swarm [--yes] [@agent:] <task1> | [@agent:] <task2> [| ...]", "warning");
+      this.appendNotice(
+        "usage: /swarm [--worktree] [--keep] [--yes] [@name=agent:|@agent:] <task1> | <task2> [| ...]",
+        "warning",
+      );
       return;
     }
 
     let autoApprove = false;
+    let worktree = false;
+    let keepAlive = false;
     while (true) {
-      const flagMatch = /^(--yes|--auto-approve|--yolo)\s+([\s\S]+)$/.exec(rest);
+      const flagMatch = /^(--yes|--auto-approve|--yolo|--worktree|-w|--keep|-k)\s+([\s\S]+)$/.exec(rest);
       if (!flagMatch) break;
-      autoApprove = true;
+      const flag = flagMatch[1];
+      if (flag === "--worktree" || flag === "-w") worktree = true;
+      else if (flag === "--keep" || flag === "-k") keepAlive = true;
+      else autoApprove = true;
       rest = flagMatch[2].trim();
     }
 
     const parts = splitEscapedPipes(rest);
     if (parts.length === 0) {
-      this.appendNotice("usage: /swarm [--yes] [@agent:] <task1> | [@agent:] <task2> [| ...]", "warning");
+      this.appendNotice(
+        "usage: /swarm [--worktree] [--keep] [--yes] [@name=agent:|@agent:] <task1> | <task2> [| ...]",
+        "warning",
+      );
       return;
     }
 
     const specs: SwarmTaskSpec[] = [];
-    for (const part of parts) {
-      const prefixMatch = /^@([\w.-]+):\s*([\s\S]+)$/.exec(part);
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      let workerName: string | undefined;
       let agentId = this.session.agentId;
       let taskPrompt = part;
-      if (prefixMatch) {
+      const namedMatch = /^@([\w.-]+)=([\w.-]+):\s*([\s\S]+)$/.exec(part);
+      const prefixMatch = !namedMatch ? /^@([\w.-]+):\s*([\s\S]+)$/.exec(part) : null;
+      if (namedMatch) {
+        workerName = namedMatch[1];
+        agentId = namedMatch[2];
+        taskPrompt = namedMatch[3].trim();
+      } else if (prefixMatch) {
         agentId = prefixMatch[1];
         taskPrompt = prefixMatch[2].trim();
       }
@@ -2986,21 +3227,30 @@ export class PileApp {
       }
       const title = taskPrompt.length > 44 ? `${taskPrompt.slice(0, 43)}…` : taskPrompt;
       specs.push({
+        ...(workerName ? { name: workerName } : { name: `worker-${i + 1}` }),
         title,
         prompt: taskPrompt,
         agent: resolved,
         cwd: this.session.cwd,
         autoApprove,
+        worktree,
+        keepAlive,
       });
     }
 
     if (specs.length === 0) {
-      this.appendNotice("usage: /swarm [--yes] [@agent:] <task1> | [@agent:] <task2> [| ...]", "warning");
+      this.appendNotice(
+        "usage: /swarm [--worktree] [--keep] [--yes] [@name=agent:|@agent:] <task1> | <task2> [| ...]",
+        "warning",
+      );
       return;
     }
 
+    const flags: string[] = [autoApprove ? "auto-approve" : "safe mode"];
+    if (worktree) flags.push("worktrees");
+    if (keepAlive) flags.push("live");
     this.appendNotice(
-      `started swarm (${specs.length} task${specs.length === 1 ? "" : "s"}${autoApprove ? ", auto-approve" : ", safe mode"})`,
+      `started swarm (${specs.length} worker${specs.length === 1 ? "" : "s"}, ${flags.join(", ")}) — /board or Alt+S`,
       "dim",
     );
 
@@ -3008,6 +3258,9 @@ export class PileApp {
       .runSwarm(specs, {
         sandbox: { cwd: this.session.cwd, enabled: this.sandboxEnabled },
         systemPromptAppend: this.systemPromptAppend || undefined,
+        pileHome: this.compat.pileHome,
+        worktree,
+        keepAlive,
         driverFactory: this.swarmDriverFactory,
       })
       .then((results) => {
@@ -3015,18 +3268,34 @@ export class PileApp {
         let sawPermError = false;
         let sawError = false;
         const lines = results.map((r) => {
-          const glyph = r.status === "completed" ? (r.error ? "!" : "✓") : r.status === "cancelled" ? "⊘" : "✗";
+          const glyph =
+            r.status === "waiting"
+              ? "◇"
+              : r.status === "completed"
+                ? r.error
+                  ? "!"
+                  : "✓"
+                : r.status === "cancelled"
+                  ? "⊘"
+                  : "✗";
           if (r.error) {
             sawError = true;
             if (/permission|denied/i.test(r.error)) sawPermError = true;
           }
+          const who = r.name ? `@${r.name} (${r.agentName})` : r.agentName;
+          const wtInfo = r.branch ? ` [${r.branch}]` : "";
           const summary = (r.error ?? r.lastLine ?? "").slice(0, 120);
-          return `  ${glyph} ${r.agentName} — ${r.title}${summary ? `: ${summary}` : ""}`;
+          return `  ${glyph} ${who}${wtInfo} — ${r.title}${summary ? `: ${summary}` : ""}`;
         });
-        const okCount = results.filter((r) => r.status === "completed" && !r.error).length;
+        const okCount = results.filter(
+          (r) => (r.status === "completed" || r.status === "waiting") && !r.error,
+        ).length;
         const permHint = sawPermError ? "\n(re-run with --yes to allow tool permissions)" : "";
+        const liveHint = results.some((r) => r.status === "waiting")
+          ? "\nuse /msg <worker> <text> to follow up, /board (Alt+S) for history, or /kill <worker> to stop"
+          : "\nuse /board (Alt+S) to view the shared board";
         this.appendNotice(
-          `swarm finished (${okCount}/${results.length} completed):\n${lines.join("\n")}${permHint}`,
+          `swarm ${keepAlive ? "ready" : "finished"} (${okCount}/${results.length} ${keepAlive ? "ok" : "completed"}):\n${lines.join("\n")}${permHint}${liveHint}`,
           okCount === results.length && !sawError ? "success" : "warning",
         );
       })
@@ -3055,7 +3324,7 @@ export class PileApp {
                 }),
               ]
             : []),
-          "Shortcuts: Ctrl+P palette · Shift+Tab mode · Shift+Enter/Ctrl+J newline · Ctrl+S stash/swap · Ctrl+O details · Ctrl+C cancel/clear/quit · @file attach · !<cmd> shell",
+          "Shortcuts: Ctrl+P palette · Shift+Tab mode · Alt+S board · Shift+Enter/Ctrl+J newline · Ctrl+S stash/swap · Ctrl+O details · Ctrl+C cancel/clear/quit · @file attach · !<cmd> shell",
         ];
         this.appendNotice(lines.join("\n"), "dim");
         return true;
@@ -3381,6 +3650,18 @@ export class PileApp {
 
       case "swarm":
         this.launchSwarm(args);
+        return true;
+
+      case "board":
+        this.openBoardView(args);
+        return true;
+
+      case "msg":
+        await this.handleMsgCommand(args);
+        return true;
+
+      case "kill":
+        await this.handleKillCommand(args);
         return true;
 
       case "subagents":

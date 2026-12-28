@@ -1,4 +1,6 @@
 import { EventEmitter } from "node:events";
+import { appendFileSync, chmodSync, mkdirSync } from "node:fs";
+import path from "node:path";
 import type { PermissionOption } from "@agentclientprotocol/sdk";
 import { createAgentDriver } from "../drivers/index.js";
 import { sanitizeControl, truncateToWidth, visibleWidth } from "../tui/ansi.js";
@@ -12,6 +14,17 @@ import type {
   ThemeFns,
   UsageState,
 } from "../types.js";
+import {
+  generateSwarmId,
+  parseMentions,
+  SwarmBoard,
+  type BoardMessage,
+} from "./board.js";
+import {
+  createWorktree,
+  getRepoRoot,
+  sanitizeWorkerName,
+} from "./worktree.js";
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const TRUNCATION_NOTICE = "\n[output truncated at 256 KiB]";
@@ -21,22 +34,36 @@ const MAX_VISIBLE_ROWS = 6;
 const DEFAULT_CONCURRENCY = 4;
 const MIN_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 8;
+const DEFAULT_MAX_HOPS = 3;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-export type SwarmTaskStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+export type SwarmTaskStatus =
+  | "pending"
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
 export interface SwarmTaskSpec {
   id?: string;
+  name?: string;
+  role?: string;
   title: string;
   prompt: string;
   agent: ResolvedAgent;
   profile?: AgentProfile;
   cwd: string;
   autoApprove?: boolean;
+  keepAlive?: boolean;
+  worktree?: boolean;
 }
 
 export interface SwarmTaskResult {
   id: string;
+  swarmId?: string;
+  name?: string;
+  role?: string;
   title: string;
   agentId: string;
   agentName: string;
@@ -49,12 +76,31 @@ export interface SwarmTaskResult {
   toolCount: number;
   usage?: UsageState;
   lastLine?: string;
+  worktreePath?: string;
+  branch?: string;
+  logPath?: string;
+  sessionId?: string;
+  lastReadSeq?: number;
+  lastPostSeq?: number;
+  unreadCount?: number;
+}
+
+export interface SwarmBarMeta {
+  swarmId?: string;
+  boardCount?: number;
 }
 
 export interface SwarmRunOptions {
   concurrency?: number;
   sandbox: SandboxOptions;
   systemPromptAppend?: string;
+  swarmId?: string;
+  title?: string;
+  pileHome?: string;
+  keepAlive?: boolean;
+  worktree?: boolean;
+  maxHops?: number;
+  board?: SwarmBoard;
   driverFactory?: (
     agent: ResolvedAgent,
     sandbox: SandboxOptions,
@@ -64,23 +110,40 @@ export interface SwarmRunOptions {
 
 const STATUS_ORDER: Record<SwarmTaskStatus, number> = {
   running: 0,
-  failed: 1,
-  pending: 2,
-  completed: 3,
-  cancelled: 4,
+  waiting: 1,
+  failed: 2,
+  pending: 3,
+  completed: 4,
+  cancelled: 5,
 };
+
+interface QueuedMessage {
+  from: string;
+  text: string;
+  hop: number;
+  seq?: number;
+}
 
 interface InternalTaskRecord {
   task: SwarmTaskResult;
   cancelRequested: boolean;
+  keepAlive: boolean;
   driver?: AgentDriver;
   driverClosePromise?: Promise<void>;
+  offEvent?: () => void;
   sessionId?: string;
+  effectiveCwd: string;
+  repoRoot?: string;
+  board?: SwarmBoard;
+  maxHops: number;
   outputBytes: number;
   outputTruncated: boolean;
   tailBuffer: string;
+  currentTurnOutput: string;
   seenToolIds: Set<string>;
   permissionWarnings: string[];
+  inbox: QueuedMessage[];
+  draining: boolean;
   activePromise?: Promise<SwarmTaskResult>;
 }
 
@@ -121,7 +184,7 @@ function extractLastLine(text: string): string | undefined {
   if (!text) return undefined;
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
-    const clean = sanitizeControl(lines[i], { multiline: false }).trim();
+    const clean = sanitizeControl(lines[i], { multiline: false, tabWidth: 1 }).trim();
     if (clean.length > 0) return clean;
   }
   return undefined;
@@ -178,13 +241,68 @@ function formatElapsed(ms: number): string {
 }
 
 function safeSegment(text: string): string {
-  return sanitizeControl(text, { multiline: false }).trim();
+  return sanitizeControl(text, { multiline: false, tabWidth: 1 }).trim();
+}
+
+function appendLogFile(logPath: string | undefined, content: string): void {
+  if (!logPath || !content) return;
+  try {
+    mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    appendFileSync(logPath, content, { encoding: "utf8", mode: 0o600 });
+    try {
+      chmodSync(logPath, 0o600);
+    } catch {
+      // ignore
+    }
+  } catch {
+    // Non-fatal; in-memory output still captured.
+  }
+}
+
+function buildWorkerPrompt(
+  basePrompt: string,
+  opts: {
+    swarmId?: string;
+    workerName: string;
+    role?: string;
+    peers: string[];
+    worktreePath?: string;
+    branch?: string;
+  },
+): string {
+  if (!opts.swarmId) return basePrompt;
+  const peerLine =
+    opts.peers.length > 0
+      ? `Peers on board: ${opts.peers.map((p) => `@${p}`).join(", ")} (or @all).`
+      : "No other peers assigned.";
+  const wtLine = opts.worktreePath
+    ? `Isolated git worktree: ${opts.worktreePath}${opts.branch ? ` (branch ${opts.branch})` : ""}.`
+    : "";
+  const lines = [
+    `[Swarm ${opts.swarmId} · you are @${opts.workerName}${opts.role ? ` (${opts.role})` : ""}]`,
+    peerLine,
+    wtLine,
+    "Your reply is automatically posted to the shared swarm board. Mention a peer with @name (or @all) to notify them.",
+    "",
+    basePrompt,
+  ].filter((l, idx) => l.length > 0 || idx === 4);
+  return lines.join("\n");
+}
+
+function summarizeForBoard(text: string, maxChars = 1200): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars - 1)}…`;
 }
 
 export class SwarmManager extends EventEmitter {
   private readonly records = new Map<string, InternalTaskRecord>();
+  private readonly nameIndex = new Map<string, string>();
   private nextId = 0;
   private closed = false;
+  private activeBoard?: SwarmBoard;
+  private activeSwarmId?: string;
+  private unsubscribeBoard?: () => void;
 
   onUpdate(cb: (tasks: SwarmTaskResult[]) => void): () => void {
     this.on("update", cb);
@@ -193,17 +311,51 @@ export class SwarmManager extends EventEmitter {
     };
   }
 
+  onBoardMessage(cb: (msg: BoardMessage) => void): () => void {
+    this.on("board", cb);
+    return () => {
+      this.off("board", cb);
+    };
+  }
+
+  getBoard(): SwarmBoard | undefined {
+    return this.activeBoard;
+  }
+
+  getActiveSwarmId(): string | undefined {
+    return this.activeSwarmId;
+  }
+
   listTasks(): SwarmTaskResult[] {
     const out: SwarmTaskResult[] = [];
+    const lastSeq = this.activeBoard?.getLastSeq() ?? 0;
     for (const record of this.records.values()) {
-      out.push(cloneTask(record.task));
+      const cloned = cloneTask(record.task);
+      if (record.board && lastSeq > 0) {
+        const readSeq = record.task.lastReadSeq ?? 0;
+        cloned.unreadCount = Math.max(0, lastSeq - readSeq);
+      }
+      out.push(cloned);
     }
     return out;
   }
 
-  getTask(id: string): SwarmTaskResult | undefined {
-    const record = this.records.get(id);
-    return record ? cloneTask(record.task) : undefined;
+  listWorkers(): SwarmTaskResult[] {
+    return this.listTasks();
+  }
+
+  getTask(idOrName: string): SwarmTaskResult | undefined {
+    const record = this.findRecord(idOrName);
+    if (!record) return undefined;
+    const cloned = cloneTask(record.task);
+    if (record.board) {
+      cloned.unreadCount = Math.max(0, record.board.getLastSeq() - (record.task.lastReadSeq ?? 0));
+    }
+    return cloned;
+  }
+
+  getWorker(idOrName: string): SwarmTaskResult | undefined {
+    return this.getTask(idOrName);
   }
 
   hasRunning(): boolean {
@@ -215,19 +367,115 @@ export class SwarmManager extends EventEmitter {
     return false;
   }
 
+  hasLive(): boolean {
+    for (const record of this.records.values()) {
+      if (
+        record.task.status === "running" ||
+        record.task.status === "pending" ||
+        record.task.status === "waiting"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async runSubagent(spec: SwarmTaskSpec, opts: SwarmRunOptions): Promise<SwarmTaskResult> {
-    const record = this.registerTask(spec);
+    const record = this.registerTask(spec, {
+      keepAlive: spec.keepAlive ?? opts.keepAlive ?? false,
+      board: opts.board,
+      swarmId: opts.swarmId ?? opts.board?.swarmId,
+      maxHops: opts.maxHops ?? DEFAULT_MAX_HOPS,
+    });
     if (this.closed) {
       this.markCancelled(record);
       return cloneTask(record.task);
     }
-    return this.executeRecord(record, spec, opts);
+    return this.executeRecord(record, spec, opts, { allWorkerNames: [] });
   }
 
   async runSwarm(specs: SwarmTaskSpec[], opts: SwarmRunOptions): Promise<SwarmTaskResult[]> {
     if (specs.length === 0) return [];
 
-    const records = specs.map((spec) => this.registerTask(spec));
+    const wantsBoard = Boolean(
+      opts.board ||
+        opts.swarmId ||
+        opts.pileHome ||
+        opts.keepAlive ||
+        opts.worktree ||
+        specs.some((s) => s.keepAlive || s.worktree),
+    );
+    const swarmId = wantsBoard
+      ? opts.board?.swarmId ?? opts.swarmId ?? generateSwarmId()
+      : undefined;
+
+    let board = opts.board;
+    if (!board && swarmId) {
+      board = new SwarmBoard(swarmId, {
+        pileHome: opts.pileHome,
+        title: opts.title ?? `${specs.length} worker${specs.length === 1 ? "" : "s"}`,
+        cwd: specs[0]?.cwd ?? opts.sandbox.cwd,
+      });
+    }
+    if (board) {
+      this.attachBoard(board);
+    }
+
+    const usesWorktree = Boolean(opts.worktree || specs.some((s) => s.worktree));
+    let sharedRepoRoot: string | undefined;
+    if (usesWorktree) {
+      sharedRepoRoot = await getRepoRoot(specs[0]?.cwd ?? opts.sandbox.cwd);
+      if (!sharedRepoRoot) {
+        throw new Error("--worktree requires running inside a git repository");
+      }
+    }
+
+    // Assign unique sanitized roster names for all workers in this swarm.
+    const usedNames = new Set<string>();
+    const assignedNames = specs.map((spec, idx) => {
+      const base = sanitizeWorkerName(spec.name ?? `worker-${idx + 1}`);
+      let candidate = base;
+      let suffix = 2;
+      while (usedNames.has(candidate)) {
+        candidate = `${base.slice(0, 20)}-${suffix++}`;
+      }
+      usedNames.add(candidate);
+      return candidate;
+    });
+
+    const maxHops = Math.max(0, Math.floor(opts.maxHops ?? DEFAULT_MAX_HOPS));
+    const records = specs.map((spec, idx) => {
+      const name = assignedNames[idx];
+      const logPath =
+        board !== undefined
+          ? path.join(board.getSwarmDir(), "logs", `${name}.log`)
+          : undefined;
+      return this.registerTask(
+        { ...spec, name },
+        {
+          keepAlive: spec.keepAlive ?? opts.keepAlive ?? false,
+          board,
+          swarmId,
+          logPath,
+          repoRoot: sharedRepoRoot,
+          maxHops,
+        },
+      );
+    });
+
+    if (board) {
+      const rosterSummary = specs
+        .map((s, idx) => `@${assignedNames[idx]} (${s.agent.id}): ${safeSegment(s.title)}`)
+        .join("\n");
+      board.post({
+        from: "user",
+        kind: "brief",
+        to: ["all"],
+        hop: 0,
+        text: `Swarm started with ${specs.length} worker${specs.length === 1 ? "" : "s"}:\n${rosterSummary}`,
+      });
+    }
+
     this.emitUpdate();
 
     if (this.closed) {
@@ -253,12 +501,43 @@ export class SwarmManager extends EventEmitter {
             this.markCancelled(record);
             results[index] = cloneTask(record.task);
           } else {
-            results[index] = await this.executeRecord(record, spec, opts);
+            // Prepare isolated git worktree when requested.
+            const wantWt = Boolean(spec.worktree ?? opts.worktree);
+            if (wantWt && sharedRepoRoot) {
+              try {
+                const wt = await createWorktree({
+                  repoRoot: sharedRepoRoot,
+                  swarmId: swarmId!,
+                  workerName: record.task.name!,
+                  pileHome: opts.pileHome,
+                });
+                record.effectiveCwd = wt.path;
+                record.task.worktreePath = wt.path;
+                record.task.branch = wt.branch;
+                record.repoRoot = sharedRepoRoot;
+              } catch (err) {
+                throw new Error(`Failed to create worktree for ${record.task.name}: ${formatError(err)}`);
+              }
+            }
+
+            const peers = assignedNames.filter((n) => n !== record.task.name);
+            results[index] = await this.executeRecord(record, spec, opts, {
+              allWorkerNames: peers,
+            });
           }
         } catch (err) {
           record.task.status = "failed";
           record.task.error = formatError(err);
           record.task.finishedAt = Date.now();
+          if (record.board) {
+            const msg = record.board.post({
+              from: record.task.name ?? record.task.id,
+              kind: "error",
+              text: record.task.error,
+              hop: 0,
+            });
+            record.task.lastPostSeq = msg.seq;
+          }
           this.emitUpdate();
           results[index] = cloneTask(record.task);
         }
@@ -276,7 +555,14 @@ export class SwarmManager extends EventEmitter {
   async runChain(specs: SwarmTaskSpec[], opts: SwarmRunOptions): Promise<SwarmTaskResult[]> {
     if (specs.length === 0) return [];
 
-    const records = specs.map((spec) => this.registerTask(spec));
+    const records = specs.map((spec) =>
+      this.registerTask(spec, {
+        keepAlive: false,
+        board: opts.board,
+        swarmId: opts.swarmId ?? opts.board?.swarmId,
+        maxHops: opts.maxHops ?? DEFAULT_MAX_HOPS,
+      }),
+    );
     this.emitUpdate();
 
     const results: SwarmTaskResult[] = [];
@@ -301,7 +587,7 @@ export class SwarmManager extends EventEmitter {
       const stepSpec: SwarmTaskSpec =
         substitutedPrompt === spec.prompt ? spec : { ...spec, prompt: substitutedPrompt };
 
-      const result = await this.executeRecord(record, stepSpec, opts);
+      const result = await this.executeRecord(record, stepSpec, opts, { allWorkerNames: [] });
       results.push(result);
       previousOutput = result.output;
 
@@ -316,14 +602,67 @@ export class SwarmManager extends EventEmitter {
     return results;
   }
 
-  async cancel(taskId: string): Promise<boolean> {
-    const record = this.records.get(taskId);
+  /**
+   * Send a follow-up message to a live (`waiting` or `running`) worker.
+   * Posts to the active swarm board when `postToBoard` is not `false`.
+   */
+  async sendMessage(
+    workerNameOrId: string,
+    text: string,
+    opts?: { from?: string; hop?: number; postToBoard?: boolean },
+  ): Promise<boolean> {
+    const record = this.findRecord(workerNameOrId);
+    if (!record || this.closed || record.cancelRequested) return false;
+    if (!record.keepAlive || isTerminalStatus(record.task.status)) return false;
+    const cleanText = text.trim();
+    if (!cleanText) return false;
+
+    const from = opts?.from ?? "user";
+    const hop = Math.max(0, Math.floor(opts?.hop ?? 0));
+    let seq: number | undefined;
+    if (record.board && opts?.postToBoard !== false) {
+      const targetName = record.task.name ?? record.task.id;
+      const posted = record.board.post({
+        from,
+        kind: "msg",
+        to: [targetName],
+        hop,
+        text: cleanText,
+      });
+      seq = posted.seq;
+    }
+
+    record.inbox.push({ from, text: cleanText, hop, seq });
+    if (record.task.status === "waiting" && record.driver && record.sessionId && !record.draining) {
+      void this.drainInbox(record);
+    }
+    return true;
+  }
+
+  async killWorker(workerNameOrId: string): Promise<boolean> {
+    const record = this.findRecord(workerNameOrId);
     if (!record || isTerminalStatus(record.task.status)) {
       return false;
     }
+    record.inbox.length = 0;
+    const wasWaiting = record.task.status === "waiting";
     this.markCancelled(record);
     await this.requestDriverCancel(record);
+    this.unsubscribeRecordEvents(record);
+    if (record.board) {
+      const msg = record.board.post({
+        from: record.task.name ?? record.task.id,
+        kind: "update",
+        text: wasWaiting ? "worker killed while waiting" : "worker killed",
+      });
+      record.task.lastPostSeq = msg.seq;
+    }
+    this.emitUpdate();
     return true;
+  }
+
+  async cancel(taskId: string): Promise<boolean> {
+    return this.killWorker(taskId);
   }
 
   async cancelAll(): Promise<void> {
@@ -332,9 +671,14 @@ export class SwarmManager extends EventEmitter {
 
     for (const record of this.records.values()) {
       if (isTerminalStatus(record.task.status)) continue;
+      record.inbox.length = 0;
       this.markCancelled(record, false);
       changed = true;
-      pendingCancel.push(this.requestDriverCancel(record));
+      pendingCancel.push(
+        this.requestDriverCancel(record).finally(() => {
+          this.unsubscribeRecordEvents(record);
+        }),
+      );
     }
 
     if (changed) {
@@ -350,6 +694,12 @@ export class SwarmManager extends EventEmitter {
     for (const [id, record] of this.records) {
       if (isTerminalStatus(record.task.status)) {
         this.records.delete(id);
+        if (record.task.name) {
+          const key = record.task.name.toLowerCase();
+          if (this.nameIndex.get(key) === id) {
+            this.nameIndex.delete(key);
+          }
+        }
         removed = true;
       }
     }
@@ -360,14 +710,18 @@ export class SwarmManager extends EventEmitter {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.unsubscribeBoard?.();
+    this.unsubscribeBoard = undefined;
     const closePromises: Promise<void>[] = [];
     let changed = false;
 
     for (const record of this.records.values()) {
+      record.inbox.length = 0;
       if (!isTerminalStatus(record.task.status)) {
         this.markCancelled(record, false);
         changed = true;
       }
+      this.unsubscribeRecordEvents(record);
       const driver = record.driver;
       if (driver) {
         if (record.sessionId) {
@@ -398,11 +752,46 @@ export class SwarmManager extends EventEmitter {
     }
   }
 
-  private registerTask(spec: SwarmTaskSpec): InternalTaskRecord {
+  private attachBoard(board: SwarmBoard): void {
+    if (this.activeBoard === board) return;
+    this.unsubscribeBoard?.();
+    this.activeBoard = board;
+    this.activeSwarmId = board.swarmId;
+    this.unsubscribeBoard = board.onMessage((msg) => {
+      if (this.listenerCount("board") > 0) {
+        this.emit("board", msg);
+      }
+      this.emitUpdate();
+    });
+  }
+
+  private findRecord(idOrName: string): InternalTaskRecord | undefined {
+    const direct = this.records.get(idOrName);
+    if (direct) return direct;
+    const clean = idOrName.trim().replace(/^@+/, "").toLowerCase();
+    const mappedId = this.nameIndex.get(clean);
+    return mappedId ? this.records.get(mappedId) : undefined;
+  }
+
+  private registerTask(
+    spec: SwarmTaskSpec,
+    extra: {
+      keepAlive: boolean;
+      board?: SwarmBoard;
+      swarmId?: string;
+      logPath?: string;
+      repoRoot?: string;
+      maxHops: number;
+    },
+  ): InternalTaskRecord {
     const id = spec.id && spec.id.trim().length > 0 ? spec.id.trim() : `swarm-${++this.nextId}`;
+    const name = spec.name ? sanitizeWorkerName(spec.name) : undefined;
     const record: InternalTaskRecord = {
       task: {
         id,
+        ...(extra.swarmId ? { swarmId: extra.swarmId } : {}),
+        ...(name ? { name } : {}),
+        ...(spec.role ? { role: spec.role } : {}),
         title: spec.title,
         agentId: spec.agent.id,
         agentName: spec.agent.name || spec.agent.id,
@@ -410,15 +799,28 @@ export class SwarmManager extends EventEmitter {
         output: "",
         startedAt: Date.now(),
         toolCount: 0,
+        ...(extra.logPath ? { logPath: extra.logPath } : {}),
+        lastReadSeq: extra.board?.getLastSeq() ?? 0,
       },
       cancelRequested: false,
+      keepAlive: extra.keepAlive,
+      effectiveCwd: spec.cwd,
+      repoRoot: extra.repoRoot,
+      board: extra.board,
+      maxHops: extra.maxHops,
       outputBytes: 0,
       outputTruncated: false,
       tailBuffer: "",
+      currentTurnOutput: "",
       seenToolIds: new Set<string>(),
       permissionWarnings: [],
+      inbox: [],
+      draining: false,
     };
     this.records.set(id, record);
+    if (name) {
+      this.nameIndex.set(name.toLowerCase(), id);
+    }
     return record;
   }
 
@@ -434,6 +836,17 @@ export class SwarmManager extends EventEmitter {
       record.task.status = "cancelled";
       record.task.finishedAt = Date.now();
       if (emit) this.emitUpdate();
+    }
+  }
+
+  private unsubscribeRecordEvents(record: InternalTaskRecord): void {
+    if (record.offEvent) {
+      try {
+        record.offEvent();
+      } catch {
+        // ignore unsubscribe errors
+      }
+      record.offEvent = undefined;
     }
   }
 
@@ -462,12 +875,16 @@ export class SwarmManager extends EventEmitter {
     if (record.sessionId) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        let cancelPromise: Promise<void>;
+        try {
+          cancelPromise = Promise.resolve(driver.cancel(record.sessionId));
+        } catch {
+          cancelPromise = Promise.resolve();
+        }
         await Promise.race([
-          Promise.resolve()
-            .then(() => driver.cancel(record.sessionId!))
-            .catch(() => {
-              // Best-effort cancellation; force close below.
-            }),
+          cancelPromise.catch(() => {
+            // Best-effort cancellation; force close below.
+          }),
           new Promise<void>((resolve) => {
             timer = setTimeout(resolve, 250);
             timer.unref?.();
@@ -480,8 +897,13 @@ export class SwarmManager extends EventEmitter {
     await this.closeRecordDriverOnce(record, driver);
   }
 
-  private appendOutput(record: InternalTaskRecord, chunk: string): void {
+  private appendOutput(record: InternalTaskRecord, chunk: string, recordTurn = true): void {
     if (!chunk) return;
+
+    if (recordTurn) {
+      record.currentTurnOutput += chunk;
+    }
+    appendLogFile(record.task.logPath, chunk);
 
     // Maintain a bounded tail buffer for clean ANSI-free lastLine extraction across chunk boundaries.
     record.tailBuffer += chunk;
@@ -512,12 +934,130 @@ export class SwarmManager extends EventEmitter {
     record.outputTruncated = true;
   }
 
+  private routeMentionsFromReply(record: InternalTaskRecord, reply: string, currentHop: number): void {
+    if (!record.board || !reply.trim()) return;
+    const senderName = (record.task.name ?? record.task.id).toLowerCase();
+    const mentions = parseMentions(reply);
+    if (mentions.length === 0) return;
+    if (currentHop >= record.maxHops) return;
+
+    const targets = new Set<string>();
+    for (const token of mentions) {
+      if (token === "all") {
+        for (const peer of this.records.values()) {
+          if (peer === record) continue;
+          if (!peer.keepAlive || isTerminalStatus(peer.task.status) || peer.cancelRequested) continue;
+          targets.add(peer.task.id);
+        }
+        continue;
+      }
+      if (token === senderName) continue;
+      const peer = this.findRecord(token);
+      if (!peer || peer === record) continue;
+      if (!peer.keepAlive || isTerminalStatus(peer.task.status) || peer.cancelRequested) continue;
+      targets.add(peer.task.id);
+    }
+
+    const body = summarizeForBoard(reply, 1000);
+    for (const targetId of targets) {
+      const peer = this.records.get(targetId);
+      if (!peer) continue;
+      peer.inbox.push({
+        from: record.task.name ?? record.task.id,
+        text: body,
+        hop: currentHop + 1,
+        seq: record.task.lastPostSeq,
+      });
+      if (peer.task.status === "waiting" && peer.driver && peer.sessionId && !peer.draining) {
+        void this.drainInbox(peer);
+      }
+    }
+  }
+
+  private async drainInbox(record: InternalTaskRecord): Promise<void> {
+    if (record.draining) return;
+    record.draining = true;
+    try {
+      while (record.inbox.length > 0) {
+        if (this.closed || record.cancelRequested || !record.driver || !record.sessionId) {
+          record.inbox.length = 0;
+          break;
+        }
+        const next = record.inbox.shift()!;
+        record.task.status = "running";
+        record.currentTurnOutput = "";
+        record.task.lastLine = `← @${next.from}: ${safeSegment(next.text).slice(0, 60)}`;
+        if (next.seq !== undefined) {
+          record.task.lastReadSeq = Math.max(record.task.lastReadSeq ?? 0, next.seq);
+        }
+        this.emitUpdate();
+
+        if (record.task.output.length > 0) {
+          this.appendOutput(record, `\n\n[msg from @${next.from}]\n`, false);
+        }
+
+        const promptText = `[Message from @${next.from}]\n${next.text}`;
+        try {
+          const turn = await record.driver.prompt(record.sessionId, promptText);
+          record.task.stopReason = turn.stopReason;
+          if (record.cancelRequested || this.closed || turn.stopReason === "cancelled") {
+            record.task.status = "cancelled";
+            record.task.finishedAt = Date.now();
+            break;
+          }
+          const reply = record.currentTurnOutput.trim();
+          if (record.board) {
+            const posted = record.board.post({
+              from: record.task.name ?? record.task.id,
+              kind: "update",
+              hop: next.hop,
+              text: reply ? summarizeForBoard(reply) : "(no output)",
+            });
+            record.task.lastPostSeq = posted.seq;
+            record.task.lastReadSeq = Math.max(record.task.lastReadSeq ?? 0, posted.seq);
+          }
+          this.routeMentionsFromReply(record, reply, next.hop);
+          record.task.status = "waiting";
+          record.task.lastLine = "waiting for @mention or /msg";
+          this.emitUpdate();
+        } catch (err) {
+          if (record.cancelRequested || this.closed) {
+            record.task.status = "cancelled";
+          } else {
+            record.task.status = "failed";
+            record.task.error = formatError(err);
+            if (record.board) {
+              const posted = record.board.post({
+                from: record.task.name ?? record.task.id,
+                kind: "error",
+                hop: next.hop,
+                text: record.task.error,
+              });
+              record.task.lastPostSeq = posted.seq;
+            }
+          }
+          record.task.finishedAt = Date.now();
+          this.unsubscribeRecordEvents(record);
+          await this.closeRecordDriverOnce(record);
+          this.emitUpdate();
+          break;
+        }
+      }
+    } finally {
+      record.draining = false;
+      if (record.inbox.length > 0 && record.task.status === "waiting" && !this.closed && !record.cancelRequested) {
+        void this.drainInbox(record);
+      }
+    }
+  }
+
   private executeRecord(
     record: InternalTaskRecord,
     spec: SwarmTaskSpec,
     opts: SwarmRunOptions,
+    ctx: { allWorkerNames: string[] },
   ): Promise<SwarmTaskResult> {
-    const promise = this.runRecordLifecycle(record, spec, opts);
+    const promise = this.runRecordLifecycle(record, spec, opts, ctx);
     record.activePromise = promise;
     return promise.finally(() => {
       if (record.activePromise === promise) {
@@ -530,6 +1070,7 @@ export class SwarmManager extends EventEmitter {
     record: InternalTaskRecord,
     spec: SwarmTaskSpec,
     opts: SwarmRunOptions,
+    ctx: { allWorkerNames: string[] },
   ): Promise<SwarmTaskResult> {
     if (record.cancelRequested || this.closed) {
       this.markCancelled(record);
@@ -538,15 +1079,20 @@ export class SwarmManager extends EventEmitter {
 
     record.task.status = "running";
     record.task.startedAt = Date.now();
+    record.currentTurnOutput = "";
     this.emitUpdate();
 
     const factory = opts.driverFactory ?? createAgentDriver;
     const autoApprove = spec.autoApprove === true;
+    const effectiveSandbox: SandboxOptions = {
+      ...opts.sandbox,
+      cwd: record.effectiveCwd,
+    };
     let driver: AgentDriver | undefined;
-    let offEvent: (() => void) | undefined;
+    let parkedAlive = false;
 
     try {
-      driver = await factory(spec.agent, opts.sandbox, { autoApprove });
+      driver = await factory(spec.agent, effectiveSandbox, { autoApprove });
       record.driver = driver;
 
       if (record.cancelRequested || this.closed) {
@@ -554,7 +1100,7 @@ export class SwarmManager extends EventEmitter {
         return cloneTask(record.task);
       }
 
-      offEvent = driver.onEvent((ev) => {
+      record.offEvent = driver.onEvent((ev) => {
         if (ev.type === "permission_request") {
           if (record.sessionId && ev.request.sessionId !== record.sessionId) {
             ev.request.resolve(null);
@@ -622,10 +1168,11 @@ export class SwarmManager extends EventEmitter {
 
       const systemPromptAppend = combineSystemPrompt(opts.systemPromptAppend, spec.profile?.body);
       const session = await driver.newSession({
-        cwd: spec.cwd,
+        cwd: record.effectiveCwd,
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
       });
       record.sessionId = session.sessionId;
+      record.task.sessionId = session.sessionId;
 
       if (record.cancelRequested || this.closed) {
         this.markCancelled(record);
@@ -668,19 +1215,56 @@ export class SwarmManager extends EventEmitter {
         return cloneTask(record.task);
       }
 
-      const turn = await driver.prompt(session.sessionId, spec.prompt);
-      record.task.stopReason = turn.stopReason;
+      const initialPrompt = buildWorkerPrompt(spec.prompt, {
+        swarmId: record.task.swarmId,
+        workerName: record.task.name ?? record.task.id,
+        role: record.task.role,
+        peers: ctx.allWorkerNames,
+        worktreePath: record.task.worktreePath,
+        branch: record.task.branch,
+      });
 
-      if (record.cancelRequested || turn.stopReason === "cancelled") {
-        record.task.status = "cancelled";
-      } else {
-        record.task.status = "completed";
-      }
+      const turn = await driver.prompt(session.sessionId, initialPrompt);
+      record.task.stopReason = turn.stopReason;
 
       if (record.permissionWarnings.length > 0) {
         record.task.error = record.permissionWarnings.join("; ");
       }
-      record.task.finishedAt = Date.now();
+
+      if (record.cancelRequested || this.closed || turn.stopReason === "cancelled") {
+        record.task.status = "cancelled";
+        record.task.finishedAt = Date.now();
+      } else {
+        const reply = record.currentTurnOutput.trim();
+        if (record.board) {
+          const posted = record.board.post({
+            from: record.task.name ?? record.task.id,
+            kind: "done",
+            hop: 0,
+            text: reply
+              ? summarizeForBoard(reply)
+              : record.task.error
+                ? `finished (${record.task.error})`
+                : "completed",
+          });
+          record.task.lastPostSeq = posted.seq;
+          record.task.lastReadSeq = Math.max(record.task.lastReadSeq ?? 0, posted.seq);
+        }
+
+        if (record.keepAlive) {
+          parkedAlive = true;
+          record.task.status = "waiting";
+          record.task.lastLine = "waiting for @mention or /msg";
+          this.routeMentionsFromReply(record, reply, 0);
+          if (record.inbox.length > 0 && !record.draining) {
+            void this.drainInbox(record);
+          }
+        } else {
+          record.task.status = "completed";
+          record.task.finishedAt = Date.now();
+          this.routeMentionsFromReply(record, reply, 0);
+        }
+      }
     } catch (err) {
       if (record.cancelRequested) {
         record.task.status = "cancelled";
@@ -694,21 +1278,26 @@ export class SwarmManager extends EventEmitter {
           record.permissionWarnings.length > 0
             ? `${msg} (${record.permissionWarnings.join("; ")})`
             : msg;
+        if (record.board) {
+          const posted = record.board.post({
+            from: record.task.name ?? record.task.id,
+            kind: "error",
+            hop: 0,
+            text: record.task.error,
+          });
+          record.task.lastPostSeq = posted.seq;
+        }
       }
       record.task.finishedAt = Date.now();
     } finally {
-      if (offEvent) {
-        try {
-          offEvent();
-        } catch {
-          // ignore unsubscribe errors
+      if (!parkedAlive) {
+        this.unsubscribeRecordEvents(record);
+        if (driver) {
+          await this.closeRecordDriverOnce(record, driver);
         }
-      }
-      if (driver) {
-        await this.closeRecordDriverOnce(record, driver);
-      }
-      if (record.driver === driver) {
-        record.driver = undefined;
+        if (record.driver === driver) {
+          record.driver = undefined;
+        }
       }
       this.emitUpdate();
     }
@@ -735,6 +1324,8 @@ function statusGlyph(status: SwarmTaskStatus, theme: ThemeFns, spinnerFrame: num
       const idx = Math.abs(Math.floor(spinnerFrame)) % SPINNER_FRAMES.length;
       return theme.accent(SPINNER_FRAMES[idx]);
     }
+    case "waiting":
+      return theme.accent("◇");
     case "pending":
       return theme.dim("○");
     case "completed":
@@ -751,12 +1342,14 @@ export function renderSwarmBar(
   theme: ThemeFns,
   width: number,
   spinnerFrame = 0,
+  meta?: SwarmBarMeta,
 ): string[] {
   const maxWidth = Number.isFinite(width) ? Math.floor(width) : 0;
   if (tasks.length === 0 || maxWidth <= 0) return [];
 
   let done = 0;
   let running = 0;
+  let waiting = 0;
   let failed = 0;
   let cancelled = 0;
   let pending = 0;
@@ -764,6 +1357,7 @@ export function renderSwarmBar(
   for (const t of tasks) {
     if (t.status === "completed") done++;
     else if (t.status === "running") running++;
+    else if (t.status === "waiting") waiting++;
     else if (t.status === "failed") failed++;
     else if (t.status === "cancelled") cancelled++;
     else if (t.status === "pending") pending++;
@@ -772,9 +1366,13 @@ export function renderSwarmBar(
   const headerParts = [`${theme.accent("◆")} ${theme.bold("swarm")}`];
   headerParts.push(theme.muted(`${done}/${tasks.length} done`));
   if (running > 0) headerParts.push(theme.accent(`${running} running`));
+  if (waiting > 0) headerParts.push(theme.accent(`${waiting} waiting`));
   if (failed > 0) headerParts.push(theme.error(`${failed} failed`));
   if (cancelled > 0) headerParts.push(theme.warning(`${cancelled} cancelled`));
   if (pending > 0) headerParts.push(theme.dim(`${pending} pending`));
+  if (meta?.boardCount && meta.boardCount > 0) {
+    headerParts.push(theme.dim(`#${meta.boardCount} msgs`));
+  }
 
   const lines: string[] = [truncateToWidth(headerParts.join(theme.dim(" · ")), maxWidth)];
 
@@ -784,7 +1382,8 @@ export function renderSwarmBar(
 
   for (const task of visible) {
     const glyph = statusGlyph(task.status, theme, spinnerFrame);
-    const agent = safeSegment(task.agentName || task.agentId);
+    const workerLabel = safeSegment(task.name || task.agentName || task.agentId);
+    const wtBadge = task.worktreePath ? theme.dim(" [wt]") : "";
     const title = safeSegment(task.title);
     const elapsed =
       task.status === "pending"
@@ -798,15 +1397,15 @@ export function renderSwarmBar(
     const suffix = theme.dim(suffixPlain);
     const suffixW = visibleWidth(suffix);
 
-    const leadPlain = ` ${agent}  `;
-    const leadW = visibleWidth(glyph) + visibleWidth(leadPlain);
+    const leadPlain = ` ${workerLabel}`;
+    const leadW = visibleWidth(glyph) + visibleWidth(leadPlain) + visibleWidth(wtBadge) + 2;
     const titleBudget = maxWidth - leadW - suffixW;
 
     let row: string;
     if (titleBudget >= 6) {
       let bodyText = title;
       let extraStyled = "";
-      if (task.status === "running" && task.lastLine) {
+      if ((task.status === "running" || task.status === "waiting") && task.lastLine) {
         const lastClean = safeSegment(task.lastLine);
         const spare = titleBudget - visibleWidth(title);
         if (lastClean && spare >= 12) {
@@ -815,7 +1414,10 @@ export function renderSwarmBar(
         } else {
           bodyText = truncateToWidth(title, titleBudget);
         }
-      } else if (task.error && (task.status === "failed" || task.status === "completed" || task.status === "cancelled")) {
+      } else if (
+        task.error &&
+        (task.status === "failed" || task.status === "completed" || task.status === "cancelled")
+      ) {
         const errClean = safeSegment(task.error);
         const spare = titleBudget - visibleWidth(title);
         if (errClean && spare >= 12) {
@@ -830,12 +1432,18 @@ export function renderSwarmBar(
       } else {
         bodyText = truncateToWidth(title, titleBudget);
       }
-      const titleStyled = task.status === "running" ? theme.text(bodyText) : theme.muted(bodyText);
-      row = `${glyph} ${theme.bold(agent)}  ${titleStyled}${extraStyled}${suffix}`;
+      const titleStyled =
+        task.status === "running" || task.status === "waiting"
+          ? theme.text(bodyText)
+          : theme.muted(bodyText);
+      row = `${glyph} ${theme.bold(workerLabel)}${wtBadge}  ${titleStyled}${extraStyled}${suffix}`;
     } else if (maxWidth - visibleWidth(glyph) - 1 - suffixW >= 6) {
       const compactTitleBudget = maxWidth - visibleWidth(glyph) - 1 - suffixW;
       const shownTitle = truncateToWidth(title, compactTitleBudget);
-      const titleStyled = task.status === "running" ? theme.text(shownTitle) : theme.muted(shownTitle);
+      const titleStyled =
+        task.status === "running" || task.status === "waiting"
+          ? theme.text(shownTitle)
+          : theme.muted(shownTitle);
       row = `${glyph} ${titleStyled}${suffix}`;
     } else {
       row = `${glyph} ${theme.muted(title)} ${theme.dim(elapsed)}`;
