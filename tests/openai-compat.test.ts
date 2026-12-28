@@ -728,4 +728,102 @@ describe("OpenAiCompatClient", () => {
     assert.equal(res.stopReason, "end_turn");
     await client.close();
   });
+
+  it("returns stopReason error on SSE error event, accepts delta.reasoning, repairs minor tool JSON glitches, labels allow_always per tool, formats org/model names with default marker, and enriches network errors", async () => {
+    const secret = "sk-net-secret-777";
+    server = await startMockServer((_req, res, idx) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (idx === 0) {
+        // delta.reasoning + tool_call with trailing comma and raw newline inside JSON string
+        res.write(sseLine({ choices: [{ delta: { reasoning: "Using reasoning field." } }] }));
+        res.write(
+          sseLine({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_rep",
+                      function: {
+                        name: "write_file",
+                        arguments: '{"path":"repaired.txt","content":"line1\nline2",}',
+                      },
+                    },
+                  ],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          }),
+        );
+      } else if (idx === 1) {
+        res.write(sseLine({ choices: [{ delta: { content: "Repaired ok." }, finish_reason: "stop" }] }));
+      } else {
+        // SSE error event followed by [DONE] MUST return stopReason "error"
+        res.write(sseLine({ error: { message: "Upstream overloaded" } }));
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+
+    const client = new OpenAiCompatClient(
+      makeAgent(server.baseUrl, {
+        PILE_PROVIDER_MODEL: "anthropic/claude-sonnet-4",
+        PILE_PROVIDER_MODELS: JSON.stringify(["anthropic/claude-sonnet-4", "openai/gpt-4.1"]),
+      }),
+      sandbox,
+      { extraEnv: { MOCK_PILE_API_KEY: secret } },
+    );
+    const events: AcpEvent[] = [];
+    let allowAlwaysLabel = "";
+    client.onEvent((ev) => {
+      events.push(ev);
+      if (ev.type === "permission_request") {
+        allowAlwaysLabel =
+          ev.request.options.find((o) => o.optionId === "allow_always")?.name ?? "";
+        ev.request.resolve("allow_once");
+      }
+    });
+
+    const session = await client.newSession({ cwd: tmpDir });
+    const modelOpt = session.configOptions.find((o) => o.id === "model");
+    assert.ok(modelOpt && modelOpt.type === "select");
+    const opts = modelOpt.options as Array<{ value: string; name: string; description?: string }>;
+    assert.equal(opts[0].value, "anthropic/claude-sonnet-4");
+    assert.equal(opts[0].name, "claude-sonnet-4");
+    assert.match(opts[0].description ?? "", /default/i);
+    assert.match(opts[0].description ?? "", /anthropic\/claude-sonnet-4/);
+
+    const r1 = await client.prompt(session.sessionId, "write repaired");
+    assert.equal(r1.stopReason, "end_turn");
+    assert.equal(fs.readFileSync(path.join(tmpDir, "repaired.txt"), "utf8"), "line1\nline2");
+    assert.equal(allowAlwaysLabel, "Allow all write_file this session");
+    assert.ok(events.some((e) => e.type === "thought_chunk" && e.text === "Using reasoning field."));
+
+    const r2 = await client.prompt(session.sessionId, "trigger sse error");
+    assert.equal(r2.stopReason, "error");
+    assert.ok(events.some((e) => e.type === "notice" && e.title === "Stream error"));
+    await client.close();
+
+    // Network error includes sanitized endpoint + providers.json hint (never leaking query/key)
+    const deadPort = server.baseUrl.replace(/:\d+/, ":1").replace("/v1", "/v1?token=leak");
+    const deadClient = new OpenAiCompatClient(
+      makeAgent(`http://user:pass@127.0.0.1:1/v1?api_key=${secret}`),
+      sandbox,
+      { extraEnv: { MOCK_PILE_API_KEY: secret } },
+    );
+    assert.ok(deadPort);
+    const netEvents: AcpEvent[] = [];
+    deadClient.onEvent((ev) => netEvents.push(ev));
+    const ds = await deadClient.newSession({ cwd: tmpDir });
+    const rNet = await deadClient.prompt(ds.sessionId, "ping");
+    assert.equal(rNet.stopReason, "error");
+    const netNotice = netEvents.find((e) => e.type === "notice");
+    assert.ok(netNotice && netNotice.type === "notice");
+    assert.match(netNotice.description ?? "", /providers\.json/);
+    assert.ok(!(netNotice.description ?? "").includes(secret));
+    assert.ok(!(netNotice.description ?? "").includes("user:pass"));
+    await deadClient.close();
+  });
 });

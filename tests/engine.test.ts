@@ -368,7 +368,7 @@ describe("TuiMainScreen diff renderer", () => {
     }
     assert.ok(!scrollbackDiff.includes("row-0-UPDATED"), "must not overwrite visible viewport with scrollback row");
 
-    // Forced full clear / resize also clamps CUU to rows - 1
+    // Forced full clear / resize also clamps CUU to rows - 1 and writes only visible tail
     term.resetWrites();
     term.columns = 60;
     term.onResize?.();
@@ -378,8 +378,65 @@ describe("TuiMainScreen diff renderer", () => {
     for (const m of resizeDiff.matchAll(/\x1b\[(\d+)A/g)) {
       assert.ok(Number(m[1]) <= 4, `CUU on resize exceeded viewport height (rows=5): ${m[0]}`);
     }
+    assert.ok(!resizeDiff.includes("row-0-UPDATED"), "resize must not re-emit scrollback rows");
+    assert.ok(resizeDiff.includes("row-3"));
+    assert.ok(resizeDiff.includes("row-7"));
+
+    // Height change also repaints only visible tail
+    term.resetWrites();
+    term.rows = 3;
+    tui.requestRender();
+    await wait(30);
+    const hDiff = term.joined();
+    assert.ok(hDiff.includes("\x1b[J"));
+    assert.ok(!hDiff.includes("row-4"));
+    assert.ok(hDiff.includes("row-5"));
+    assert.ok(hDiff.includes("row-7"));
 
     tui.stop();
+  });
+
+  it("keeps newly appended visible rows when scrollback also changes", async () => {
+    const term = new StubTerminal();
+    term.rows = 4;
+    const tui = new TuiMainScreen(term);
+    const initial = Array.from({ length: 8 }, (_, i) => `line-${i}`);
+    const body = new StaticLines(initial);
+    tui.addChild(body);
+    tui.start();
+
+    // Mutate scrollback line-0 AND append line-8, line-9
+    term.resetWrites();
+    body.lines = ["line-0-edited", ...initial.slice(1), "line-8", "line-9"];
+    tui.requestRender();
+    await wait(30);
+
+    const diff = term.joined();
+    assert.ok(!diff.includes("line-0-edited"), "scrollback edit must not overwrite viewport");
+    assert.ok(diff.includes("line-8"), "newly appended line-8 must be written");
+    assert.ok(diff.includes("line-9"), "newly appended line-9 must be written");
+
+    tui.stop();
+  });
+
+  it("caches per-line clamp checks across repeated 5000-line renders", () => {
+    const term = new StubTerminal();
+    term.columns = 40;
+    const tui = new TuiMainScreen(term);
+    const bigLines = Array.from({ length: 5000 }, (_, i) =>
+      i % 100 === 0 ? `long-${i}-${"x".repeat(50)}` : `line-${i}`,
+    );
+    tui.addChild(new StaticLines(bigLines));
+
+    const first = tui.render(40);
+    const second = tui.render(40);
+    assert.equal(first.length, 5000);
+    assert.equal(second.length, 5000);
+    assert.equal(first[0].length, 40);
+    assert.deepEqual(second, first);
+
+    const narrower = tui.render(20);
+    assert.equal(narrower[0].length, 20);
   });
 });
 
@@ -468,6 +525,51 @@ describe("ProcessTerminal", () => {
       // stop() is idempotent
       term.stop();
       term.stop();
+    }
+  });
+
+  it("resets OSC 0 title on TTY teardown and pauses stdin in stop()", () => {
+    const origInTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    const origOutTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    const origSetRawMode = process.stdin.setRawMode;
+    const origPause = process.stdin.pause;
+    const origResume = process.stdin.resume;
+    const origWrite = process.stdout.write;
+
+    let paused = false;
+    const writes: string[] = [];
+
+    try {
+      Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+      Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+      process.stdin.setRawMode = (() => process.stdin) as typeof process.stdin.setRawMode;
+      process.stdin.resume = (() => process.stdin) as typeof process.stdin.resume;
+      process.stdin.pause = (() => {
+        paused = true;
+        return process.stdin;
+      }) as typeof process.stdin.pause;
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        writes.push(String(chunk));
+        return true;
+      }) as typeof process.stdout.write;
+
+      const term = new ProcessTerminal();
+      term.start(() => {}, () => {});
+      term.setTitle("Pile Busy");
+      term.stop();
+
+      assert.equal(paused, true, "stop() must pause stdin");
+      assert.ok(
+        writes.some((w) => w.includes("\x1b]0;\x07")),
+        "restoreTerminal() must emit OSC 0 title reset",
+      );
+    } finally {
+      if (origInTTY) Object.defineProperty(process.stdin, "isTTY", origInTTY);
+      if (origOutTTY) Object.defineProperty(process.stdout, "isTTY", origOutTTY);
+      process.stdin.setRawMode = origSetRawMode;
+      process.stdin.pause = origPause;
+      process.stdin.resume = origResume;
+      process.stdout.write = origWrite;
     }
   });
 });

@@ -528,3 +528,179 @@ describe("Editor width guarantee", () => {
     }
   });
 });
+
+describe("Editor UX & security fixes", () => {
+  it("sanitizes raw escape sequences inside setText()", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    editor.setText("safe\x1b]52;c;ZXZpbA==\x07\x1b[2J text");
+    assert.equal(editor.getText(), "safe text");
+    assert.ok(!editor.getText().includes("\x1b"));
+  });
+
+  it("preserves draft paste spans across history recall and edits until submit", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    const submitted: string[] = [];
+    editor.onSubmit = (t) => submitted.push(t);
+
+    editor.addToHistory("old prompt");
+    const big = "L1\nL2\nL3\nL4\nL5";
+    editor.handlePaste(big);
+    editor.handleInput(" note");
+
+    // Recall history
+    editor.handleInput("\x1b[A");
+    assert.equal(editor.getText(), "old prompt");
+
+    // Edit recalled entry — draft must stay intact
+    editor.handleInput(" edited");
+    assert.equal(editor.getText(), "old prompt edited");
+
+    // Move Down back to draft -> restores draft text AND paste span expansion
+    editor.handleInput("\x1b[B");
+    assert.equal(editor.getText(), "[Pasted #1 · +5 lines] note");
+    assert.equal(editor.getExpandedText(), `${big} note`);
+
+    // Submitting clears saved draft
+    editor.handleInput("\r");
+    assert.equal(submitted[0], `${big} note`);
+  });
+
+  it("moves Up/Down across wrapped visual rows and uses display column for tabs", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    editor.addToHistory("history-entry");
+
+    // Single logical line that wraps into 3 visual rows at width=12 (contentWidth=10)
+    editor.setText("aaaaaaaaaabbbbbbbbbbccc");
+    editor.render(12);
+
+    // Up moves within wrapped visual rows instead of recalling history
+    editor.handleInput("\x1b[A");
+    assert.equal(editor.getText(), "aaaaaaaaaabbbbbbbbbbccc");
+    editor.handleInput("\x1b[A");
+    assert.equal(editor.getText(), "aaaaaaaaaabbbbbbbbbbccc");
+    // Now on top visual row -> Up recalls history
+    editor.handleInput("\x1b[A");
+    assert.equal(editor.getText(), "history-entry");
+
+    // Display column preferredCol with tabs (tab = 4)
+    editor.setText("12345678\n\tx");
+    editor.render(40);
+    // Cursor is at end of "\tx" (display col 5). Move Up -> col 5 on "12345678"
+    editor.handleInput("\x1b[A");
+    editor.handleInput("|");
+    assert.equal(editor.getText(), "12345|678\n\tx");
+  });
+
+  it("caps tall input with scroll window and ↑/↓ more indicators", () => {
+    const tui = {
+      terminal: { rows: 20, columns: 60 },
+      requestRender() {},
+    } as unknown as TUI;
+    const editor = new Editor(tui, makeTheme());
+    // maxInputRows = max(5, floor(20 * 0.3)) = 6
+    editor.setText(Array.from({ length: 12 }, (_, i) => `row-${i}`).join("\n"));
+    const lines = editor.render(60).map(stripTerminalSequences);
+    // top border + at most 6 body rows + bottom border = 8
+    assert.ok(lines.length <= 8, `expected <= 8 lines, got ${lines.length}`);
+    assert.ok(lines.some((l) => /↑ \d+ more/.test(l)));
+    assert.ok(lines.some((l) => l.includes("row-11")));
+
+    // Move cursor to top -> should show ↓ N more
+    for (let i = 0; i < 12; i++) editor.handleInput("\x1b[A");
+    const topLines = editor.render(60).map(stripTerminalSequences);
+    assert.ok(topLines.some((l) => l.includes("row-0")));
+    assert.ok(topLines.some((l) => /↓ \d+ more/.test(l)));
+  });
+
+  it("swaps current draft with stash on Ctrl+S and exposes hasStash()", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+
+    assert.equal(editor.hasStash(), false);
+    editor.setText("draft-A");
+    editor.handleInput("\x13"); // stash A
+    assert.equal(editor.hasStash(), true);
+    assert.equal(editor.getText(), "");
+    assert.ok(editor.render(40).map(stripTerminalSequences).at(-1)?.includes("stashed"));
+
+    editor.setText("draft-B");
+    editor.handleInput("\x13"); // swap B <-> A
+    assert.equal(editor.hasStash(), true);
+    assert.equal(editor.getText(), "draft-A");
+
+    editor.handleInput("\x13"); // swap A <-> B
+    assert.equal(editor.getText(), "draft-B");
+  });
+
+  it("supports undo via Ctrl+_", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+
+    editor.handleInput("hello");
+    editor.handleInput(" world");
+    assert.equal(editor.getText(), "hello world");
+
+    editor.handleInput("\x1f"); // Ctrl+_
+    assert.equal(editor.getText(), "hello");
+    editor.handleInput("\x1f"); // Ctrl+_
+    assert.equal(editor.getText(), "");
+  });
+
+  it("resets autocomplete index on prefix change and checks substring for @ on Enter", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    const submitted: string[] = [];
+    editor.onSubmit = (t) => submitted.push(t);
+
+    editor.setAutocompleteProvider({
+      getSuggestions(lines, cursorLine, cursorCol) {
+        const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
+        const m = /(?:^|\s)(@[^\s]*)$/.exec(before);
+        if (!m) return null;
+        if (m[1] === "@a") {
+          return {
+            prefix: "@a",
+            items: [
+              { value: "@src/alpha.ts", label: "src/alpha.ts" },
+              { value: "@src/about.ts", label: "src/about.ts" },
+            ],
+          };
+        }
+        return {
+          prefix: m[1],
+          items: [
+            { value: "@src/my_weird_word.ts", label: "src/my_weird_word.ts" },
+            { value: "@src/other.ts", label: "src/other.ts" },
+          ],
+        };
+      },
+      applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+        const next = [...lines];
+        const line = next[cursorLine] ?? "";
+        const start = Math.max(0, cursorCol - prefix.length);
+        next[cursorLine] = `${line.slice(0, start)}${item.value}${line.slice(cursorCol)}`;
+        return { lines: next, cursorLine, cursorCol: start + item.value.length };
+      },
+    });
+
+    // Move selection to index 1 on @a, then change prefix -> resets to index 0
+    editor.handleInput("@a");
+    editor.handleInput("\x1b[B"); // select index 1
+    editor.handleInput("z"); // prefix becomes @az -> resets to index 0
+    const rendered = editor.render(80).map(stripTerminalSequences);
+    assert.ok(rendered.some((l) => l.includes("▸ src/my_weird_word.ts")));
+
+    // Enter on non-substring fuzzy @match dismisses popup and submits
+    editor.handleInput("\r");
+    assert.deepEqual(submitted, ["@az"]);
+    assert.equal(editor.getText(), "");
+
+    // Tab still accepts full fuzzy match
+    editor.handleInput("@mww");
+    editor.handleInput("\t");
+    assert.equal(editor.getText(), "@src/my_weird_word.ts");
+  });
+});

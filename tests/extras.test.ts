@@ -9,6 +9,7 @@ import {
   copyToClipboard,
   exportTranscriptMarkdown,
   loadPromptHistory,
+  redactSecrets,
   runShellCommand,
 } from "../src/env/extras.js";
 
@@ -63,6 +64,11 @@ describe("saveSettings / loadSettings", () => {
 
       saveSettings({ defaultModel: undefined, theme: "   " }, home);
       assert.deepEqual(loadSettings(home), { defaultAgent: "claude-acp" });
+
+      // Refuses to overwrite malformed existing settings.json.
+      fs.writeFileSync(settingsPath, "{broken json", "utf8");
+      assert.throws(() => saveSettings({ theme: "minimal" }, home), /malformed/i);
+      assert.equal(fs.readFileSync(settingsPath, "utf8"), "{broken json");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -113,6 +119,38 @@ describe("prompt history", () => {
       assert.equal(loaded[0].includes("\uFFFD"), false);
       assert.ok(loaded[0].startsWith("🚀"));
       assert.ok(loaded[0].endsWith("🚀"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts secrets in redactSecrets and appendPromptHistory", () => {
+    const dir = makeTempDir();
+    try {
+      const sample = [
+        "openai=sk-1234567890abcdef",
+        "gh=ghp_1234567890abcdef",
+        "gho=gho_1234567890abcdef",
+        "aws=AKIAIOSFODNN7EXAMPLE",
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload",
+        "password=supersecret",
+        "token=mysecrettoken",
+        "api_key=mysecretapikey",
+      ].join(" ");
+      const redacted = redactSecrets(sample);
+      assert.ok(!redacted.includes("sk-1234567890abcdef"));
+      assert.ok(!redacted.includes("ghp_1234567890abcdef"));
+      assert.ok(!redacted.includes("gho_1234567890abcdef"));
+      assert.ok(!redacted.includes("AKIAIOSFODNN7EXAMPLE"));
+      assert.ok(!redacted.includes("eyJhbGciOiJIUzI1NiJ9"));
+      assert.ok(!redacted.includes("supersecret"));
+      assert.ok(!redacted.includes("mysecrettoken"));
+      assert.ok(!redacted.includes("mysecretapikey"));
+      assert.ok(redacted.includes("[REDACTED]"));
+
+      appendPromptHistory("use key sk-abcdefgh12345678 please", dir);
+      const loaded = loadPromptHistory(dir);
+      assert.deepEqual(loaded, ["use key [REDACTED] please"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -194,6 +232,7 @@ describe("exportTranscriptMarkdown", () => {
         entries: [
           { role: "user", text: "Check the logs" },
           { role: "tool", text: "```sh\necho hi\n```" },
+          { role: "tool", text: "run: echo hi", detail: "```sh\necho hi\n```", fence: "sh" },
           { role: "assistant", text: "Everything looks healthy." },
           { role: "note", text: "Line one\nLine two" },
         ],
@@ -208,6 +247,7 @@ describe("exportTranscriptMarkdown", () => {
       assert.match(md, /- \*\*Model:\*\* gpt-4\.1/);
       assert.match(md, /## User\n\nCheck the logs/);
       assert.match(md, /## Tool\n\n````\n```sh\necho hi\n```\n````/);
+      assert.match(md, /## Tool\n\nrun: echo hi\n\n````sh\n```sh\necho hi\n```\n````/);
       assert.match(md, /## Assistant\n\nEverything looks healthy\./);
       assert.match(md, /> \*\*Note\*\*\n>\n> Line one\n> Line two/);
     } finally {
@@ -381,6 +421,23 @@ describe("runShellCommand", () => {
       const res = await promise;
       assert.equal(res.aborted, true);
       assert.equal(res.timedOut, false);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks interactive commands and omits binary output", async () => {
+    const cwd = makeTempDir();
+    try {
+      for (const cmd of ["vim", "nvim src/app.ts", "less README.md", "top", "htop", "nano", "emacs", "man git", "ssh user@host"]) {
+        const res = await runShellCommand(cmd, { cwd });
+        assert.equal(res.exitCode, 1, `expected ${cmd} to be rejected`);
+        assert.match(res.stderr, /non-interactive/i);
+      }
+
+      // ssh with remote command is allowed to proceed (we test detection using a fake command that fails fast or exits).
+      const bin = await runShellCommand("printf 'a\\0b\\0c'", { cwd });
+      assert.equal(bin.stdout, "(binary output omitted)");
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

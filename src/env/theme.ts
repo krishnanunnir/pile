@@ -7,7 +7,7 @@ export const DEFAULT_PALETTES: Record<string, ThemePalette> = {
     name: "minimal",
     accent: "#7aa2f7",
     muted: "#9a9a9a",
-    dim: "#666666",
+    dim: "#8c8c8c",
     text: "#c8c8c8",
     success: "#8fbf7f",
     warning: "#c9a86a",
@@ -22,7 +22,7 @@ export const DEFAULT_PALETTES: Record<string, ThemePalette> = {
     name: "tokyonight",
     accent: "#bb9af7",
     muted: "#a9b1d6",
-    dim: "#565f89",
+    dim: "#7882a8",
     text: "#c0caf5",
     success: "#9ece6a",
     warning: "#e0af68",
@@ -35,18 +35,18 @@ export const DEFAULT_PALETTES: Record<string, ThemePalette> = {
   },
   "tokyonight-day": {
     name: "tokyonight-day",
-    accent: "#9854f1",
-    muted: "#6172b0",
-    dim: "#848cb5",
+    accent: "#7a3fd0",
+    muted: "#4f5d96",
+    dim: "#5a628c",
     text: "#3760bf",
-    success: "#587539",
-    warning: "#8c6c3e",
-    error: "#f52a65",
+    success: "#4a6330",
+    warning: "#6b5330",
+    error: "#b0184a",
     toolBg: "#d5d6db",
     userBg: "#d0d5e3",
     border: "#7890dd",
-    diffAdd: "#587539",
-    diffRemove: "#f52a65",
+    diffAdd: "#4a6330",
+    diffRemove: "#b0184a",
   },
 };
 
@@ -100,10 +100,9 @@ function rgbToAnsi256(r: number, g: number, b: number): number {
     if (r > 248) return 231;
     return Math.round(((r - 8) / 247) * 24) + 232;
   }
-  const ri = Math.round((r / 255) * 5);
-  const gi = Math.round((g / 255) * 5);
-  const bi = Math.round((b / 255) * 5);
-  return 16 + 36 * ri + 6 * gi + bi;
+  // Real xterm 6x6x6 cube levels: 0, 95, 135, 175, 215, 255.
+  const q = (v: number) => (v < 48 ? 0 : v < 115 ? 1 : Math.floor((v - 35) / 40));
+  return 16 + 36 * q(r) + 6 * q(g) + q(b);
 }
 
 function normalizeHex(raw: string): string | undefined {
@@ -171,8 +170,13 @@ function makeColorFn(color: string, mode: ColorMode): (s: string) => string {
 }
 
 function makeStyleFn(open: string, close: string, mode: ColorMode): (s: string) => string {
-  if (mode === "none") return (s) => s;
-  return (s) => (s.length === 0 ? s : `${open}${s}${close}`);
+  if (mode === "none" || !open) return (s) => s;
+  if (!close) return (s) => (s.length === 0 ? s : `${open}${s}`);
+  return (s) => {
+    if (s.length === 0) return s;
+    const body = s.includes(close) ? s.replaceAll(close, `${close}${open}`) : s;
+    return `${open}${body}${close}`;
+  };
 }
 
 function scanThemeFiles(dir?: string): string[] {
@@ -198,19 +202,30 @@ function scanThemeFiles(dir?: string): string[] {
   }
 }
 
-export function listThemeNames(pileHome?: string, extraConfigDir?: string): string[] {
+export function listThemeNames(
+  pileHome?: string,
+  extraConfigDir?: string,
+  projectConfigDir?: string,
+): string[] {
   const names = new Set<string>();
+  for (const name of scanThemeFiles(projectConfigDir)) names.add(name);
   for (const name of scanThemeFiles(pileHome)) names.add(name);
   for (const name of scanThemeFiles(extraConfigDir)) names.add(name);
   for (const name of Object.keys(DEFAULT_PALETTES)) names.add(name);
   return [...names].sort((a, b) => a.localeCompare(b));
 }
 
-function readThemeFile(name: string, pileHome?: string, extraConfigDir?: string): RawTheme | undefined {
+function readThemeFile(
+  name: string,
+  pileHome?: string,
+  extraConfigDir?: string,
+  projectConfigDir?: string,
+): RawTheme | undefined {
   if (!isSafeThemeName(name)) return undefined;
 
   const fold = process.platform === "darwin" || process.platform === "win32";
   const dirs: string[] = [];
+  if (projectConfigDir) dirs.push(projectConfigDir);
   if (pileHome) dirs.push(pileHome);
   if (extraConfigDir) dirs.push(extraConfigDir);
 
@@ -224,8 +239,11 @@ function readThemeFile(name: string, pileHome?: string, extraConfigDir?: string)
     try {
       const parsed = JSON.parse(readFileSync(filePath, "utf8")) as RawTheme;
       if (parsed && typeof parsed === "object") return parsed;
-    } catch {
-      // Ignore malformed theme files and fall through.
+      process.stderr.write(`pile: invalid theme file ${filePath}: expected JSON object\n`);
+    } catch (err) {
+      process.stderr.write(
+        `pile: failed to parse theme ${filePath}: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
     }
   }
   return undefined;
@@ -276,11 +294,25 @@ function buildPalette(name: string, raw?: RawTheme): ThemePalette {
   };
 }
 
-export function loadTheme(name = "minimal", pileHome?: string, extraConfigDir?: string): ThemeFns {
+export function loadTheme(
+  name = "minimal",
+  pileHome?: string,
+  extraConfigDir?: string,
+  projectConfigDir?: string,
+): ThemeFns {
   const resolvedName = name.trim() || "minimal";
-  const raw = readThemeFile(resolvedName, pileHome, extraConfigDir);
+  const raw = readThemeFile(resolvedName, pileHome, extraConfigDir, projectConfigDir);
   const palette = buildPalette(resolvedName, raw);
   const colorMode = detectColorMode();
+  const isDumb = (process.env.TERM ?? "").toLowerCase().trim() === "dumb";
+  const styleMode: ColorMode = isDumb ? "none" : "truecolor";
+  const hasCustomText = Boolean(
+    raw?.colors && ("text" in raw.colors || "userMessageText" in raw.colors),
+  );
+  const textFn =
+    palette.name === "minimal" && !hasCustomText
+      ? (s: string) => s
+      : makeColorFn(palette.text, colorMode);
 
   return {
     name: palette.name,
@@ -288,13 +320,13 @@ export function loadTheme(name = "minimal", pileHome?: string, extraConfigDir?: 
     accent: makeColorFn(palette.accent, colorMode),
     muted: makeColorFn(palette.muted, colorMode),
     dim: makeColorFn(palette.dim, colorMode),
-    text: makeColorFn(palette.text, colorMode),
+    text: textFn,
     success: makeColorFn(palette.success, colorMode),
     warning: makeColorFn(palette.warning, colorMode),
     error: makeColorFn(palette.error, colorMode),
     border: makeColorFn(palette.border, colorMode),
-    bold: makeStyleFn("\x1b[1m", "\x1b[22m", colorMode),
-    italic: makeStyleFn("\x1b[3m", "\x1b[23m", colorMode),
+    bold: makeStyleFn("\x1b[1m", "\x1b[22m", styleMode),
+    italic: makeStyleFn("\x1b[3m", "\x1b[23m", styleMode),
     diffAdd: makeColorFn(palette.diffAdd, colorMode),
     diffRemove: makeColorFn(palette.diffRemove, colorMode),
   };

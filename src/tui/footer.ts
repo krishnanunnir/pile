@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { truncateToWidth, visibleWidth } from "./ansi.js";
@@ -18,6 +19,9 @@ export interface FooterInfo {
   costCurrency?: string;
   mode?: string;
   busy?: boolean;
+  busyStartedAt?: number;
+  connecting?: boolean;
+  statusText?: string;
   elapsedMs?: number;
 }
 
@@ -57,6 +61,61 @@ function isNotGitRepoError(err: unknown): boolean {
   return e.code === 128 || e.status === 128;
 }
 
+function resolveGitDir(cwd: string): string | undefined {
+  let current = path.resolve(cwd);
+  for (let depth = 0; depth < 32; depth++) {
+    const dotGit = path.join(current, ".git");
+    try {
+      const st = fs.statSync(dotGit);
+      if (st.isDirectory()) return dotGit;
+      if (st.isFile()) {
+        const text = fs.readFileSync(dotGit, "utf8").trim();
+        const match = /^gitdir:\s*(.+)$/i.exec(text);
+        if (match) {
+          return path.resolve(current, match[1].trim());
+        }
+      }
+    } catch {
+      // Keep walking up.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
+function readTrimmedFile(filePath: string): string | undefined {
+  try {
+    const content = fs.readFileSync(filePath, "utf8").trim();
+    return content.length > 0 ? content : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function enrichGitBranch(cwd: string, branch?: string): string | undefined {
+  const gitDir = resolveGitDir(cwd);
+  if (!gitDir) return branch;
+
+  const rebaseHead =
+    readTrimmedFile(path.join(gitDir, "rebase-merge", "head-name")) ??
+    readTrimmedFile(path.join(gitDir, "rebase-apply", "head-name"));
+  if (rebaseHead) {
+    const cleanName = rebaseHead.replace(/^refs\/heads\//, "").trim();
+    if (cleanName) return `${cleanName} (rebase)`;
+  }
+
+  if (branch === "HEAD") {
+    const head = readTrimmedFile(path.join(gitDir, "HEAD"));
+    if (head && /^[0-9a-f]{40,64}$/i.test(head)) {
+      return `@${head.slice(0, 7)}`;
+    }
+  }
+
+  return branch;
+}
+
 function fetchGitStatusAsync(cwd: string): Promise<GitStatusResult> {
   return new Promise<GitStatusResult>((resolve) => {
     try {
@@ -75,7 +134,11 @@ function fetchGitStatusAsync(cwd: string): Promise<GitStatusResult> {
             return;
           }
           const parsed = parseGitStatusOutput(stdout);
-          resolve({ kind: "ok", branch: parsed.branch, dirty: parsed.dirty });
+          resolve({
+            kind: "ok",
+            branch: enrichGitBranch(cwd, parsed.branch),
+            dirty: parsed.dirty,
+          });
         },
       );
     } catch (err) {
@@ -107,7 +170,8 @@ export function getGitStatus(cwd: string): { branch?: string; dirty: boolean } {
       timeout: 1000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    return parseGitStatusOutput(out);
+    const parsed = parseGitStatusOutput(out);
+    return { branch: enrichGitBranch(cwd, parsed.branch), dirty: parsed.dirty };
   } catch {
     return { dirty: false };
   }
@@ -127,7 +191,7 @@ function formatCost(amount: number, currency?: string): string | undefined {
   return `${sym}${amount.toFixed(2)}`;
 }
 
-function formatContext(info: FooterInfo, theme: ThemeFns): string | undefined {
+function computeContextPct(info: FooterInfo): number | undefined {
   if (
     info.usedTokens == null ||
     info.maxTokens == null ||
@@ -138,7 +202,11 @@ function formatContext(info: FooterInfo, theme: ThemeFns): string | undefined {
   ) {
     return undefined;
   }
-  const pct = Math.min(999, Math.max(0, Math.round((info.usedTokens / info.maxTokens) * 100)));
+  return Math.min(999, Math.max(0, Math.round((info.usedTokens / info.maxTokens) * 100)));
+}
+
+function formatContext(pct: number | undefined, theme: ThemeFns): string | undefined {
+  if (pct === undefined) return undefined;
   const label = `ctx ${pct}%`;
   if (pct >= 90) return theme.error(label);
   if (pct >= 75) return theme.warning(label);
@@ -158,6 +226,36 @@ function formatBusyElapsed(ms?: number): string {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
+function formatConnectingElapsed(ms?: number): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "connecting…";
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `connecting ${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.floor(totalSec % 60);
+  return `connecting ${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+function formatStatusCue(info: FooterInfo, theme: ThemeFns): string {
+  if (info.busy) {
+    return `${theme.accent("⠋")} ${theme.dim(info.statusText ?? formatBusyElapsed(info.elapsedMs))}`;
+  }
+  if (info.connecting) {
+    return `${theme.accent("⠋")} ${theme.dim(info.statusText ?? formatConnectingElapsed(info.elapsedMs))}`;
+  }
+  if (info.statusText) {
+    const clean = info.statusText.trim();
+    const isError =
+      clean.startsWith("✗") ||
+      clean.toLowerCase() === "offline" ||
+      clean.toLowerCase() === "disconnected";
+    if (isError) {
+      return `${theme.error("✗")} ${theme.dim(clean.replace(/^✗\s*/, ""))}`;
+    }
+    return `${theme.success("●")} ${theme.dim(clean)}`;
+  }
+  return `${theme.success("●")} ${theme.dim("ready")}`;
+}
+
 /**
  * Render the single-line balanced footer:
  * Left:  `● ready · folder · branch* · agent/model · thinking · ctx %`
@@ -168,23 +266,29 @@ function formatBusyElapsed(ms?: number): string {
 export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: number): string {
   if (width <= 0) return "";
 
-  const cue = info.busy
-    ? `${theme.accent("⠋")} ${theme.dim(formatBusyElapsed(info.elapsedMs))}`
-    : `${theme.success("●")} ${theme.dim("ready")}`;
-  const folder = theme.muted(formatFolder(info.cwd));
-  const branch = info.branch
-    ? theme.muted(info.branch) + (info.dirty ? theme.warning("*") : "")
+  const effectiveInfo =
+    info.busy && info.busyStartedAt != null
+      ? { ...info, elapsedMs: Math.max(0, Date.now() - info.busyStartedAt) }
+      : info;
+  const cue = formatStatusCue(effectiveInfo, theme);
+  const folder = theme.muted(formatFolder(effectiveInfo.cwd));
+  const branch = effectiveInfo.branch
+    ? theme.muted(effectiveInfo.branch) + (effectiveInfo.dirty ? theme.warning("*") : "")
     : undefined;
-  const agentModel = info.model
-    ? theme.dim(`${info.agentId}/${info.model}`)
-    : info.agentId
-      ? theme.dim(info.agentId)
+  const agentModel = effectiveInfo.model
+    ? theme.dim(`${effectiveInfo.agentId}/${effectiveInfo.model}`)
+    : effectiveInfo.agentId
+      ? theme.dim(effectiveInfo.agentId)
       : undefined;
-  const agentOnly = info.agentId ? theme.dim(info.agentId) : undefined;
-  const thinking = info.thinking ? theme.dim(info.thinking) : undefined;
-  const ctx = formatContext(info, theme);
+  const agentOnly = effectiveInfo.agentId ? theme.dim(effectiveInfo.agentId) : undefined;
+  const thinking = effectiveInfo.thinking ? theme.dim(effectiveInfo.thinking) : undefined;
+  const ctxPct = computeContextPct(effectiveInfo);
+  const ctx = formatContext(ctxPct, theme);
+  const ctxHigh = ctxPct !== undefined && ctxPct >= 75;
   const formattedCost =
-    info.costAmount != null ? formatCost(info.costAmount, info.costCurrency) : undefined;
+    effectiveInfo.costAmount != null
+      ? formatCost(effectiveInfo.costAmount, effectiveInfo.costCurrency)
+      : undefined;
   const cost = formattedCost !== undefined ? theme.dim(formattedCost) : undefined;
   const hint = theme.dim("Ctrl+O · /help");
 
@@ -213,26 +317,31 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
     }
   }
 
-  const candidates: Array<Array<string | undefined>> = [
-    // Full single-line
-    [cue, folder, branch, agentModel, thinking, ctx, cost],
-    // Drop cost
-    [cue, folder, branch, agentModel, thinking, ctx],
-    // Drop context
-    [cue, folder, branch, agentModel, thinking],
-    // Drop thinking
-    [cue, folder, branch, agentModel],
-    // Drop status cue
-    [folder, branch, agentModel],
-    // Drop model (keep agent id)
-    [folder, branch, agentOnly],
-    // Drop branch
-    [folder, agentOnly],
-    // Folder + branch only
-    [folder, branch],
-    // Folder only
-    [folder],
-  ];
+  // Keep `cue` in every non-minimal candidate; drop `thinking` first;
+  // shorten `agent/model` to `agentId`; when ctx >= 75%, keep ctx ahead of branch & model.
+  const candidates: Array<Array<string | undefined>> = ctxHigh
+    ? [
+        [cue, folder, branch, agentModel, thinking, ctx, cost],
+        [cue, folder, branch, agentModel, ctx, cost],
+        [cue, folder, branch, agentModel, ctx],
+        [cue, folder, branch, agentOnly, ctx],
+        [cue, folder, agentOnly, ctx],
+        [cue, folder, ctx],
+        [cue, folder, branch],
+        [cue, folder],
+        [folder],
+      ]
+    : [
+        [cue, folder, branch, agentModel, thinking, ctx, cost],
+        [cue, folder, branch, agentModel, ctx, cost],
+        [cue, folder, branch, agentModel, ctx],
+        [cue, folder, branch, agentOnly, ctx],
+        [cue, folder, branch, agentOnly],
+        [cue, folder, agentOnly],
+        [cue, folder, branch],
+        [cue, folder],
+        [folder],
+      ];
 
   for (const list of candidates) {
     const line = joinParts(
@@ -340,6 +449,10 @@ export class FooterBar implements Component {
   }
 
   render(width: number): string[] {
-    return [renderFooterLine(this.info, this.theme, width)];
+    const liveInfo =
+      this.info.busy && this.info.busyStartedAt != null
+        ? { ...this.info, elapsedMs: Math.max(0, Date.now() - this.info.busyStartedAt) }
+        : this.info;
+    return [renderFooterLine(liveInfo, this.theme, width)];
   }
 }

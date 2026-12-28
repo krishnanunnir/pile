@@ -19,6 +19,35 @@ const SECRET_ENV_NAMES = new Set([
   "SSH_AUTH_SOCK",
 ]);
 
+const INTERACTIVE_COMMANDS = new Set([
+  "vim",
+  "nvim",
+  "less",
+  "more",
+  "top",
+  "htop",
+  "nano",
+  "emacs",
+  "man",
+]);
+
+const SSH_VALUE_FLAGS = new Set([
+  "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
+  "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+]);
+
+export function redactSecrets(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
+    .replace(/\b(password\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&;]+)/gi, "$1[REDACTED]")
+    .replace(/\b(token\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&;]+)/gi, "$1[REDACTED]")
+    .replace(/\b(api[_-]?key\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&;]+)/gi, "$1[REDACTED]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
+    .replace(/\bgh[po]_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
+}
+
 function writeFileAtomic(filePath: string, content: string, mode = 0o600): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -94,7 +123,8 @@ export function appendPromptHistory(
   if (cap === 0 || typeof entry !== "string" || entry.trim().length === 0) {
     return;
   }
-  const bounded = truncateUtf8Bytes(entry, MAX_HISTORY_ENTRY_BYTES);
+  const redacted = redactSecrets(entry);
+  const bounded = truncateUtf8Bytes(redacted, MAX_HISTORY_ENTRY_BYTES);
   const existing = loadPromptHistory(pileHome, cap);
   if (existing.length > 0 && existing[existing.length - 1] === bounded) {
     return;
@@ -194,6 +224,8 @@ export async function copyToClipboard(
 export interface TranscriptEntry {
   role: "user" | "assistant" | "tool" | "note";
   text: string;
+  detail?: string;
+  fence?: string;
 }
 
 export interface ExportTranscriptOptions {
@@ -245,6 +277,12 @@ function fenceForContent(text: string): string {
   return "`".repeat(maxTicks + 1);
 }
 
+function formatOpenFence(fence: string, lang?: string): string {
+  const cleanLang = lang?.trim();
+  if (!cleanLang || /[`\r\n]/.test(cleanLang)) return fence;
+  return `${fence}${cleanLang}`;
+}
+
 export function exportTranscriptMarkdown(opts: ExportTranscriptOptions): string {
   const resolvedCwd = path.resolve(opts.cwd);
   const realCwd = resolveRealAncestor(resolvedCwd);
@@ -289,8 +327,21 @@ export function exportTranscriptMarkdown(opts: ExportTranscriptOptions): string 
     } else if (entry.role === "assistant") {
       blocks.push("## Assistant", "", entry.text);
     } else if (entry.role === "tool") {
-      const fence = fenceForContent(entry.text);
-      blocks.push("## Tool", "", fence, entry.text, fence);
+      if (entry.detail !== undefined) {
+        const fence = fenceForContent(entry.detail);
+        blocks.push(
+          "## Tool",
+          "",
+          entry.text,
+          "",
+          formatOpenFence(fence, entry.fence),
+          entry.detail,
+          fence,
+        );
+      } else {
+        const fence = fenceForContent(entry.text);
+        blocks.push("## Tool", "", formatOpenFence(fence, entry.fence), entry.text, fence);
+      }
     } else {
       const quoted = entry.text
         .split(/\r?\n/)
@@ -349,6 +400,75 @@ function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
   }
 }
 
+function sanitizeShellBuffer(buf: Buffer): string {
+  if (buf.byteLength === 0) return "";
+  if (buf.includes(0)) return "(binary output omitted)";
+  const text = buf.toString("utf8");
+  let replacements = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 0xfffd) replacements++;
+  }
+  if (replacements >= 4 && replacements / text.length > 0.05) {
+    return "(binary output omitted)";
+  }
+  return text;
+}
+
+function detectInteractiveCommand(command: string): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+  const tokens = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g);
+  if (!tokens || tokens.length === 0) return undefined;
+
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+    idx++;
+  }
+  if (idx >= tokens.length) return undefined;
+
+  const rawCmd = tokens[idx].replace(/^["']|["']$/g, "");
+  const cmd = path.basename(rawCmd);
+  const args = tokens.slice(idx + 1);
+
+  if (args.some((a) => a === "--version" || a === "--help" || a === "-h" || a === "-V")) {
+    return undefined;
+  }
+
+  if (INTERACTIVE_COMMANDS.has(cmd)) {
+    return cmd;
+  }
+
+  if (cmd === "ssh") {
+    let i = 0;
+    let sawHost = false;
+    while (i < args.length) {
+      const arg = args[i];
+      if (arg === "--") {
+        i++;
+        break;
+      }
+      if (arg.startsWith("-") && arg.length > 1) {
+        if (SSH_VALUE_FLAGS.has(arg)) {
+          i += 2;
+        } else {
+          i++;
+        }
+        continue;
+      }
+      if (!sawHost) {
+        sawHost = true;
+        i++;
+        continue;
+      }
+      // Remote command present -> non-interactive ssh execution.
+      return undefined;
+    }
+    return "ssh";
+  }
+
+  return undefined;
+}
+
 export function runShellCommand(
   command: string,
   opts: ShellCommandOptions,
@@ -361,6 +481,18 @@ export function runShellCommand(
       truncated: false,
       timedOut: false,
       aborted: true,
+    });
+  }
+
+  const interactiveCmd = detectInteractiveCommand(command);
+  if (interactiveCmd) {
+    return Promise.resolve({
+      exitCode: 1,
+      stdout: "",
+      stderr: `Interactive command '${interactiveCmd}' is not supported because '!' runs non-interactively.\n`,
+      truncated: false,
+      timedOut: false,
+      aborted: false,
     });
   }
 
@@ -420,25 +552,28 @@ export function runShellCommand(
       stopTimersAndListeners();
       resolve({
         exitCode,
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        stdout: sanitizeShellBuffer(Buffer.concat(stdoutChunks)),
+        stderr: sanitizeShellBuffer(Buffer.concat(stderrChunks)),
         truncated,
         timedOut,
         aborted,
       });
     };
 
+    let child: ReturnType<typeof spawn> | undefined;
+
     const terminate = (pid: number | undefined) => {
       killProcessGroup(pid, "SIGTERM");
       if (!killTimer) {
         killTimer = setTimeout(() => {
           killProcessGroup(pid, "SIGKILL");
+          child?.stdout?.destroy();
+          child?.stderr?.destroy();
         }, KILL_GRACE_MS);
         killTimer.unref?.();
       }
     };
 
-    let child;
     try {
       child = spawn(shell, shellArgs, {
         cwd: opts.cwd,
@@ -453,28 +588,29 @@ export function runShellCommand(
       return;
     }
 
+    const activeChild = child;
     const onAbort = () => {
       aborted = true;
-      terminate(child.pid);
+      terminate(activeChild.pid);
     };
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      terminate(child.pid);
+      terminate(activeChild.pid);
     }, timeoutMs);
     timeoutTimer.unref?.();
 
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout?.on("data", (chunk: Buffer) => appendChunk(stdoutChunks, chunk));
-    child.stderr?.on("data", (chunk: Buffer) => appendChunk(stderrChunks, chunk));
+    activeChild.stdout?.on("data", (chunk: Buffer) => appendChunk(stdoutChunks, chunk));
+    activeChild.stderr?.on("data", (chunk: Buffer) => appendChunk(stderrChunks, chunk));
 
-    child.on("error", (err) => {
+    activeChild.on("error", (err) => {
       appendChunk(stderrChunks, err.message);
       finish(null);
     });
 
-    child.on("close", (code) => {
+    activeChild.on("close", (code) => {
       finish(code);
     });
   });

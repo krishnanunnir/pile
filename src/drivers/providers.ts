@@ -355,7 +355,7 @@ export function resolveProviderAgents(opts?: {
     resolved.push({
       id: preset.id,
       name: preset.name,
-      description: `${preset.name} OpenAI-compatible API (${preset.defaultModel})`,
+      description: `${preset.name} OpenAI-compatible API (default: ${preset.defaultModel})`,
       command: "http",
       args: [baseUrl],
       env: agentEnv,

@@ -63,8 +63,10 @@ const AGENT_ALIASES: Record<string, string> = {
 const DEFAULT_PRIORITY_ORDER = [
   "claude-acp",
   "codex-acp",
-  "gemini",
+  "mistral-vibe",
+  "vibe-acp",
   "antigravity-acp",
+  "gemini",
   "pi-acp",
 ];
 
@@ -245,6 +247,37 @@ function hasPathSeparator(command: string): boolean {
   return command.includes("/") || command.includes("\\");
 }
 
+/**
+ * Resolve a spawn invocation safely without `shell: true`.
+ * On Windows, `.cmd`/`.bat` shims are invoked through `cmd.exe /d /s /c`.
+ */
+export function resolveSpawnCommand(
+  command: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; shell: false } {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", command, ...args],
+      shell: false,
+    };
+  }
+  return { command, args: [...args], shell: false };
+}
+
+function describeShape(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return `array(len=${value.length})`;
+  if (typeof value === "object") {
+    const keys = Object.keys(value as Record<string, unknown>);
+    const shown = keys.slice(0, 5).join(", ");
+    const extra = keys.length > 5 ? ", ..." : "";
+    return `object{${shown}${extra}}`;
+  }
+  return typeof value;
+}
+
 function readJsonFile(filePath: string): unknown {
   try {
     const raw = fs.readFileSync(filePath, "utf8");
@@ -418,21 +451,44 @@ export function loadCustomAgents(configPath?: string): CustomAgentConfig[] {
     configPath !== undefined
       ? configPath
       : path.join(getPileHome(), "agents.json");
-  const data = readJsonFile(expandHome(resolvedPath));
-  if (!data) return [];
+  const fullPath = expandHome(resolvedPath);
+  const data = readJsonFile(fullPath);
+  if (data === undefined) return [];
 
   const list = extractRegistryList(data);
-  if (!list) return [];
+  if (!list) {
+    process.stderr.write(
+      `Warning: ${fullPath} must be a JSON array or an object with an 'agents' array (got ${describeShape(data)})\n`,
+    );
+    return [];
+  }
 
-  return list.filter(
-    (entry): entry is CustomAgentConfig =>
+  const out: CustomAgentConfig[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    const valid =
       typeof entry === "object" &&
       entry !== null &&
       typeof (entry as CustomAgentConfig).id === "string" &&
       (entry as CustomAgentConfig).id.length > 0 &&
       typeof (entry as CustomAgentConfig).command === "string" &&
-      (entry as CustomAgentConfig).command.length > 0,
-  );
+      (entry as CustomAgentConfig).command.length > 0;
+    if (!valid) {
+      process.stderr.write(
+        `Warning: ignoring invalid custom agent entry at index ${i} in ${fullPath}: expected object with non-empty string 'id' and 'command' (got ${describeShape(entry)})\n`,
+      );
+      continue;
+    }
+    const cfg = entry as CustomAgentConfig;
+    const aliasTarget = AGENT_ALIASES[cfg.id.toLowerCase()];
+    if (aliasTarget && aliasTarget !== cfg.id.toLowerCase()) {
+      process.stderr.write(
+        `Warning: custom agent id "${cfg.id}" in ${fullPath} shadows built-in alias for "${aliasTarget}"\n`,
+      );
+    }
+    out.push(cfg);
+  }
+  return out;
 }
 
 function resolveBinarySpec(
@@ -462,13 +518,14 @@ function resolveRegistryAgent(
   const uvxSpec = entry.distribution?.uvx;
 
   // 0. Prefer native protocol drivers (e.g. codex app-server, claude stream-json) when local CLI exists.
+  const registryVersionLabel = entry.version ? `reg ${entry.version}` : undefined;
   if (known?.nativeDriver) {
     const nativePath = findExecutable(known.nativeDriver.binary, searchDirs);
     if (nativePath) {
       return {
         id: entry.id,
         name: entry.name,
-        version: entry.version,
+        version: registryVersionLabel,
         description: entry.description,
         command: nativePath,
         args: [...known.nativeDriver.args],
@@ -489,7 +546,7 @@ function resolveRegistryAgent(
         return {
           id: entry.id,
           name: entry.name,
-          version: entry.version,
+          version: registryVersionLabel,
           description: entry.description,
           command: binPath,
           args: [...args],
@@ -511,7 +568,7 @@ function resolveRegistryAgent(
       return {
         id: entry.id,
         name: entry.name,
-        version: entry.version,
+        version: registryVersionLabel,
         description: entry.description,
         command: binPath,
         args: [...args],
@@ -529,7 +586,7 @@ function resolveRegistryAgent(
     (known?.fallbackNpxPackage ? { package: known.fallbackNpxPackage } : undefined);
   if (effectiveNpx && npxPath) {
     const args = ["-y", effectiveNpx.package, ...(effectiveNpx.args ?? [])];
-    const hintBase = `npx -y ${effectiveNpx.package}${effectiveNpx.args?.length ? ` ${effectiveNpx.args.join(" ")}` : ""}`;
+    const hintBase = `npx -y ${effectiveNpx.package}${effectiveNpx.args?.length ? ` ${effectiveNpx.args.join(" ")}` : ""} (may download on first run)`;
     return {
       id: entry.id,
       name: entry.name,
@@ -547,7 +604,7 @@ function resolveRegistryAgent(
   // 4. Check uvx distribution.
   if (uvxSpec && uvxPath) {
     const args = [uvxSpec.package, ...(uvxSpec.args ?? [])];
-    const hint = `uvx ${uvxSpec.package}${uvxSpec.args?.length ? ` ${uvxSpec.args.join(" ")}` : ""}`;
+    const hint = `uvx ${uvxSpec.package}${uvxSpec.args?.length ? ` ${uvxSpec.args.join(" ")}` : ""} (may download on first run)`;
     return {
       id: entry.id,
       name: entry.name,
@@ -581,6 +638,15 @@ function resolveRegistryAgent(
     launchHint = `unavailable: ${command} not found on PATH`;
   } else {
     launchHint = "unavailable: no supported binary or runner found";
+  }
+
+  const refUrl =
+    (typeof entry.repository === "string" && entry.repository.trim()) ||
+    (typeof (entry as RegistryAgent & { website?: string }).website === "string" &&
+      (entry as RegistryAgent & { website?: string }).website!.trim()) ||
+    "";
+  if (refUrl) {
+    launchHint = `${launchHint} — ${refUrl}`;
   }
 
   return {
@@ -737,13 +803,10 @@ export function findAgent(
 }
 
 export function pickDefaultAgent(agents: ResolvedAgent[]): ResolvedAgent | undefined {
-  const localVibe = agents.find(
-    (a) =>
-      a.available &&
-      a.source === "local" &&
-      (a.id === "mistral-vibe" || a.id === "vibe-acp"),
-  );
-  if (localVibe) return localVibe;
+  for (const id of DEFAULT_PRIORITY_ORDER) {
+    const match = agents.find((a) => a.available && a.source === "local" && a.id === id);
+    if (match) return match;
+  }
 
   for (const id of DEFAULT_PRIORITY_ORDER) {
     const match = agents.find((a) => a.available && a.id === id);

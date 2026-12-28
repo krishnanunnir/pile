@@ -331,3 +331,110 @@ describe("Markdown: incremental block caching", () => {
     assert.ok(!plain.includes("Block A"));
   });
 });
+
+describe("Markdown: UX & parsing fixes", () => {
+  it("caps prose/headings/HR/quotes/lists/fence borders at 100 while keeping code contents and tables full width", () => {
+    const longWord = "word ".repeat(35).trim();
+    const longCode = `const s = "${"a".repeat(120)}";`;
+    const md = new Markdown(
+      [
+        `# ${longWord}`,
+        "",
+        longWord,
+        "",
+        "---",
+        "",
+        "```ts",
+        longCode,
+        "```",
+        "",
+        "| ColA | ColB |",
+        "| --- | --- |",
+        `| ${"x".repeat(60)} | ${"y".repeat(60)} |`,
+      ].join("\n"),
+      0,
+      0,
+      makeTheme("W"),
+    );
+
+    const lines = md.render(140);
+    assertFitsWidth(lines, 140);
+    const plain = lines.map(stripTerminalSequences);
+
+    // HR capped at 100
+    assert.ok(plain.includes("─".repeat(100)));
+    assert.ok(!plain.includes("─".repeat(140)));
+
+    // Code fence border capped at 100, while longCode content stays on one unwrapped line (>100)
+    const codeLine = plain.find((l) => l.includes("const s ="));
+    assert.ok(codeLine);
+    assert.ok(visibleWidth(codeLine) > 120, `expected full-width code line, got width ${visibleWidth(codeLine)}`);
+
+    // GFM table uses >100 width
+    const tableBorder = plain.find((l) => l.startsWith("┌"));
+    assert.ok(tableBorder && visibleWidth(tableBorder) > 100);
+  });
+
+  it("supports 4+-space indented code fences under list items and strips opening indent", () => {
+    const doc = [
+      "- First item",
+      "",
+      "    ```js",
+      "    const answer = 42;",
+      "      return answer;",
+      "    ```",
+      "",
+      "- Second item",
+    ].join("\n");
+    const md = new Markdown(doc, 0, 0, makeTheme("F"));
+    const plain = md.render(60).map(stripTerminalSequences);
+
+    assert.ok(plain.some((l) => l.includes("• First item")));
+    assert.ok(plain.some((l) => l.includes("js")));
+    assert.ok(plain.some((l) => l.includes("const answer = 42;") && !l.includes("        const")));
+    assert.ok(plain.some((l) => l.includes("  return answer;")));
+    assert.ok(plain.some((l) => l.includes("• Second item")));
+  });
+
+  it("keeps list blocks open across blank lines with indented continuation paragraphs", () => {
+    const doc = [
+      "- item one",
+      "",
+      "  continuation paragraph stays indented",
+      "",
+      "- item two",
+    ].join("\n");
+    const md = new Markdown(doc, 0, 0, makeTheme("L"));
+    const plain = md.render(60).map(stripTerminalSequences);
+    assert.equal(md.stats.closedBlocks, 0);
+    assert.ok(plain.some((l) => l.startsWith("• item one")));
+    assert.ok(plain.some((l) => l.startsWith("  continuation paragraph")));
+    assert.ok(plain.some((l) => l.startsWith("• item two")));
+  });
+
+  it("hard-wraps code lines preserving spaces and prefixes continuations with dim ↪ ", () => {
+    const cmd = "curl -H 'Accept: application/json' https://example.test/api/v1/items";
+    const md = new Markdown(`\`\`\`sh\n${cmd}\n\`\`\``, 0, 0, makeTheme("H"));
+    const lines = md.render(30);
+    assertFitsWidth(lines, 30);
+    const plain = lines.map(stripTerminalSequences);
+    const contLines = plain.filter((l) => l.includes("↪ "));
+    assert.ok(contLines.length >= 1, "expected wrapped continuation marker");
+
+    // Reconstructing code content without indent and ↪ marker recovers original verbatim
+    const codeRows = plain.slice(1, -1).map((l) => {
+      const stripped = l.replace(/^  /, "");
+      return stripped.startsWith("↪ ") ? stripped.slice(2) : stripped;
+    });
+    assert.equal(codeRows.join(""), cmd);
+  });
+
+  it("preserves underscores inside non-ASCII identifiers", () => {
+    const text = "café_latte_foo переменная_имя देवनागरी_नाम";
+    const md = new Markdown(text, 0, 0, makeTheme("U"));
+    const plain = md.render(80).map(stripTerminalSequences).join(" ");
+    assert.ok(plain.includes("café_latte_foo"));
+    assert.ok(plain.includes("переменная_имя"));
+    assert.ok(plain.includes("देवनागरी_नाम"));
+  });
+});

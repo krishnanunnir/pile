@@ -31,7 +31,7 @@ Pile is not tied to any single coding agent:
   - In-memory `@` fuzzy file picker (`git ls-files` + fallback walk).
   - Slash command autocomplete (`/help`, `/agent`, `/agents`, `/registry`, `/model`, `/mode`, `/effort`, `/thinking`, `/config`, `/sessions`, `/resume`, `/new`, `/rename`, `/theme`, `/skills`, `/profiles`, `/subagent`, `/swarm`, `/subagents`, `/copy`, `/export`, `/status`, `/usage`, `/default`, `/compact`, `/fork`, `/tools`, `/expand`, `/collapse`, `/clear`, `/quit`) with `requiresArg` completion so arg-requiring commands never prematurely submit.
   - **Interactive dropdown pickers** docked above the footer: run `/model` (or `Ctrl+M`), `/mode`, `/effort`, `/agent`, `/theme` (with live preview and `Esc` rollback), `/config`, `/sessions` / `/resume`, `/skills`, `/profiles`, `/registry`, or `/subagents` without args — plus **`Ctrl+P`** command palette and **`Shift+Tab`** mode cycling.
-  - **Subagent & Swarm orchestration**: `/subagent [agent] <task>` spawns an isolated subagent; `/swarm <task1> | <task2>` runs parallel tasks (optional `@agent:` prefix per task) with bounded concurrency, live swarm status bar above the composer, and `/subagents` to inspect output, insert results, cancel, or clear finished tasks. Background subagents deny permission requests by default unless `--yes` / `--auto-approve` / `--yolo` is passed.
+  - **Subagent & Swarm orchestration**: `/subagent [--yes] [agent] <task>` spawns an isolated subagent; `/swarm [--yes] <task1> | <task2>` runs parallel tasks (optional `@agent:` prefix per task, escape literal pipes with `\|`) with bounded concurrency, live swarm status bar above the composer, and `/subagents` to inspect output, insert results, cancel, or clear finished tasks. Background subagents deny permission requests by default unless `--yes` / `--auto-approve` / `--yolo` is passed.
   - **Shell escape & Pi-parity utilities**: `!<cmd>` runs shell commands directly without calling the LLM (`Ctrl+C` aborts), persistent prompt history in `~/.pile/history.json`, `/copy` (native clipboard or OSC 52), `/export [path]` (Markdown transcript), `/status` / `/usage` card, `/default [agent|model|theme]` to update `~/.pile/settings.json`, and `/compact` / `/fork` forwarding when supported by the agent.
   - Rounded permission prompt card (`╭─ Permission [1/N] ──╮`, keys `↑`/`↓`, `1`-`9`, `y`/`n`/`a`, `Esc`).
   - Tab title state machine (spinner / `❓` / deterministic emoji, reset on exit) and OSC 777 notification for turns ≥ 60 s.
@@ -54,7 +54,7 @@ Override the home directory with `PILE_HOME=/path/to/dir`.
 | `~/.pile/themes/*.json` | Custom terminal color themes |
 | `~/.pile/skills/*/SKILL.md` | Reusable skill definitions (also discovered from `<cwd>/.pile/skills/`) |
 | `~/.pile/agents/*.md` | Agent profile definitions (also discovered from `<cwd>/.pile/agents/`) |
-| `~/.pile/keybindings.json` | Keybinding overrides (honors `app.tools.expand` alongside built-in `Ctrl+O` expand/collapse and `Ctrl+C` cancel/quit) |
+| `~/.pile/keybindings.json` | Keybinding overrides (honors `app.tools.expand` alongside built-in `Ctrl+O` expand/collapse, `Ctrl+P` palette, `Shift+Tab` mode cycle, `Ctrl+S` stash/swap draft, `Shift+Enter`/`Ctrl+J` newline, `Ctrl+C` cancel/clear draft/quit, `@file` attach, and `!<cmd>` shell escape) |
 
 ### Layering an External Config Directory (Optional)
 
@@ -84,7 +84,7 @@ node dist/src/cli.js --refresh-registry
 # List discovered ACP agents
 node dist/src/cli.js --list-agents
 
-# Start interactive TUI (uses settings.json defaultAgent or auto-selects local binary)
+# Start interactive TUI (uses settings.json defaultAgent or auto-selects an available agent)
 node dist/src/cli.js
 
 # Pick a specific agent

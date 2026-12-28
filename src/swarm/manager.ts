@@ -62,10 +62,19 @@ export interface SwarmRunOptions {
   ) => Promise<AgentDriver>;
 }
 
+const STATUS_ORDER: Record<SwarmTaskStatus, number> = {
+  running: 0,
+  failed: 1,
+  pending: 2,
+  completed: 3,
+  cancelled: 4,
+};
+
 interface InternalTaskRecord {
   task: SwarmTaskResult;
   cancelRequested: boolean;
   driver?: AgentDriver;
+  driverClosePromise?: Promise<void>;
   sessionId?: string;
   outputBytes: number;
   outputTruncated: boolean;
@@ -351,7 +360,32 @@ export class SwarmManager extends EventEmitter {
 
   async close(): Promise<void> {
     this.closed = true;
-    await this.cancelAll();
+    const closePromises: Promise<void>[] = [];
+    let changed = false;
+
+    for (const record of this.records.values()) {
+      if (!isTerminalStatus(record.task.status)) {
+        this.markCancelled(record, false);
+        changed = true;
+      }
+      const driver = record.driver;
+      if (driver) {
+        if (record.sessionId) {
+          // Best-effort cancel signal; never block shutdown on a stalled cancel().
+          void Promise.resolve()
+            .then(() => driver.cancel(record.sessionId!))
+            .catch(() => {});
+        }
+        closePromises.push(this.closeRecordDriverOnce(record, driver));
+      }
+    }
+
+    if (changed) {
+      this.emitUpdate();
+    }
+    if (closePromises.length > 0) {
+      await Promise.allSettled(closePromises);
+    }
 
     const active: Promise<SwarmTaskResult>[] = [];
     for (const record of this.records.values()) {
@@ -403,13 +437,47 @@ export class SwarmManager extends EventEmitter {
     }
   }
 
-  private async requestDriverCancel(record: InternalTaskRecord): Promise<void> {
-    if (!record.driver || !record.sessionId) return;
-    try {
-      await record.driver.cancel(record.sessionId);
-    } catch {
-      // Best-effort cancellation; cleanup happens in executeRecord's finally block.
+  private closeRecordDriverOnce(record: InternalTaskRecord, driver?: AgentDriver): Promise<void> {
+    if (record.driverClosePromise) {
+      return record.driverClosePromise;
     }
+    const target = driver ?? record.driver;
+    if (!target) {
+      return Promise.resolve();
+    }
+    if (record.driver === target) {
+      record.driver = undefined;
+    }
+    record.driverClosePromise = Promise.resolve()
+      .then(() => target.close())
+      .catch(() => {
+        // Ignore close errors so task outcome and shutdown remain clean.
+      });
+    return record.driverClosePromise;
+  }
+
+  private async requestDriverCancel(record: InternalTaskRecord): Promise<void> {
+    const driver = record.driver;
+    if (!driver) return;
+    if (record.sessionId) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve()
+            .then(() => driver.cancel(record.sessionId!))
+            .catch(() => {
+              // Best-effort cancellation; force close below.
+            }),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 250);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    await this.closeRecordDriverOnce(record, driver);
   }
 
   private appendOutput(record: InternalTaskRecord, chunk: string): void {
@@ -637,13 +705,11 @@ export class SwarmManager extends EventEmitter {
         }
       }
       if (driver) {
-        try {
-          await driver.close();
-        } catch {
-          // ignore close errors so task outcome is preserved
-        }
+        await this.closeRecordDriverOnce(record, driver);
       }
-      record.driver = undefined;
+      if (record.driver === driver) {
+        record.driver = undefined;
+      }
       this.emitUpdate();
     }
 
@@ -655,28 +721,12 @@ function selectVisibleTasks(tasks: readonly SwarmTaskResult[]): {
   visible: SwarmTaskResult[];
   hiddenCount: number;
 } {
-  if (tasks.length <= MAX_VISIBLE_ROWS) {
-    return { visible: [...tasks], hiddenCount: 0 };
+  const sorted = [...tasks].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
+  if (sorted.length <= MAX_VISIBLE_ROWS) {
+    return { visible: sorted, hiddenCount: 0 };
   }
-  const active: SwarmTaskResult[] = [];
-  const finished: SwarmTaskResult[] = [];
-  for (const t of tasks) {
-    if (t.status === "running") {
-      active.push(t);
-    } else if (t.status === "pending") {
-      active.push(t);
-    } else {
-      finished.push(t);
-    }
-  }
-  // Sort active so running tasks appear before pending tasks.
-  active.sort((a, b) => {
-    if (a.status === b.status) return 0;
-    return a.status === "running" ? -1 : 1;
-  });
-  const combined = [...active, ...finished];
-  const visible = combined.slice(0, MAX_VISIBLE_ROWS);
-  return { visible, hiddenCount: tasks.length - visible.length };
+  const visible = sorted.slice(0, MAX_VISIBLE_ROWS);
+  return { visible, hiddenCount: sorted.length - visible.length };
 }
 
 function statusGlyph(status: SwarmTaskStatus, theme: ThemeFns, spinnerFrame: number): string {
@@ -754,9 +804,34 @@ export function renderSwarmBar(
 
     let row: string;
     if (titleBudget >= 6) {
-      const shownTitle = truncateToWidth(title, titleBudget);
-      const titleStyled = task.status === "running" ? theme.text(shownTitle) : theme.muted(shownTitle);
-      row = `${glyph} ${theme.bold(agent)}  ${titleStyled}${suffix}`;
+      let bodyText = title;
+      let extraStyled = "";
+      if (task.status === "running" && task.lastLine) {
+        const lastClean = safeSegment(task.lastLine);
+        const spare = titleBudget - visibleWidth(title);
+        if (lastClean && spare >= 12) {
+          const preview = truncateToWidth(lastClean, spare - 3);
+          extraStyled = theme.dim(` · ${preview}`);
+        } else {
+          bodyText = truncateToWidth(title, titleBudget);
+        }
+      } else if (task.error && (task.status === "failed" || task.status === "completed" || task.status === "cancelled")) {
+        const errClean = safeSegment(task.error);
+        const spare = titleBudget - visibleWidth(title);
+        if (errClean && spare >= 12) {
+          const preview = truncateToWidth(errClean, spare - 3);
+          extraStyled =
+            task.status === "failed"
+              ? theme.error(` · ${preview}`)
+              : theme.warning(` · ${preview}`);
+        } else {
+          bodyText = truncateToWidth(title, titleBudget);
+        }
+      } else {
+        bodyText = truncateToWidth(title, titleBudget);
+      }
+      const titleStyled = task.status === "running" ? theme.text(bodyText) : theme.muted(bodyText);
+      row = `${glyph} ${theme.bold(agent)}  ${titleStyled}${extraStyled}${suffix}`;
     } else if (maxWidth - visibleWidth(glyph) - 1 - suffixW >= 6) {
       const compactTitleBudget = maxWidth - visibleWidth(glyph) - 1 - suffixW;
       const shownTitle = truncateToWidth(title, compactTitleBudget);

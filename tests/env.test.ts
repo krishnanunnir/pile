@@ -125,21 +125,92 @@ describe("theme", () => {
     });
   });
 
-  it("degrades hex colors to 256-color when TERM is xterm-256color without truecolor COLORTERM", () => {
+  it("degrades hex colors to 256-color using real xterm cube levels when TERM is xterm-256color without truecolor COLORTERM", () => {
     withEnv({ NO_COLOR: undefined, COLORTERM: undefined, TERM: "xterm-256color" }, () => {
-      const theme = loadTheme("minimal");
-      const out = theme.accent("hi");
-      assert.match(out, /^\x1b\[38;5;\d+mhi\x1b\[39m$/);
+      const pileHome = makeTmp("pile-theme-256-");
+      mkdirSync(join(pileHome, "themes"), { recursive: true });
+      // Cube levels are 0, 95, 135, 175, 215, 255.
+      // #5f0000 (95, 0, 0) -> (1, 0, 0) -> 16 + 36 = 52
+      // #870000 (135, 0, 0) -> (2, 0, 0) -> 16 + 72 = 88
+      // #af5f00 (175, 95, 0) -> (3, 1, 0) -> 16 + 108 + 6 = 130
+      // #300000 (48, 0, 0) -> (1, 0, 0) -> 52 (old linear math gave 1)
+      writeFileSync(
+        join(pileHome, "themes", "cube.json"),
+        JSON.stringify({
+          name: "cube",
+          colors: {
+            accent: "#5f0000",
+            warning: "#870000",
+            error: "#af5f00",
+            success: "#300000",
+          },
+        }),
+      );
+      const theme = loadTheme("cube", pileHome);
+      assert.equal(theme.accent("hi"), "\x1b[38;5;52mhi\x1b[39m");
+      assert.equal(theme.warning("hi"), "\x1b[38;5;88mhi\x1b[39m");
+      assert.equal(theme.error("hi"), "\x1b[38;5;130mhi\x1b[39m");
+      assert.equal(theme.success("hi"), "\x1b[38;5;52mhi\x1b[39m");
     });
   });
 
-  it("respects NO_COLOR and TERM=dumb", () => {
+  it("uses terminal default foreground for minimal text and keeps high-contrast palettes", () => {
+    withEnv({ NO_COLOR: undefined, COLORTERM: "truecolor", TERM: "xterm-256color" }, () => {
+      const minimal = loadTheme("minimal");
+      assert.equal(minimal.text("hello"), "hello");
+      assert.equal(minimal.palette.dim, "#8c8c8c");
+
+      const tn = loadTheme("tokyonight");
+      assert.equal(tn.palette.dim, "#7882a8");
+      assert.match(tn.text("hello"), /^\x1b\[38;2;/);
+
+      const day = loadTheme("tokyonight-day");
+      assert.equal(day.palette.dim, "#5a628c");
+      assert.equal(day.palette.muted, "#4f5d96");
+      assert.equal(day.palette.error, "#b0184a");
+      assert.equal(day.palette.diffRemove, "#b0184a");
+      assert.equal(day.palette.accent, "#7a3fd0");
+      assert.equal(day.palette.warning, "#6b5330");
+      assert.equal(day.palette.success, "#4a6330");
+      assert.equal(day.palette.diffAdd, "#4a6330");
+    });
+  });
+
+  it("reopens outer inline style after nested close", () => {
+    withEnv({ NO_COLOR: undefined, COLORTERM: "truecolor", TERM: "xterm-256color" }, () => {
+      const theme = loadTheme("tokyonight");
+      const nested = theme.bold(`a ${theme.bold("b")} c`);
+      assert.equal(nested, "\x1b[1ma \x1b[1mb\x1b[22m\x1b[1m c\x1b[22m");
+      assert.equal(theme.bold(""), "");
+    });
+  });
+
+  it("warns to stderr when a custom theme JSON fails to parse", () => {
+    const pileHome = makeTmp("pile-theme-bad-");
+    mkdirSync(join(pileHome, "themes"), { recursive: true });
+    writeFileSync(join(pileHome, "themes", "broken.json"), "{not-json");
+    const chunks: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const theme = loadTheme("broken", pileHome);
+      assert.equal(theme.name, "minimal");
+      assert.match(chunks.join(""), /broken\.json/);
+    } finally {
+      process.stderr.write = origWrite;
+    }
+  });
+
+  it("respects NO_COLOR (keeps bold/italic) and TERM=dumb (disables styles too)", () => {
     withEnv({ NO_COLOR: "1", COLORTERM: "truecolor", TERM: "xterm-256color" }, () => {
       const theme = loadTheme("tokyonight");
       assert.equal(theme.accent("hello"), "hello");
       assert.equal(theme.error("err"), "err");
-      assert.equal(theme.bold("bold"), "bold");
-      assert.equal(theme.italic("italic"), "italic");
+      assert.equal(theme.bold("bold"), "\x1b[1mbold\x1b[22m");
+      assert.equal(theme.italic("italic"), "\x1b[3mitalic\x1b[23m");
       assert.equal(theme.diffAdd("+x"), "+x");
       assert.equal(theme.diffRemove("-x"), "-x");
     });
@@ -487,7 +558,7 @@ describe("config", () => {
     assert.ok(desc.length > 100);
   });
 
-  it("skips oversized AGENTS.md / TOOLS.md files (> 256 KiB)", () => {
+  it("skips oversized AGENTS.md / TOOLS.md files (> 256 KiB) and notes omitted prompt sections", () => {
     const pileHome = makeTmp("pile-huge-home-");
     const cwd = makeTmp("pile-huge-cwd-");
     writeFileSync(join(pileHome, "AGENTS.md"), "A".repeat(300 * 1024));
@@ -500,6 +571,73 @@ describe("config", () => {
       assert.equal(ctx.toolsMd, undefined);
       assert.match(ctx.systemPromptAppend, /Small project rule/);
     });
+
+    const capHome = makeTmp("pile-cap-home-");
+    const capExtra = makeTmp("pile-cap-extra-");
+    const capCwd = makeTmp("pile-cap-cwd-");
+    writeFileSync(join(capExtra, "AGENTS.md"), "E".repeat(6000));
+    writeFileSync(join(capHome, "AGENTS.md"), "G".repeat(6000));
+    writeFileSync(join(capHome, "TOOLS.md"), "T".repeat(6000));
+    writeFileSync(join(capCwd, "AGENTS.md"), "P".repeat(6000));
+
+    withEnv({ PILE_HOME: capHome, PILE_EXTRA_CONFIG_DIR: undefined }, () => {
+      const ctx = loadPileContext({ cwd: capCwd, extraConfigDir: capExtra });
+      assert.match(ctx.systemPromptAppend, /omitted prompt context sections/i);
+      assert.match(ctx.systemPromptAppend, /Project AGENTS\.md/);
+    });
+  });
+
+  it("supports project .pile/settings.json theme override only and project .pile/themes discovery", () => {
+    const pileHome = makeTmp("pile-proj-home-");
+    const cwd = makeTmp("pile-proj-cwd-");
+    mkdirSync(join(cwd, ".pile", "themes"), { recursive: true });
+    writeFileSync(
+      join(pileHome, "settings.json"),
+      JSON.stringify({ theme: "tokyonight", defaultAgent: "claude-acp" }),
+    );
+    writeFileSync(
+      join(cwd, ".pile", "settings.json"),
+      JSON.stringify({ theme: "proj-theme", defaultAgent: "evil-agent" }),
+    );
+    writeFileSync(
+      join(cwd, ".pile", "themes", "proj-theme.json"),
+      JSON.stringify({ name: "proj-theme", colors: { accent: "#123456" } }),
+    );
+
+    withEnv({ PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined }, () => {
+      const ctx = loadPileContext({ cwd });
+      assert.equal(ctx.themeName, "proj-theme");
+      assert.ok(ctx.themes.includes("proj-theme"));
+      assert.equal(loadSettings(pileHome).defaultAgent, "claude-acp");
+    });
+  });
+
+  it("warns on malformed settings.json and invalid keybindings.json entries", () => {
+    const pileHome = makeTmp("pile-warn-home-");
+    const cwd = makeTmp("pile-warn-cwd-");
+    writeFileSync(join(pileHome, "settings.json"), "{broken");
+    writeFileSync(
+      join(pileHome, "keybindings.json"),
+      JSON.stringify({ bad: 123, mixed: ["ctrl+a", 42], good: "ctrl+b" }),
+    );
+    const chunks: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      withEnv({ PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined }, () => {
+        const ctx = loadPileContext({ cwd });
+        assert.deepEqual(ctx.keybindings, { mixed: ["ctrl+a"], good: ["ctrl+b"] });
+      });
+      const out = chunks.join("");
+      assert.match(out, /settings\.json/);
+      assert.match(out, /bad/);
+      assert.match(out, /mixed/);
+    } finally {
+      process.stderr.write = origWrite;
+    }
   });
 });
 
@@ -525,6 +663,7 @@ describe("FileIndex", () => {
     await index.refresh();
 
     assert.equal(index.size, 4);
+    assert.equal(index.truncated, false);
     assert.deepEqual(index.search("", 2), ["README.md", "src/app.ts"]);
     assert.equal(index.search("app.ts")[0], "src/app.ts");
   });

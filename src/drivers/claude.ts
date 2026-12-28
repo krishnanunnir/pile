@@ -33,6 +33,7 @@ const MAX_STDERR_REMAINDER_CHARS = 64 * 1024;
 const STDERR_DRAIN_TIMEOUT_MS = 150;
 const INIT_TIMEOUT_MS = 30_000;
 const CONTROL_TIMEOUT_MS = 15_000;
+const MAX_AVAILABLE_COMMANDS = 50;
 
 const DEFAULT_BASE_ARGS = [
   "-p",
@@ -65,11 +66,17 @@ const DEFAULT_MODES: SessionMode[] = [
   { id: "bypassPermissions", name: "Bypass permissions", description: "Bypass all permission checks" },
 ];
 
-const PERMISSION_OPTIONS: PermissionOption[] = [
-  { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-  { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
-  { optionId: "deny", name: "Deny", kind: "reject_once" },
-];
+function buildPermissionOptions(toolName: string): PermissionOption[] {
+  return [
+    { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+    {
+      optionId: "allow_always",
+      name: `Allow all ${toolName} this session`,
+      kind: "allow_always",
+    },
+    { optionId: "deny", name: "Deny", kind: "reject_once" },
+  ];
+}
 
 interface ClaudeModelInfo {
   value: string;
@@ -197,6 +204,82 @@ function buildToolTitle(name: string, input: unknown): string {
   return name;
 }
 
+function buildPermissionTitle(
+  name: string,
+  input: unknown,
+  decisionReason?: string,
+): string {
+  let detail = "";
+  if (isRecord(input)) {
+    for (const key of ["command", "file_path", "path", "pattern", "query", "url", "description"]) {
+      const val = input[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        detail = val.replace(/\s+/g, " ").trim();
+        break;
+      }
+    }
+  }
+  const base = detail ? `${name} ${detail}` : name;
+  if (decisionReason && decisionReason.trim().length > 0) {
+    const reason = decisionReason.trim();
+    if (!base.includes(reason)) {
+      return detail ? `${base} — ${reason}` : reason;
+    }
+  }
+  return base;
+}
+
+function buildEditDiffContent(name: string, input: unknown): ToolCallContent[] {
+  if (!isRecord(input)) return [];
+  const filePath =
+    typeof input.file_path === "string" && input.file_path.trim().length > 0
+      ? input.file_path
+      : typeof input.path === "string" && input.path.trim().length > 0
+        ? input.path
+        : undefined;
+  if (!filePath) return [];
+  const lower = name.toLowerCase();
+  if (
+    lower === "edit" &&
+    typeof input.old_string === "string" &&
+    typeof input.new_string === "string"
+  ) {
+    return [
+      {
+        type: "diff",
+        path: filePath,
+        oldText: input.old_string,
+        newText: input.new_string,
+      },
+    ];
+  }
+  if (lower === "write" && typeof input.content === "string") {
+    return [
+      {
+        type: "diff",
+        path: filePath,
+        oldText: null,
+        newText: input.content,
+      },
+    ];
+  }
+  return [];
+}
+
+function capCommands(commands: AvailableCommand[]): AvailableCommand[] {
+  if (commands.length <= MAX_AVAILABLE_COMMANDS) return commands;
+  const core: AvailableCommand[] = [];
+  const plugin: AvailableCommand[] = [];
+  for (const cmd of commands) {
+    if (cmd.name.includes(":")) plugin.push(cmd);
+    else core.push(cmd);
+  }
+  plugin.sort(
+    (a, b) => a.description.length - b.description.length || a.name.localeCompare(b.name),
+  );
+  return [...core, ...plugin].slice(0, MAX_AVAILABLE_COMMANDS);
+}
+
 function extractToolLocations(input: unknown, blockedPath?: string): ToolCallLocation[] {
   const locations: ToolCallLocation[] = [];
   if (isRecord(input)) {
@@ -297,14 +380,22 @@ function sumUsageTokens(rawUsage: Record<string, unknown>): number {
   return inputTokens + cacheReadTokens + cacheCreateTokens + outputTokens;
 }
 
-function extractContextWindow(modelUsage: unknown): number {
+function extractContextWindow(modelUsage: unknown, preferredKeys: string[] = []): number {
   if (!isRecord(modelUsage)) return 0;
-  for (const entry of Object.values(modelUsage)) {
+  for (const key of preferredKeys) {
+    if (!key) continue;
+    const entry = modelUsage[key];
     if (isRecord(entry) && typeof entry.contextWindow === "number" && entry.contextWindow > 0) {
       return entry.contextWindow;
     }
   }
-  return 0;
+  let maxWindow = 0;
+  for (const entry of Object.values(modelUsage)) {
+    if (isRecord(entry) && typeof entry.contextWindow === "number" && entry.contextWindow > maxWindow) {
+      maxWindow = entry.contextWindow;
+    }
+  }
+  return maxWindow;
 }
 
 function formatEffortLabel(level: string): string {
@@ -1017,7 +1108,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     }
 
     if (Array.isArray(payload.commands)) {
-      this.availableCommands = payload.commands
+      const parsed = payload.commands
         .filter((c): c is ClaudeCommandInfo => isRecord(c) && typeof c.name === "string")
         .map((c) => ({
           name: c.name,
@@ -1026,6 +1117,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
             ? { input: { hint: c.argumentHint.trim() } }
             : {}),
         }));
+      this.availableCommands = capCommands(parsed);
     }
   }
 
@@ -1088,6 +1180,19 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     cwd: string;
     systemPromptAppend?: string;
   }): Promise<SessionState> {
+    const prevConfig: SpawnConfig | null = this.spawnConfig
+      ? {
+          ...this.spawnConfig,
+          ...(this.hasUsedConversation && this.claudeSessionId && !this.spawnConfig.resumeSessionId
+            ? { resumeSessionId: this.claudeSessionId }
+            : {}),
+        }
+      : null;
+    const prevHasUsed = this.hasUsedConversation;
+    const prevActiveSessionId = this.activeSessionId;
+    const prevClaudeSessionId = this.claudeSessionId;
+    const prevAllowAlways = new Set(this.allowAlwaysTools);
+
     const desired: SpawnConfig = {
       cwd: params.cwd,
       resumeSessionId: params.sessionId,
@@ -1096,7 +1201,25 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
         : {}),
     };
 
-    await this.spawnAndInitialize(desired);
+    try {
+      await this.spawnAndInitialize(desired);
+    } catch (err) {
+      if (!this.closed && prevConfig) {
+        try {
+          await this.spawnAndInitialize(prevConfig);
+          this.hasUsedConversation = prevHasUsed;
+          this.activeSessionId = prevActiveSessionId;
+          this.claudeSessionId = prevClaudeSessionId;
+          this.allowAlwaysTools.clear();
+          for (const key of prevAllowAlways) {
+            this.allowAlwaysTools.add(key);
+          }
+        } catch {
+          // Best-effort recovery; preserve original load error.
+        }
+      }
+      throw err;
+    }
 
     this.hasUsedConversation = true;
     this.activeSessionId = params.sessionId;
@@ -1268,6 +1391,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
           `Unsupported effort level "${value}" for model "${this.selectedModel}" (expected: ${levels.join(", ")})`,
         );
       }
+      const prevEffort = this.selectedEffort;
       this.selectedEffort = value;
       if (this.child) {
         try {
@@ -1278,13 +1402,15 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
             },
             CONTROL_TIMEOUT_MS,
           );
-        } catch {
+        } catch (err) {
+          this.selectedEffort = prevEffort;
+          const detail = err instanceof Error ? err.message : String(err);
           this.emitEvent({
             type: "notice",
             sessionId,
-            severity: "info",
-            title: "Effort level updated",
-            description: `Effort level "${value}" will take effect on the next session.`,
+            severity: "warning",
+            title: "Effort level not changed",
+            description: `Failed to apply effort level "${value}" (${detail}); reverted to "${prevEffort ?? "default"}".`,
           });
         }
       }
@@ -1437,10 +1563,10 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
       const request: PermissionRequestEvent = {
         id: permId,
         sessionId,
-        title: decisionReason || buildToolTitle(toolName, input),
+        title: buildPermissionTitle(toolName, input, decisionReason),
         kind: mapToolKind(toolName),
         ...(locations.length > 0 ? { locations } : {}),
-        options: PERMISSION_OPTIONS,
+        options: buildPermissionOptions(toolName),
         resolve: done,
       };
       this.emitEvent({ type: "permission_request", request });
@@ -1537,9 +1663,10 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
       Array.isArray(msg.slash_commands) &&
       msg.slash_commands.length > 0
     ) {
-      this.availableCommands = msg.slash_commands
+      const parsed = msg.slash_commands
         .filter((name): name is string => typeof name === "string" && name.length > 0)
         .map((name) => ({ name, description: "" }));
+      this.availableCommands = capCommands(parsed);
       session.availableCommands = [...this.availableCommands];
       this.emitEvent({
         type: "commands",
@@ -1589,7 +1716,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
             name,
             kind: mapToolKind(name),
             status: "in_progress",
-            content: [],
+            content: buildEditDiffContent(name, rawInput),
             locations: extractToolLocations(rawInput),
             ...(rawInput !== undefined ? { rawInput } : {}),
             startedAt: Date.now(),
@@ -1652,11 +1779,13 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
           const existing = session.tools.get(buf.toolCallId);
           if (existing) {
             const name = existing.name ?? "tool";
+            const diffContent = buildEditDiffContent(name, parsed);
             const updated: ToolCallState = {
               ...existing,
               rawInput: parsed,
               title: buildToolTitle(name, parsed),
               locations: extractToolLocations(parsed),
+              content: diffContent.length > 0 ? diffContent : existing.content,
             };
             session.tools.set(updated.toolCallId, updated);
             this.emitEvent({ type: "tool_call", sessionId, tool: updated });
@@ -1707,6 +1836,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
         const name = typeof block.name === "string" ? block.name : "tool";
         const rawInput = block.input;
         const existing = session.tools.get(block.id);
+        const diffContent = buildEditDiffContent(name, rawInput);
         const tool: ToolCallState = existing
           ? {
               ...existing,
@@ -1714,6 +1844,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
               kind: mapToolKind(name),
               title: buildToolTitle(name, rawInput),
               locations: extractToolLocations(rawInput),
+              content: diffContent.length > 0 ? diffContent : existing.content,
               ...(rawInput !== undefined ? { rawInput } : {}),
             }
           : {
@@ -1722,7 +1853,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
               name,
               kind: mapToolKind(name),
               status: "in_progress",
-              content: [],
+              content: diffContent,
               locations: extractToolLocations(rawInput),
               ...(rawInput !== undefined ? { rawInput } : {}),
               startedAt: Date.now(),
@@ -1748,10 +1879,16 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
       const outputText = extractToolResultText(block.content);
       const existing = session.tools.get(block.tool_use_id);
       const now = Date.now();
-      const content: ToolCallContent[] =
-        outputText.length > 0
-          ? [{ type: "content", content: { type: "text", text: outputText } }]
+      const existingDiffs =
+        !isError && existing
+          ? existing.content.filter((item) => item.type === "diff")
           : [];
+      const content: ToolCallContent[] =
+        existingDiffs.length > 0
+          ? existingDiffs
+          : outputText.length > 0
+            ? [{ type: "content", content: { type: "text", text: outputText } }]
+            : [];
 
       const tool: ToolCallState = existing
         ? {
@@ -1786,7 +1923,13 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     const session = this.ensureSession(sessionId);
 
     const rawResultUsage = isRecord(msg.usage) ? msg.usage : undefined;
-    const contextWindow = extractContextWindow(msg.modelUsage);
+    const activeModelInfo = this.getActiveModelInfo();
+    const preferredModels = [
+      activeModelInfo?.resolvedModel ?? "",
+      activeModelInfo?.value ?? "",
+      this.selectedModel !== "default" ? this.selectedModel : "",
+    ];
+    const contextWindow = extractContextWindow(msg.modelUsage, preferredModels);
     const size = contextWindow > 0 ? contextWindow : (session.usage?.size ?? 0);
     const costAmount =
       typeof msg.total_cost_usd === "number" ? msg.total_cost_usd : undefined;
@@ -1809,15 +1952,17 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
       this.emitEvent({ type: "usage", sessionId, usage });
     }
 
-    if (msg.is_error === true) {
+    const subtype = typeof msg.subtype === "string" ? msg.subtype : "";
+    if (
+      msg.is_error === true ||
+      (subtype.startsWith("error_") && subtype !== "error_interrupted")
+    ) {
       const errorText =
         typeof msg.result === "string" && msg.result.length > 0
           ? msg.result
           : Array.isArray(msg.errors) && msg.errors.length > 0
             ? msg.errors.map(String).join("; ")
-            : typeof msg.subtype === "string"
-              ? msg.subtype
-              : "Unknown error";
+            : subtype || "Unknown error";
       this.emitEvent({
         type: "notice",
         sessionId,

@@ -28,7 +28,7 @@ export interface DropdownOptions {
   emptyText?: string;
   onSelect: (item: DropdownItem) => void;
   onCancel: () => void;
-  onHighlight?: (item: DropdownItem) => void;
+  onHighlight?: (item: DropdownItem | undefined) => void;
 }
 
 interface IndexedEntry {
@@ -37,7 +37,9 @@ interface IndexedEntry {
   description: string;
   meta: string;
   group: string;
-  searchText: string;
+  fuzzyText: string;
+  descLower: string;
+  metaLower: string;
 }
 
 const PASTE_START = "\x1b[200~";
@@ -90,8 +92,17 @@ function buildEntry(item: DropdownItem): IndexedEntry {
   const meta = item.meta ? sanitizeSingleLine(item.meta) : "";
   const group = item.group ? sanitizeSingleLine(item.group) : "";
   const keywords = item.keywords ? sanitizeSingleLine(item.keywords) : "";
-  const searchText = [label, description, meta, keywords].filter(Boolean).join(" ");
-  return { item, label, description, meta, group, searchText };
+  const fuzzyText = [label, keywords].filter(Boolean).join(" ");
+  return {
+    item,
+    label,
+    description,
+    meta,
+    group,
+    fuzzyText,
+    descLower: description.toLowerCase(),
+    metaLower: meta.toLowerCase(),
+  };
 }
 
 function extractBracketedPaste(data: string): string | null {
@@ -278,7 +289,7 @@ export class DropdownPicker implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Number.isFinite(width) ? Math.floor(width) : 0;
+    const safeWidth = Number.isFinite(width) ? Math.min(Math.floor(width), 100) : 0;
     if (safeWidth <= 0) return [];
 
     const theme = this.getTheme();
@@ -358,7 +369,20 @@ export class DropdownPicker implements Component {
   }
 
   private applyFilter(preferredId: string | undefined, preferActive: boolean): void {
-    this.filtered = fuzzyFilter(this.entries, this.query, (e) => e.searchText);
+    const trimmed = this.query.trim();
+    if (!trimmed) {
+      this.filtered = [...this.entries];
+    } else {
+      const fuzzyMatches = fuzzyFilter(this.entries, trimmed, (e) => e.fuzzyText);
+      const matchedSet = new Set(fuzzyMatches);
+      const qLower = trimmed.toLowerCase();
+      const subMatches = this.entries.filter(
+        (e) =>
+          !matchedSet.has(e) &&
+          (e.descLower.includes(qLower) || e.metaLower.includes(qLower)),
+      );
+      this.filtered = [...fuzzyMatches, ...subMatches];
+    }
 
     if (this.filtered.length === 0) {
       this.selectedIndex = -1;
@@ -404,9 +428,7 @@ export class DropdownPicker implements Component {
     const curId = cur?.id;
     if (curId === this.lastHighlightedId) return;
     this.lastHighlightedId = curId;
-    if (cur) {
-      this.options.onHighlight?.(cur);
-    }
+    this.options.onHighlight?.(cur);
   }
 
   private findFirstEnabled(): number {
@@ -747,12 +769,12 @@ export class DropdownPicker implements Component {
 
   private renderBottomBorder(theme: ThemeFns, innerWidth: number): string {
     const hints = this.searchable
-      ? ["↑/↓ · enter select · esc cancel", "↑/↓ · ↵ · esc", "esc"]
+      ? ["↑/↓ · Enter select · Esc cancel", "↑/↓ · ↵ · Esc", "Esc"]
       : [
-          "↑/↓ · 1-9 · enter select · esc cancel",
-          "↑/↓ · enter select · esc cancel",
-          "↑/↓ · ↵ · esc",
-          "esc",
+          "↑/↓ · 1-9 · Enter select · Esc cancel",
+          "↑/↓ · Enter select · Esc cancel",
+          "↑/↓ · ↵ · Esc",
+          "Esc",
         ];
 
     const chosen = hints.find((h) => visibleWidth(h) + 4 <= innerWidth);

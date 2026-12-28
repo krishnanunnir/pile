@@ -8,6 +8,7 @@ import { stripTerminalSequences, visibleWidth } from "../src/tui/ansi.js";
 import type { PermissionRequestEvent, ThemeFns, ToolCallState } from "../src/types.js";
 import {
   BUILTIN_COMMANDS,
+  commandRequiresArg,
   matchSlashCommands,
   parseSlashCommand,
 } from "../src/tui/commands.js";
@@ -74,9 +75,11 @@ describe("tool-view: formatDuration", () => {
     assert.equal(formatDuration(Number.POSITIVE_INFINITY), "0ms");
     assert.equal(formatDuration(420), "420ms");
     assert.equal(formatDuration(999), "999ms");
+    assert.equal(formatDuration(999.6), "1.0s");
     assert.equal(formatDuration(1000), "1.0s");
     assert.equal(formatDuration(1240), "1.2s");
     assert.equal(formatDuration(59900), "59.9s");
+    assert.equal(formatDuration(59999), "1m 00s");
     assert.equal(formatDuration(60000), "1m 00s");
     assert.equal(formatDuration(65000), "1m 05s");
     assert.equal(formatDuration(125400), "2m 05s");
@@ -103,6 +106,9 @@ describe("tool-view: sanitizeTerminalText", () => {
     const single = sanitizeTerminalText(hostile, { multiline: false });
     assert.equal(single, "okred line2 indented line3");
     assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(single));
+
+    // Bidi override characters must be stripped too.
+    assert.equal(sanitizeTerminalText("a\u202eb\u2066c", { multiline: false }), "abc");
   });
 });
 
@@ -162,6 +168,32 @@ describe("tool-view: summarizeToolCall", () => {
       }),
     );
     assert.equal(multiNoTitle.target, "2 files");
+  });
+
+  it("prefers pattern/query for search and supports dir key for list_files", () => {
+    const search = summarizeToolCall(
+      makeTool({
+        kind: "search",
+        name: "grep",
+        title: "Search files",
+        locations: [{ path: "/repo/src/tui" }],
+        rawInput: { pattern: "FooterBar", path: "/repo/src/tui" },
+      }),
+    );
+    assert.equal(search.verb, "search");
+    assert.ok(search.target.includes("FooterBar"));
+
+    const listDir = summarizeToolCall(
+      makeTool({
+        kind: "search",
+        name: "list_files",
+        title: "List",
+        locations: [],
+        rawInput: { dir: "/repo/src/env" },
+      }),
+    );
+    assert.equal(listDir.verb, "search");
+    assert.ok(listDir.target.includes("src/env"));
   });
 
   it("handles regex metacharacters in tool.name without throwing", () => {
@@ -351,6 +383,67 @@ describe("tool-view: renderToolLine", () => {
     const expanded = renderToolLine(tool, identityTheme, 80, true);
     assert.ok(expanded.some((l) => stripTerminalSequences(l).includes("added line 7")));
   });
+
+  it("shows error tail when failed & expanded, colors ---/+++ inside hunk, splits diff budget evenly, and skips diff detection on failure", () => {
+    const manyLines = Array.from({ length: 30 }, (_, i) => `err line ${i + 1}`).join("\n");
+    const failedExpanded = renderToolLine(
+      makeTool({
+        kind: "execute",
+        status: "failed",
+        locations: [],
+        content: [{ type: "content", content: { type: "text", text: manyLines } }],
+      }),
+      identityTheme,
+      80,
+      true,
+    );
+    const failedPlain = failedExpanded.map((l) => stripTerminalSequences(l)).join("\n");
+    assert.ok(failedPlain.includes("6 earlier lines"));
+    assert.ok(failedPlain.includes("err line 30"));
+    assert.ok(!failedPlain.includes("err line 1\n"));
+
+    // --- / +++ inside a hunk must be colored as remove/add, not dim headers.
+    const hunkDiff = [
+      "diff --git a/f.md b/f.md",
+      "--- a/f.md",
+      "+++ b/f.md",
+      "@@ -1,2 +1,2 @@",
+      "--- old rule",
+      "+++ new rule",
+    ].join("\n");
+    const hunkLines = renderToolLine(
+      makeTool({
+        kind: "edit",
+        content: [{ type: "content", content: { type: "text", text: hunkDiff } }],
+      }),
+      identityTheme,
+      80,
+      true,
+    );
+    assert.ok(hunkLines.some((l) => l.includes("\x1b[31m  - -- old rule\x1b[0m")));
+    assert.ok(hunkLines.some((l) => l.includes("\x1b[32m  + ++ new rule\x1b[0m")));
+
+    // Collapsed diff splits budget evenly between - and +.
+    const oldBig = Array.from({ length: 10 }, (_, i) => `old ${i + 1}`).join("\n");
+    const newBig = Array.from({ length: 10 }, (_, i) => `new ${i + 1}`).join("\n");
+    const split = renderDiffLines(oldBig, newBig, identityTheme, 80, 8, true);
+    const splitPlain = split.map((l) => stripTerminalSequences(l));
+    assert.ok(splitPlain.some((l) => l.includes("  - old 1")));
+    assert.ok(splitPlain.some((l) => l.includes("  + new 1")));
+    assert.ok(splitPlain[splitPlain.length - 1].includes("(Ctrl+O)"));
+  });
+
+  it("caps right-aligned duration at column 100 and truncates path targets from start", () => {
+    const wide = renderToolLine(makeTool(), identityTheme, 200, false);
+    assert.equal(visibleWidth(wide[0]), 100);
+
+    const longPath = makeTool({
+      locations: [{ path: "/very/deep/nested/directory/structure/PermissionDialog.tsx" }],
+    });
+    const narrow = renderToolLine(longPath, identityTheme, 42, false);
+    const plain = stripTerminalSequences(narrow[0]);
+    assert.ok(plain.includes("PermissionDialog.tsx"));
+  });
 });
 
 describe("tool-view: renderPermissionPrompt", () => {
@@ -427,6 +520,25 @@ describe("tool-view: renderPermissionPrompt", () => {
       assert.ok(!l.includes("\x07"));
       assert.ok(!stripTerminalSequences(l).includes("\r"));
     }
+
+    // Caps width at 100, wraps long title, shows up to 6 locations + "+N more".
+    const manyLocsReq: PermissionRequestEvent = {
+      id: "perm-3",
+      sessionId: "s1",
+      title: `Allow running ${"very-long-command-arg ".repeat(8)}`,
+      kind: "execute",
+      locations: Array.from({ length: 8 }, (_, i) => ({ path: `/repo/src/file-${i + 1}.ts` })),
+      options: [{ optionId: "o1", name: "Allow once", kind: "allow_once" }],
+      resolve: () => {},
+    };
+    const capped = renderPermissionPrompt(manyLocsReq, 0, identityTheme, 150);
+    const cappedPlain = capped.map((l) => stripTerminalSequences(l));
+    for (const l of capped) {
+      assert.ok(visibleWidth(l) <= 100);
+    }
+    assert.ok(cappedPlain.some((l) => l.includes("/repo/src/file-6.ts")));
+    assert.ok(!cappedPlain.some((l) => l.includes("/repo/src/file-7.ts")));
+    assert.ok(cappedPlain.some((l) => l.includes("+2 more")));
   });
 });
 
@@ -480,8 +592,25 @@ describe("footer: renderFooterLine & git status", () => {
 
     const narrow40 = stripTerminalSequences(renderFooterLine(fullInfo, identityTheme, 40));
     assert.ok(narrow40.includes("pile"));
+    assert.ok(narrow40.includes("● ready"));
     assert.ok(!narrow40.includes("$0.04"));
     assert.ok(!narrow40.includes("ctx 42%"));
+
+    // High context (>= 75%) stays ahead of branch & model on narrow widths.
+    const highCtx40 = stripTerminalSequences(
+      renderFooterLine({ ...fullInfo, usedTokens: 80_000 }, identityTheme, 40),
+    );
+    assert.ok(highCtx40.includes("● ready"));
+    assert.ok(highCtx40.includes("ctx 80%"));
+
+    // Live elapsed timer from busyStartedAt.
+    const liveBar = new FooterBar(
+      { cwd: "/repo", dirty: false, agentId: "vibe", busy: true, busyStartedAt: Date.now() - 3200 },
+      identityTheme,
+    );
+    const liveText = stripTerminalSequences(liveBar.render(80)[0]);
+    liveBar.dispose();
+    assert.match(liveText, /⠋ 3\.\ds/);
   });
 
   it("omits NaN, Infinity, and negative cost or context token values", () => {
@@ -544,31 +673,45 @@ describe("footer: renderFooterLine & git status", () => {
       assert.equal(clean.branch, "main");
       assert.equal(clean.dirty, false);
 
-      // Detached HEAD
+      // Detached HEAD shows short commit SHA (@abc1234).
       execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: tmp, stdio: "ignore" });
       const detached = await getGitStatusAsync(tmp);
-      assert.equal(detached.branch, "HEAD");
+      assert.match(detached.branch ?? "", /^@[0-9a-f]{7,}$/);
       assert.equal(detached.dirty, false);
+
+      const waitFor = async (predicate: () => boolean, timeoutMs = 2000, intervalMs = 15) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await new Promise((r) => setTimeout(r, intervalMs));
+        }
+      };
 
       // Async FooterBar polling + dispose()
       let changeCount = 0;
       const bar = new FooterBar({ cwd: tmp, dirty: false, agentId: "vibe" }, identityTheme, () => {
         changeCount++;
       });
-      // Wait briefly for the async initial poll to complete.
-      await new Promise((r) => setTimeout(r, 250));
+      await waitFor(() => changeCount >= 1 && /^@[0-9a-f]{7,}$/.test(bar.getInfo().branch ?? ""));
       const rendered = bar.render(80);
       assert.equal(rendered.length, 1);
-      assert.ok(stripTerminalSequences(rendered[0]).includes("HEAD"));
+      assert.match(stripTerminalSequences(rendered[0]), /@[0-9a-f]{7,}/);
       assert.ok(visibleWidth(rendered[0]) <= 80);
       assert.ok(changeCount >= 1);
+
+      // Rebase state detection.
+      const rebaseDir = path.join(tmp, ".git", "rebase-merge");
+      fs.mkdirSync(rebaseDir, { recursive: true });
+      fs.writeFileSync(path.join(rebaseDir, "head-name"), "refs/heads/feat/rebase-me\n");
+      assert.equal((await getGitStatusAsync(tmp)).branch, "feat/rebase-me (rebase)");
+      fs.rmSync(rebaseDir, { recursive: true, force: true });
 
       // Switching cwd to non-repo clears branch cleanly.
       const nonRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pile-nongit-"));
       try {
         bar.update({ cwd: nonRepoDir });
         assert.equal(bar.getInfo().branch, undefined);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitFor(() => bar.getInfo().branch === undefined && bar.getInfo().dirty === false);
         assert.equal(bar.getInfo().branch, undefined);
         assert.equal(bar.getInfo().dirty, false);
       } finally {
@@ -628,9 +771,15 @@ describe("commands: parseSlashCommand & matchSlashCommands", () => {
       "collapse",
       "clear",
       "quit",
+      "exit",
     ]) {
       assert.ok(names.has(required), `missing builtin command /${required}`);
     }
+    assert.equal(commandRequiresArg({ name: "subagent", description: "", hint: "[agent] <task>" }), true);
+    assert.equal(commandRequiresArg({ name: "model", description: "", hint: "[model]" }), false);
+    assert.equal(commandRequiresArg({ name: "agent", description: "", hint: "<id>" }), true);
+    assert.equal(commandRequiresArg({ name: "help", description: "" }), false);
+    assert.equal(BUILTIN_COMMANDS.find((c) => c.name === "usage")?.description, "Show token usage and cost");
 
     const extra = [
       { name: "create_plan", description: "Plan work", input: { hint: "<goal>" } },

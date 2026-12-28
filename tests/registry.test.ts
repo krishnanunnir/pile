@@ -17,6 +17,7 @@ import {
   pickDefaultAgent,
   refreshRegistry,
   resolveAgents,
+  resolveSpawnCommand,
 } from "../src/acp/registry.js";
 import type { RegistryAgent, ResolvedAgent } from "../src/types.js";
 
@@ -209,7 +210,9 @@ describe("ACP registry", () => {
       assert.equal(fromWrapped[0].id, "wrapped-agent");
 
       assert.deepEqual(loadCustomAgents(missingPath), []);
-      assert.equal(warnings.length, 0);
+      assert.equal(warnings.length, 2);
+      assert.ok(warnings.some((w) => w.includes("index 1")));
+      assert.ok(warnings.some((w) => w.includes("index 2")));
 
       assert.deepEqual(loadCustomAgents(badCustomPath), []);
       assert.ok(warnings.some((w) => w.includes("bad-custom.json")));
@@ -845,18 +848,72 @@ describe("ACP registry", () => {
       launchHint: id,
     });
 
+    // Fastest native local drivers come first.
+    assert.equal(
+      pickDefaultAgent([
+        make("mistral-vibe", "local", true),
+        make("codex-acp", "local", true),
+        make("claude-acp", "local", true),
+      ])?.id,
+      "claude-acp",
+    );
+    assert.equal(
+      pickDefaultAgent([
+        make("mistral-vibe", "local", true),
+        make("codex-acp", "local", true),
+      ])?.id,
+      "codex-acp",
+    );
+    assert.equal(
+      pickDefaultAgent([
+        make("antigravity-acp", "local", true),
+        make("mistral-vibe", "local", true),
+      ])?.id,
+      "mistral-vibe",
+    );
+    assert.equal(
+      pickDefaultAgent([
+        make("antigravity-acp", "local", true),
+        make("vibe-acp", "local", true),
+      ])?.id,
+      "vibe-acp",
+    );
+    assert.equal(
+      pickDefaultAgent([
+        make("gemini", "local", true),
+        make("antigravity-acp", "local", true),
+      ])?.id,
+      "antigravity-acp",
+    );
+    assert.equal(
+      pickDefaultAgent([
+        make("pi-acp", "local", true),
+        make("gemini", "local", true),
+      ])?.id,
+      "gemini",
+    );
+
+    // Local agents are still preferred over non-local agents within the preference order.
     assert.equal(
       pickDefaultAgent([make("claude-acp", "registry", true), make("mistral-vibe", "local", true)])?.id,
       "mistral-vibe",
     );
     assert.equal(
+      pickDefaultAgent([make("codex-acp", "registry", true), make("gemini", "local", true)])?.id,
+      "gemini",
+    );
+
+    // Non-local fallback follows the same preference order.
+    assert.equal(
       pickDefaultAgent([make("pi-acp", "registry", true), make("claude-acp", "registry", true)])?.id,
       "claude-acp",
     );
     assert.equal(
-      pickDefaultAgent([make("gemini", "local", true), make("codex-acp", "registry", true)])?.id,
+      pickDefaultAgent([make("gemini", "registry", true), make("codex-acp", "registry", true)])?.id,
       "codex-acp",
     );
+
+    // Falls back to any available agent, or undefined if none are available.
     assert.equal(
       pickDefaultAgent([make("custom-only", "custom", true), make("claude-acp", "registry", false)])?.id,
       "custom-only",
@@ -1120,6 +1177,79 @@ describe("ACP registry", () => {
       else process.env.OPENAI_API_KEY = prevOpenAiKey;
       if (prevGroqKey === undefined) delete process.env.GROQ_API_KEY;
       else process.env.GROQ_API_KEY = prevGroqKey;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns with index/shape on malformed agents.json, warns on alias shadowing, labels reg version vs npx download hint, includes repo URL on unavailable entries, and wraps win32 .cmd shims safely", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const warnings: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: unknown) => {
+      warnings.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const badTop = path.join(dir, "bad-top.json");
+      writeJson(badTop, { nope: 1 });
+      assert.deepEqual(loadCustomAgents(badTop), []);
+      assert.ok(warnings.some((w) => w.includes("object{nope}")));
+
+      const shadowPath = path.join(dir, "shadow.json");
+      writeJson(shadowPath, [
+        { id: "bad-entry" },
+        { id: "claude", command: "/bin/echo" },
+      ]);
+      const loaded = loadCustomAgents(shadowPath);
+      assert.equal(loaded.length, 1);
+      assert.ok(warnings.some((w) => w.includes("index 0") && w.includes("object{id}")));
+      assert.ok(warnings.some((w) => w.includes('shadows built-in alias for "claude-acp"')));
+
+      writeExecutable(binDir, "vibe-acp");
+      writeExecutable(binDir, "npx");
+      const regPath = path.join(dir, "reg.json");
+      writeJson(regPath, [
+        { id: "mistral-vibe", name: "Mistral Vibe", version: "3.2.8" },
+        {
+          id: "codex-acp",
+          name: "Codex",
+          version: "0.1.0",
+          distribution: { npx: { package: "@agentclientprotocol/codex-acp" } },
+        },
+        {
+          id: "missing-agent",
+          name: "Missing",
+          repository: "https://github.com/example/missing-agent",
+        },
+      ]);
+      const resolved = resolveAgents({
+        registryPath: regPath,
+        customConfigPath: path.join(dir, "none.json"),
+        envPath: binDir,
+      });
+      assert.equal(resolved.find((a) => a.id === "mistral-vibe")?.version, "reg 3.2.8");
+      assert.match(
+        resolved.find((a) => a.id === "codex-acp")?.launchHint ?? "",
+        /may download on first run/,
+      );
+      assert.match(
+        resolved.find((a) => a.id === "missing-agent")?.launchHint ?? "",
+        /https:\/\/github\.com\/example\/missing-agent/,
+      );
+
+      const winCmd = resolveSpawnCommand("C:\\tools\\agent.cmd", ["--acp"], "win32");
+      assert.equal(winCmd.shell, false);
+      assert.deepEqual(winCmd.args, ["/d", "/s", "/c", "C:\\tools\\agent.cmd", "--acp"]);
+
+      const posix = resolveSpawnCommand("/usr/bin/agent", ["--acp"], "darwin");
+      assert.equal(posix.shell, false);
+      assert.equal(posix.command, "/usr/bin/agent");
+      assert.deepEqual(posix.args, ["--acp"]);
+    } finally {
+      process.stderr.write = origWrite;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

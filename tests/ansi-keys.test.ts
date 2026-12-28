@@ -27,12 +27,24 @@ describe("stripTerminalSequences", () => {
   it("strips DCS, APC/Kitty graphics, PM, and SOS sequences (7-bit and C1)", () => {
     assert.equal(stripTerminalSequences("x\x1bPq#0;2;0;0;0\x1b\\y"), "xy");
     assert.equal(stripTerminalSequences("x\x90dcs\x9cy"), "xy");
-    assert.equal(stripTerminalSequences("x\x1b_Ga=T,f=100;AAAA\nBBBB\x1b\\y"), "xy");
+    assert.equal(stripTerminalSequences("x\x1b_Ga=T,f=100;AAAABBBB\x1b\\y"), "xy");
     assert.equal(stripTerminalSequences("x\x9fapc-c1\x9cy"), "xy");
     assert.equal(stripTerminalSequences("x\x1b^private\x1b\\y"), "xy");
     assert.equal(stripTerminalSequences("x\x9epm-c1\x9cy"), "xy");
     assert.equal(stripTerminalSequences("x\x1bXsos\x1b\\y"), "xy");
     assert.equal(stripTerminalSequences("x\x98sos-c1\x9cy"), "xy");
+  });
+
+  it("stops unterminated OSC/DCS/APC/PM/SOS at newline instead of swallowing subsequent lines", () => {
+    assert.equal(
+      stripTerminalSequences("a\x1b]52;c;unterm\nline2\x1b]0;ok\x07end"),
+      "a\nline2end",
+    );
+    assert.equal(stripTerminalSequences("a\x1bPunterm\nkeep"), "a\nkeep");
+    assert.equal(stripTerminalSequences("a\x1b_Gunterm\nkeep"), "a\nkeep");
+    assert.equal(stripTerminalSequences("a\x1b^unterm\nkeep"), "a\nkeep");
+    assert.equal(stripTerminalSequences("a\x1bXunterm\nkeep"), "a\nkeep");
+    assert.equal(visibleWidth("\x1b]52;c;unterm\nabc"), 3);
   });
 
   it("strips 2-byte Fe escapes and C0/DEL/C1 controls except newline and tab", () => {
@@ -82,6 +94,15 @@ describe("visibleWidth", () => {
     assert.equal(visibleWidth("\u200B"), 0);
     assert.equal(visibleWidth("\uFEFF"), 0);
     assert.equal(visibleWidth("a\u200Bb\uFEFFc"), 3);
+  });
+
+  it("sums code point widths in non-emoji graphemes for Indic, Thai, and halfwidth katakana", () => {
+    assert.equal(visibleWidth("का"), 2); // Devanagari Ka + Aa (Mc)
+    assert.equal(visibleWidth("कि"), 2); // Devanagari Ka + I (Mc)
+    assert.equal(visibleWidth("क्ष"), 2); // Ka + Virama (Mn) + Ssa
+    assert.equal(visibleWidth("กำ"), 2); // Thai Ko Kai + Sara Am (U+0E33)
+    assert.equal(visibleWidth("ｶﾞ"), 2); // Halfwidth Katakana Ka + Voiced mark (U+FF9E)
+    assert.equal(visibleWidth("ﾊﾟ"), 2); // Halfwidth Katakana Ha + Semi-voiced mark (U+FF9F)
   });
 
   it("counts unterminated OSC/DCS/APC/PM/SOS/CSI as zero width and handles unpaired regional indicators", () => {
@@ -173,6 +194,11 @@ describe("wrapTextWithAnsi", () => {
     }
 
     assert.deepEqual(wrapTextWithAnsi("ab", 0), ["a", "b"]);
+  });
+
+  it("splits wide CJK graphemes into individual wrap units", () => {
+    assert.deepEqual(wrapTextWithAnsi("abc你好def", 6), ["abc你", "好def"]);
+    assert.deepEqual(wrapTextWithAnsi("Hello 世界!", 8), ["Hello 世", "界!"]);
   });
 
   it("closes and reopens SGR and OSC 8 hyperlinks across wrapped lines", () => {
@@ -319,6 +345,10 @@ describe("Key and matchesKey", () => {
 
     // Kitty CSI u with optional 3rd associated text param
     assert.equal(matchesKey("\x1b[97;1;97u", "a"), true);
+
+    // Ctrl+_ (legacy 0x1f and Kitty CSI u)
+    assert.equal(matchesKey("\x1f", Key.ctrl("_")), true);
+    assert.equal(matchesKey("\x1b[95;5u", Key.ctrl("_")), true);
 
     // 8-bit C1 CSI
     assert.equal(matchesKey("\x9bA", Key.up), true);
@@ -494,6 +524,52 @@ describe("InputDecoder", () => {
       { type: "key", data: "x", name: "x", text: "x" },
       { type: "key", data: "\x9bA", name: "up" },
       { type: "key", data: "y", name: "y", text: "y" },
+    ]);
+
+    decoder.dispose();
+  });
+
+  it("consumes X10 mouse sequences (even split across chunks) and decodes Kitty 3rd text param", () => {
+    const decoder = new InputDecoder({ escTimeoutMs: 25 });
+
+    // Complete X10 mouse packet between typing
+    assert.deepEqual(
+      decoder.push("a\x1b[M !\"b"),
+      [
+        { type: "key", data: "a", name: "a", text: "a" },
+        { type: "key", data: "b", name: "b", text: "b" },
+      ],
+    );
+
+    // X10 mouse split across chunks
+    assert.deepEqual(decoder.push("\x1b["), []);
+    assert.deepEqual(decoder.push("M "), []);
+    assert.deepEqual(decoder.push("!"), []);
+    assert.deepEqual(decoder.push("\"z"), [
+      { type: "key", data: "z", name: "z", text: "z" },
+    ]);
+
+    // C1 X10 mouse packet
+    assert.deepEqual(decoder.push("\x9bM !\"q"), [
+      { type: "key", data: "q", name: "q", text: "q" },
+    ]);
+
+    // Incomplete X10 mouse dropped on flush
+    assert.deepEqual(decoder.push("\x1b[M "), []);
+    assert.deepEqual(decoder.flush(), []);
+
+    // Kitty CSI u associated text (3rd param), multi-codepoint, omitted mods, and ctrl suppression
+    assert.deepEqual(decoder.push("\x1b[101;1;233u"), [
+      { type: "key", data: "\x1b[101;1;233u", name: "e", text: "é" },
+    ]);
+    assert.deepEqual(decoder.push("\x1b[101;1;101:769u"), [
+      { type: "key", data: "\x1b[101;1;101:769u", name: "e", text: "e\u0301" },
+    ]);
+    assert.deepEqual(decoder.push("\x1b[97;;97u"), [
+      { type: "key", data: "\x1b[97;;97u", name: "a", text: "a" },
+    ]);
+    assert.deepEqual(decoder.push("\x1b[97;5;97u"), [
+      { type: "key", data: "\x1b[97;5;97u", name: "a", ctrl: true },
     ]);
 
     decoder.dispose();

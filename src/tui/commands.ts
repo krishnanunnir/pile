@@ -30,7 +30,7 @@ export const BUILTIN_COMMANDS: SlashCommandDef[] = [
   { name: "copy", description: "Copy the last assistant message to clipboard" },
   { name: "export", description: "Export conversation transcript as Markdown", hint: "[path]" },
   { name: "status", description: "Show session status, context, cost, and environment" },
-  { name: "usage", description: "Show session usage and status summary" },
+  { name: "usage", description: "Show token usage and cost" },
   { name: "default", description: "Save default agent, model, or theme to settings.json", hint: "[agent|model|theme]" },
   { name: "compact", description: "Forward compact command to agent if supported" },
   { name: "fork", description: "Forward fork command to agent if supported" },
@@ -39,13 +39,14 @@ export const BUILTIN_COMMANDS: SlashCommandDef[] = [
   { name: "collapse", description: "Collapse tool call and thought details" },
   { name: "clear", description: "Clear the transcript view" },
   { name: "quit", description: "Exit pile" },
+  { name: "exit", description: "Alias for /quit" },
 ];
 
 /**
- * Returns `true` when a slash command requires an argument (hint present and not bracketed as optional).
+ * Returns `true` when a slash command requires an argument (hint contains any `<required>` token).
  */
 export function commandRequiresArg(cmd: SlashCommandDef): boolean {
-  return Boolean(cmd.hint && !cmd.hint.trim().startsWith("["));
+  return Boolean(cmd.hint && /<[^>]+>/.test(cmd.hint));
 }
 
 const SLASH_COMMAND_RE = /^\/([a-zA-Z][\w:-]*)(?:\s+([\s\S]*))?$/;

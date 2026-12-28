@@ -60,11 +60,17 @@ const VALID_MODE_IDS = new Set(MODES.map((m) => m.id));
 const THOUGHT_LEVELS = ["none", "low", "medium", "high"] as const;
 const VALID_THOUGHT_LEVELS = new Set<string>(THOUGHT_LEVELS);
 
-const PERMISSION_OPTIONS: PermissionOption[] = [
-  { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-  { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
-  { optionId: "deny", name: "Deny", kind: "reject_once" },
-];
+function buildPermissionOptions(toolName: string): PermissionOption[] {
+  return [
+    { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+    {
+      optionId: "allow_always",
+      name: `Allow all ${toolName} this session`,
+      kind: "allow_always",
+    },
+    { optionId: "deny", name: "Deny", kind: "reject_once" },
+  ];
+}
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
 
@@ -289,6 +295,112 @@ function formatThoughtLabel(level: string): string {
   return level === "none" ? "Off" : level[0].toUpperCase() + level.slice(1);
 }
 
+function formatModelDisplayName(model: string): string {
+  const slashIdx = model.lastIndexOf("/");
+  if (slashIdx >= 0 && slashIdx < model.length - 1) {
+    return model.slice(slashIdx + 1);
+  }
+  return model;
+}
+
+function sanitizeEndpointUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return rawUrl
+      .replace(/\/\/[^/@]+@/, "//")
+      .replace(/[?#].*$/, "");
+  }
+}
+
+function repairToolJsonConservative(raw: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    // Drop trailing comma immediately preceding '}' or ']' (ignoring whitespace).
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < raw.length && /\s/.test(raw[j])) j++;
+      if (j < raw.length && (raw[j] === "}" || raw[j] === "]")) {
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
+function parseToolArgumentsJson(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  let origErr: unknown;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (isRecord(parsed)) return parsed;
+    throw new Error("Tool arguments must be a JSON object.");
+  } catch (err) {
+    origErr = err;
+  }
+
+  try {
+    const repaired = repairToolJsonConservative(trimmed);
+    const parsed = JSON.parse(repaired);
+    if (isRecord(parsed)) return parsed;
+  } catch {
+    // Preserve original error if conservative repair does not succeed.
+  }
+
+  throw origErr instanceof Error ? origErr : new Error(String(origErr));
+}
+
 function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as { name?: string; code?: string };
@@ -298,6 +410,7 @@ function isAbortError(err: unknown): boolean {
 function buildConfigOptions(
   model: string,
   models: string[],
+  defaultModel: string,
   thoughtLevel: string,
 ): SessionConfigOption[] {
   const uniqueModels = Array.from(new Set([model, ...models]));
@@ -308,7 +421,17 @@ function buildConfigOptions(
       category: "model",
       type: "select",
       currentValue: model,
-      options: uniqueModels.map((m) => ({ value: m, name: m })),
+      options: uniqueModels.map((m) => {
+        const display = formatModelDisplayName(m);
+        const descParts: string[] = [];
+        if (display !== m) descParts.push(m);
+        if (m === defaultModel) descParts.push("default");
+        return {
+          value: m,
+          name: display,
+          ...(descParts.length > 0 ? { description: descParts.join(" · ") } : {}),
+        };
+      }),
     },
     {
       id: "thought_level",
@@ -424,7 +547,7 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     const model = this.defaultModel;
     const models = [...this.defaultModels];
     const thoughtLevel = "none";
-    const configOptions = buildConfigOptions(model, models, thoughtLevel);
+    const configOptions = buildConfigOptions(model, models, this.defaultModel, thoughtLevel);
 
     const state: SessionState = {
       sessionId,
@@ -515,7 +638,12 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       throw new Error(`Unknown config option "${configId}".`);
     }
 
-    const updated = buildConfigOptions(session.model, session.models, session.thoughtLevel);
+    const updated = buildConfigOptions(
+      session.model,
+      session.models,
+      this.defaultModel,
+      session.thoughtLevel,
+    );
     session.state.configOptions = updated;
     this.emitEvent({ type: "config_options", sessionId, options: updated });
     return updated;
@@ -690,6 +818,8 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       out = out.replace(new RegExp(escapeRegExp(apiKey), "g"), "[REDACTED]");
     }
     out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]");
+    // Strip embedded credentials and query strings from any HTTP(S) URLs in error messages.
+    out = out.replace(/https?:\/\/[^\s"'<>)]+/gi, (match) => sanitizeEndpointUrl(match));
     return out;
   }
 
@@ -735,8 +865,20 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       if (signal.aborted || isAbortError(err)) {
         return { text: "", toolCalls: [], finishReason: null, error: "cancelled" };
       }
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+      const causeParts: string[] = [];
+      if (cause && typeof cause === "object") {
+        const c = cause as { code?: unknown; message?: unknown };
+        if (typeof c.code === "string" && c.code.length > 0) causeParts.push(c.code);
+        if (typeof c.message === "string" && c.message.length > 0 && c.message !== baseMsg) {
+          causeParts.push(c.message);
+        }
+      }
+      const safeEndpoint = sanitizeEndpointUrl(endpoint);
+      const detail = causeParts.length > 0 ? `${baseMsg} (${causeParts.join(": ")})` : baseMsg;
       const safeMsg = this.redactSecrets(
-        err instanceof Error ? err.message : String(err),
+        `${detail} at ${safeEndpoint} — check baseUrl in ~/.pile/providers.json`,
         apiKey,
       );
       this.emitEvent({
@@ -785,6 +927,7 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     let dataLines: string[] = [];
     let text = "";
     let finishReason: string | null = null;
+    let streamError: string | null = null;
     let done = false;
     const toolCallMap = new Map<number, ParsedToolCallDelta>();
 
@@ -813,6 +956,8 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
             : JSON.stringify(parsed.error),
           apiKey,
         );
+        streamError = errMsg;
+        done = true;
         this.emitEvent({
           type: "notice",
           sessionId: session.state.sessionId,
@@ -852,11 +997,17 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       const delta = choice.delta;
       if (!isRecord(delta)) return;
 
-      if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+      const reasoningChunk =
+        typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0
+          ? delta.reasoning_content
+          : typeof delta.reasoning === "string" && delta.reasoning.length > 0
+            ? delta.reasoning
+            : undefined;
+      if (reasoningChunk) {
         this.emitEvent({
           type: "thought_chunk",
           sessionId: session.state.sessionId,
-          text: delta.reasoning_content,
+          text: reasoningChunk,
         });
       }
 
@@ -947,6 +1098,10 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       reader.releaseLock();
     }
 
+    if (streamError !== null) {
+      return { text, toolCalls: [], finishReason: null, error: "error" };
+    }
+
     const toolCalls = Array.from(toolCallMap.entries())
       .sort(([a], [b]) => a - b)
       .map(([, tc]) => tc)
@@ -1012,7 +1167,7 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
         kind,
         toolCallId,
         locations,
-        options: PERMISSION_OPTIONS.map((o) => ({ ...o })),
+        options: buildPermissionOptions(toolName),
         resolve: finish,
       };
       this.emitEvent({ type: "permission_request", request: req });
@@ -1029,14 +1184,7 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     let args: Record<string, unknown> = {};
 
     try {
-      const parsed = call.function.arguments.trim()
-        ? JSON.parse(call.function.arguments)
-        : {};
-      if (isRecord(parsed)) {
-        args = parsed;
-      } else {
-        throw new Error("Tool arguments must be a JSON object.");
-      }
+      args = parseToolArgumentsJson(call.function.arguments);
     } catch (err) {
       const tool: ToolCallState = {
         toolCallId,

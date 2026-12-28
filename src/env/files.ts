@@ -23,32 +23,45 @@ function normalizePosix(p: string): string {
   return p.replaceAll("\\", "/");
 }
 
-export function parseNullDelimitedBuffer(buf: Buffer, truncated = false): string[] {
+interface ScanResult {
+  paths: string[];
+  truncated: boolean;
+}
+
+function parseNullDelimitedWithMeta(buf: Buffer, byteTruncated = false): ScanResult {
   let slice = buf;
-  if (truncated) {
+  if (byteTruncated) {
     // Drop any trailing partial filename or split multibyte UTF-8 sequence.
     const lastNull = buf.lastIndexOf(0);
-    if (lastNull === -1) return [];
+    if (lastNull === -1) return { paths: [], truncated: true };
     slice = buf.subarray(0, lastNull + 1);
   }
   const text = slice.toString("utf8");
   const seen = new Set<string>();
   const out: string[] = [];
+  let hitFileCap = false;
   for (const raw of text.split("\0")) {
     if (!raw) continue;
     const p = normalizePosix(raw);
     if (seen.has(p)) continue;
+    if (out.length >= MAX_FILES) {
+      hitFileCap = true;
+      break;
+    }
     seen.add(p);
     out.push(p);
-    if (out.length >= MAX_FILES) break;
   }
-  return out;
+  return { paths: out, truncated: byteTruncated || hitFileCap };
 }
 
-function runGitLsFiles(cwd: string, timeoutMs: number): Promise<string[] | null> {
+export function parseNullDelimitedBuffer(buf: Buffer, truncated = false): string[] {
+  return parseNullDelimitedWithMeta(buf, truncated).paths;
+}
+
+function runGitLsFiles(cwd: string, timeoutMs: number): Promise<ScanResult | null> {
   return new Promise((done) => {
     let settled = false;
-    const finish = (result: string[] | null) => {
+    const finish = (result: ScanResult | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -108,16 +121,21 @@ function runGitLsFiles(cwd: string, timeoutMs: number): Promise<string[] | null>
         finish(null);
         return;
       }
-      finish(parseNullDelimitedBuffer(Buffer.concat(chunks), truncated));
+      finish(parseNullDelimitedWithMeta(Buffer.concat(chunks), truncated));
     });
   });
 }
 
-async function walkFallback(root: string, deadline: number): Promise<string[]> {
+async function walkFallback(root: string, deadline: number): Promise<ScanResult> {
   const results: string[] = [];
   const stack: string[] = [root];
+  let truncated = false;
 
-  while (stack.length > 0 && results.length < MAX_FILES && Date.now() < deadline) {
+  while (stack.length > 0) {
+    if (results.length >= MAX_FILES || Date.now() >= deadline) {
+      truncated = true;
+      break;
+    }
     const current = stack.pop()!;
     let entries;
     try {
@@ -126,8 +144,12 @@ async function walkFallback(root: string, deadline: number): Promise<string[]> {
       continue;
     }
 
-    for (const entry of entries) {
-      if (results.length >= MAX_FILES || Date.now() >= deadline) break;
+    for (let i = 0; i < entries.length; i++) {
+      if (results.length >= MAX_FILES || Date.now() >= deadline) {
+        truncated = true;
+        break;
+      }
+      const entry = entries[i];
       const fullPath = join(current, entry.name);
       if (entry.isSymbolicLink()) {
         try {
@@ -151,12 +173,13 @@ async function walkFallback(root: string, deadline: number): Promise<string[]> {
   }
 
   results.sort((a, b) => a.localeCompare(b));
-  return results;
+  return { paths: results, truncated };
 }
 
 export class FileIndex {
   readonly cwd: string;
   private entries: IndexedFile[] = [];
+  truncated = false;
 
   constructor(cwd: string) {
     this.cwd = resolve(cwd);
@@ -167,12 +190,20 @@ export class FileIndex {
   }
 
   async refresh(): Promise<void> {
-    const deadline = Date.now() + REFRESH_TIMEOUT_MS;
-    let paths = await runGitLsFiles(this.cwd, REFRESH_TIMEOUT_MS);
-    if (!paths) {
-      paths = await walkFallback(this.cwd, deadline);
+    const gitResult = await runGitLsFiles(this.cwd, REFRESH_TIMEOUT_MS);
+    let paths: string[];
+    let truncated: boolean;
+    if (gitResult) {
+      paths = gitResult.paths;
+      truncated = gitResult.truncated;
+    } else {
+      // Give fallback walk its own fresh deadline so a git timeout never starves it.
+      const walkResult = await walkFallback(this.cwd, Date.now() + REFRESH_TIMEOUT_MS);
+      paths = walkResult.paths;
+      truncated = walkResult.truncated;
     }
 
+    this.truncated = truncated;
     this.entries = paths.map((p) => {
       const name = basename(p);
       return {

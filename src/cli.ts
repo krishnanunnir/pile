@@ -4,7 +4,7 @@ import process from "node:process";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import type { AgentDriver, CliOptions, ResolvedAgent, SessionState } from "./types.js";
+import type { AcpEvent, AgentDriver, CliOptions, ResolvedAgent, SessionState } from "./types.js";
 
 function getVersion(): string {
   try {
@@ -109,11 +109,18 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === "--no-system-prompt") {
       rejectInlineValue(arg);
       opts.noSystemPrompt = true;
-    } else if (arg === "--yes" || arg === "--auto-approve" || arg === "-y") {
+    } else if (arg === "--yes" || arg === "--auto-approve" || arg === "--yolo" || arg === "-y") {
       rejectInlineValue(arg);
       opts.autoApprove = true;
     } else if (!rawArg.startsWith("-") && opts.prompt === undefined) {
-      opts.prompt = argv.slice(i).join(" ");
+      const rest = argv.slice(i);
+      if (rest.length === 1 && rawArg === "help") {
+        opts.showHelp = true;
+      } else if (rest.length === 1 && rawArg === "version") {
+        opts.showVersion = true;
+      } else {
+        opts.prompt = rest.join(" ");
+      }
       break;
     } else if (rawArg.startsWith("-")) {
       throw new Error(`Unknown flag: ${rawArg}`);
@@ -137,13 +144,15 @@ Options:
       --mode <id>        Initial agent mode ID
       --theme <name>     Theme name (loads from ~/.pile/themes or --config-dir)
       --config-dir <dir> Optional extra config dir (AGENTS.md, skills, agents, themes)
-  -p, --prompt <text>    One-shot headless prompt mode (streams to stdout and exits)
+  -p, --prompt, --print <text>
+                         One-shot headless prompt mode (streams to stdout and exits)
   -r, --resume <id>      Resume an existing ACP session ID
       --list-agents      List discovered ACP agents from registry & local PATH
       --refresh-registry Fetch latest ACP agent registry into ~/.pile/registry.json
       --no-sandbox       Disable fs read/write sandbox for client handlers
       --no-system-prompt Do not append AGENTS.md/TOOLS.md context
-  -y, --auto-approve     Auto-approve agent permission requests
+  -y, --auto-approve, --yolo
+                         Auto-approve agent permission requests
   -v, --version          Print version and exit
   -h, --help             Show this help message
 `);
@@ -225,6 +234,15 @@ async function runHeadless(
 ): Promise<number> {
   let exitCode = 0;
   let terminating = false;
+  let sigintCount = 0;
+  let closePromise: Promise<void> | undefined;
+
+  const closeOnce = (): Promise<void> => {
+    if (!closePromise) {
+      closePromise = client.close().catch(() => {});
+    }
+    return closePromise;
+  };
 
   const unsub = client.onEvent((ev) => {
     switch (ev.type) {
@@ -233,6 +251,7 @@ async function runHeadless(
         break;
       case "tool_call":
         if (ev.sessionId === session.sessionId && ev.tool.status === "failed") {
+          exitCode = 1;
           process.stderr.write(`\n[tool failed] ${ev.tool.title}\n`);
         }
         break;
@@ -259,26 +278,31 @@ async function runHeadless(
     }
   });
 
+  const handleFatalSignal = (_sig: "SIGINT" | "SIGTERM" | "SIGHUP", code: number) => {
+    if (terminating) return;
+    terminating = true;
+    exitCode = code;
+    unsub();
+    void client.cancel(session.sessionId).catch(() => {});
+    void closeOnce().finally(() => {
+      process.exit(code);
+    });
+  };
+
   const onSigint = () => {
-    void client.cancel(session.sessionId);
+    sigintCount++;
+    if (sigintCount >= 2) {
+      handleFatalSignal("SIGINT", 130);
+      return;
+    }
+    process.stderr.write("\n[cancelling… press Ctrl+C again to quit]\n");
+    void client.cancel(session.sessionId).catch(() => {});
   };
 
   const cleanupSignals = () => {
     process.off("SIGINT", onSigint);
     process.off("SIGTERM", onSigterm);
     process.off("SIGHUP", onSighup);
-  };
-
-  const handleFatalSignal = (_sig: "SIGTERM" | "SIGHUP", code: number) => {
-    if (terminating) return;
-    terminating = true;
-    exitCode = code;
-    cleanupSignals();
-    unsub();
-    void client.cancel(session.sessionId).catch(() => {});
-    void client.close().catch(() => {}).finally(() => {
-      process.exit(code);
-    });
   };
 
   const onSigterm = () => handleFatalSignal("SIGTERM", 143);
@@ -300,29 +324,54 @@ async function runHeadless(
   } finally {
     cleanupSignals();
     unsub();
-    await client.close();
+    await closeOnce();
   }
 }
+
+const HEADLESS_CONNECT_TIMEOUT_MS = 60_000;
 
 async function createConnectedSession(
   agent: ResolvedAgent,
   opts: CliOptions,
   systemPromptAppend: string | undefined,
   defaultModel?: string,
-): Promise<{ client: AgentDriver; session: SessionState; needsPromptPrefix: boolean }> {
+  hooks?: {
+    onClientCreated?: (client: AgentDriver) => void;
+    signal?: AbortSignal;
+    collectReplay?: boolean;
+  },
+): Promise<{
+  client: AgentDriver;
+  session: SessionState;
+  needsPromptPrefix: boolean;
+  replayEvents?: AcpEvent[];
+}> {
   const { createAgentDriver } = await import("./drivers/index.js");
+  if (hooks?.signal?.aborted) {
+    throw new Error("Connection aborted");
+  }
   const client = await createAgentDriver(
     agent,
     { cwd: opts.cwd, enabled: !opts.noSandbox },
     { autoApprove: opts.autoApprove },
   );
+  hooks?.onClientCreated?.(client);
+
+  if (hooks?.signal?.aborted) {
+    await client.close().catch(() => {});
+    throw new Error("Connection aborted");
+  }
 
   try {
     await client.start();
+    if (hooks?.signal?.aborted) {
+      throw new Error("Connection aborted");
+    }
 
     const shouldAppend = Boolean(systemPromptAppend && !opts.noSystemPrompt);
     let session: SessionState;
     let needsPromptPrefix = false;
+    let replayEvents: AcpEvent[] | undefined;
 
     if (opts.resume) {
       if (client.getCapabilities()?.loadSession !== true) {
@@ -333,11 +382,38 @@ async function createConnectedSession(
       if (shouldAppend && !client.supportsSystemPrompt()) {
         needsPromptPrefix = true;
       }
-      session = await client.loadSession({
-        sessionId: opts.resume,
-        cwd: opts.cwd,
-        systemPromptAppend: shouldAppend && client.supportsSystemPrompt() ? systemPromptAppend : undefined,
-      });
+      let unsubReplay: (() => void) | undefined;
+      if (hooks?.collectReplay) {
+        const collected: AcpEvent[] = [];
+        replayEvents = collected;
+        unsubReplay = client.onEvent((ev) => {
+          if (
+            ev.type === "agent_chunk" ||
+            ev.type === "thought_chunk" ||
+            ev.type === "user_chunk" ||
+            ev.type === "tool_call" ||
+            ev.type === "usage" ||
+            ev.type === "mode" ||
+            ev.type === "config_options" ||
+            ev.type === "commands" ||
+            ev.type === "session_info" ||
+            ev.type === "notice"
+          ) {
+            if (ev.sessionId === opts.resume) {
+              collected.push(ev);
+            }
+          }
+        });
+      }
+      try {
+        session = await client.loadSession({
+          sessionId: opts.resume,
+          cwd: opts.cwd,
+          systemPromptAppend: shouldAppend && client.supportsSystemPrompt() ? systemPromptAppend : undefined,
+        });
+      } finally {
+        unsubReplay?.();
+      }
     } else {
       if (shouldAppend && !client.supportsSystemPrompt()) {
         needsPromptPrefix = true;
@@ -349,8 +425,14 @@ async function createConnectedSession(
       });
     }
 
+    if (hooks?.signal?.aborted) {
+      throw new Error("Connection aborted");
+    }
     await applyInitialOptions(client, session, opts, defaultModel);
-    return { client, session, needsPromptPrefix };
+    if (hooks?.signal?.aborted) {
+      throw new Error("Connection aborted");
+    }
+    return { client, session, needsPromptPrefix, replayEvents };
   } catch (err) {
     await client.close().catch(() => {});
     throw err;
@@ -417,10 +499,14 @@ async function main(): Promise<void> {
   const settings = loadSettings(findPileHome());
 
   let selected: ResolvedAgent | undefined;
+  let resolvedDefaultAgent: ResolvedAgent | undefined;
+  if (settings.defaultAgent) {
+    resolvedDefaultAgent = findAgent(settings.defaultAgent, agents);
+  }
   if (opts.agent) {
     selected = findAgent(opts.agent, agents);
   } else if (settings.defaultAgent) {
-    selected = findAgent(settings.defaultAgent, agents);
+    selected = resolvedDefaultAgent;
     if (!selected) {
       process.stderr.write(
         `Warning: defaultAgent '${settings.defaultAgent}' from settings.json not found; using auto-detected default.\n`,
@@ -444,6 +530,25 @@ async function main(): Promise<void> {
     process.stderr.write(
       `Agent '${selected.id}' is not currently available (${selected.launchHint}).\n`,
     );
+    process.exitCode = 1;
+    return;
+  }
+
+  const effectiveDefaultModel =
+    resolvedDefaultAgent && selected.id === resolvedDefaultAgent.id
+      ? settings.defaultModel
+      : undefined;
+
+  if (!process.stdout.isTTY && process.stdin.isTTY && opts.prompt === undefined) {
+    process.stderr.write(
+      `No prompt provided. Use -p "<prompt>" or pipe input via stdin.\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  if (process.env.TERM === "dumb" && opts.prompt === undefined && process.stdin.isTTY && process.stdout.isTTY) {
+    process.stderr.write(`TERM=dumb: use -p "<prompt>" for non-interactive mode\n`);
     process.exitCode = 1;
     return;
   }
@@ -473,16 +578,42 @@ async function main(): Promise<void> {
   const theme = loadTheme(compat.themeName, compat.pileHome, compat.extraConfigDir);
   const sysAppend = compat.systemPromptAppend.trim() || undefined;
 
-  let connected: { client: AgentDriver; session: SessionState; needsPromptPrefix: boolean };
-  try {
-    connected = await createConnectedSession(selected, opts, sysAppend, settings.defaultModel);
-  } catch (err) {
-    process.stderr.write(`Failed to start agent '${selected.id}': ${(err as Error).message}\n`);
-    process.exitCode = 1;
-    return;
-  }
-
   if (isHeadless) {
+    let connected: { client: AgentDriver; session: SessionState; needsPromptPrefix: boolean };
+    const connectTimeout = new AbortController();
+    const timer = setTimeout(() => {
+      connectTimeout.abort();
+    }, HEADLESS_CONNECT_TIMEOUT_MS);
+    timer.unref?.();
+    let pendingHeadlessClient: AgentDriver | undefined;
+    process.stderr.write(`connecting to ${selected.id}…\n`);
+    try {
+      connected = await Promise.race([
+        createConnectedSession(selected, opts, sysAppend, effectiveDefaultModel, {
+          signal: connectTimeout.signal,
+          onClientCreated: (c) => {
+            pendingHeadlessClient = c;
+          },
+        }),
+        new Promise<never>((_, reject) => {
+          connectTimeout.signal.addEventListener(
+            "abort",
+            () => {
+              reject(new Error(`Timed out after ${HEADLESS_CONNECT_TIMEOUT_MS}ms connecting to '${selected!.id}'`));
+            },
+            { once: true },
+          );
+        }),
+      ]);
+    } catch (err) {
+      await pendingHeadlessClient?.close().catch(() => {});
+      process.stderr.write(`Failed to start agent '${selected.id}': ${(err as Error).message}\n`);
+      process.exitCode = 1;
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+
     const prefix = connected.needsPromptPrefix ? sysAppend : undefined;
     const code = await runHeadless(
       connected.client,
@@ -499,17 +630,61 @@ async function main(): Promise<void> {
     import("./tui/app.js"),
   ]);
   const fileIndex = new FileIndex(opts.cwd);
-  void fileIndex.refresh();
 
-  let activeClient = connected.client;
+  let activeClient: AgentDriver | undefined;
+  let pendingClient: AgentDriver | undefined;
+  let pendingInitialClient: AgentDriver | undefined;
+  let shuttingDown = false;
+  let initialSuperseded = false;
+  let closePromise: Promise<void> | undefined;
+  const connectAbort = new AbortController();
+  const initialConnectAbort = new AbortController();
+
+  const closeTrackedClients = (): Promise<void> => {
+    if (closePromise) return closePromise;
+    initialConnectAbort.abort();
+    connectAbort.abort();
+    const clients = new Set<AgentDriver>();
+    if (pendingInitialClient) clients.add(pendingInitialClient);
+    if (pendingClient) clients.add(pendingClient);
+    if (activeClient) clients.add(activeClient);
+    pendingInitialClient = undefined;
+    pendingClient = undefined;
+    activeClient = undefined;
+    closePromise = Promise.all(Array.from(clients, (c) => c.close().catch(() => {}))).then(() => {});
+    return closePromise;
+  };
+
   const app = new PileApp({
-    client: connected.client,
-    session: connected.session,
+    initialAgent: selected,
+    connect: async () => {
+      const connected = await createConnectedSession(
+        selected,
+        opts,
+        sysAppend,
+        effectiveDefaultModel,
+        {
+          signal: initialConnectAbort.signal,
+          collectReplay: Boolean(opts.resume),
+          onClientCreated: (c) => {
+            pendingInitialClient = c;
+          },
+        },
+      );
+      if (pendingInitialClient === connected.client) {
+        pendingInitialClient = undefined;
+      }
+      if (initialSuperseded || initialConnectAbort.signal.aborted || shuttingDown) {
+        await connected.client.close().catch(() => {});
+        throw new Error("Connection aborted");
+      }
+      activeClient = connected.client;
+      return connected;
+    },
     compat,
     theme,
     fileIndex,
     availableAgents: agents,
-    needsPromptPrefix: connected.needsPromptPrefix,
     systemPromptAppend: opts.noSystemPrompt ? "" : sysAppend,
     sandboxEnabled: !opts.noSandbox,
     onSwitchAgent: async (nextAgent) => {
@@ -517,7 +692,28 @@ async function main(): Promise<void> {
         nextAgent,
         { ...opts, mode: undefined, model: undefined, resume: undefined },
         sysAppend,
+        undefined,
+        {
+          signal: connectAbort.signal,
+          onClientCreated: (c) => {
+            pendingClient = c;
+          },
+        },
       );
+      if (pendingClient === next.client) {
+        pendingClient = undefined;
+      }
+      if (connectAbort.signal.aborted || shuttingDown) {
+        await next.client.close().catch(() => {});
+        throw new Error("Connection aborted");
+      }
+      initialSuperseded = true;
+      initialConnectAbort.abort();
+      if (pendingInitialClient) {
+        const stale = pendingInitialClient;
+        pendingInitialClient = undefined;
+        await stale.close().catch(() => {});
+      }
       activeClient = next.client;
       return {
         client: next.client,
@@ -527,15 +723,13 @@ async function main(): Promise<void> {
     },
   });
 
-  let shuttingDown = false;
   const handleFatalSignal = (code: number) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    cleanupSignals();
     void app
       .stop()
       .catch(() => {})
-      .then(() => activeClient.close().catch(() => {}))
+      .then(() => closeTrackedClients())
       .finally(() => {
         process.exit(code);
       });
@@ -552,9 +746,13 @@ async function main(): Promise<void> {
   try {
     await app.start();
   } finally {
+    shuttingDown = true;
     cleanupSignals();
     await app.stop();
-    await activeClient.close();
+    await closeTrackedClients();
+    if (process.stdin.isTTY) {
+      process.stdin.pause();
+    }
   }
 }
 

@@ -192,6 +192,9 @@ export class ProcessTerminal implements Terminal {
 
     if (this.isInputTTY) {
       process.stdin.off("data", this.handleData);
+      if (typeof process.stdin.pause === "function") {
+        process.stdin.pause();
+      }
     }
 
     this.restoreTerminal();
@@ -206,7 +209,7 @@ export class ProcessTerminal implements Terminal {
       this.kittyProtocolActive = false;
       if (process.stdout.isTTY) {
         try {
-          process.stdout.write(BRACKETED_PASTE_DISABLE + KITTY_POP + CURSOR_SHOW);
+          process.stdout.write(BRACKETED_PASTE_DISABLE + KITTY_POP + CURSOR_SHOW + "\x1b]0;\x07");
         } catch {
           // Ignore EPIPE / closed stdout during teardown
         }
@@ -312,7 +315,11 @@ export class TuiMainScreen extends Container {
 
   private previousLines: string[] = [];
   private cursorRow = 0;
+  private viewportTop = 0;
   private lastWidth = 0;
+  private lastHeight = 0;
+  private lineClampCacheWidth = 0;
+  private lineClampCache = new Map<string, string>();
   private lastRenderAt = 0;
   private pendingFullClear = false;
   private invalidatedForResize = false;
@@ -345,7 +352,11 @@ export class TuiMainScreen extends Container {
     this.stopped = false;
     this.previousLines = [];
     this.cursorRow = 0;
+    this.viewportTop = 0;
     this.lastWidth = 0;
+    this.lastHeight = 0;
+    this.lineClampCacheWidth = 0;
+    this.lineClampCache = new Map();
     this.pendingFullClear = false;
     this.invalidatedForResize = false;
 
@@ -418,9 +429,24 @@ export class TuiMainScreen extends Container {
     const targetWidth = Math.max(0, width ?? this.terminal.columns);
     if (targetWidth <= 0) return [];
     const raw = super.render(targetWidth);
-    return raw.map((line) =>
-      visibleWidth(line) > targetWidth ? truncateToWidth(line, targetWidth, "") : line,
-    );
+    const shouldUpdateCache = width === undefined || targetWidth === this.terminal.columns;
+    const prevCache = this.lineClampCacheWidth === targetWidth ? this.lineClampCache : undefined;
+    const nextCache = shouldUpdateCache ? new Map<string, string>() : undefined;
+    const out = new Array<string>(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const line = raw[i];
+      let clamped = prevCache?.get(line) ?? nextCache?.get(line);
+      if (clamped === undefined) {
+        clamped = visibleWidth(line) > targetWidth ? truncateToWidth(line, targetWidth, "") : line;
+      }
+      nextCache?.set(line, clamped);
+      out[i] = clamped;
+    }
+    if (nextCache) {
+      this.lineClampCacheWidth = targetWidth;
+      this.lineClampCache = nextCache;
+    }
+    return out;
   }
 
   private isPlainNonTty(): boolean {
@@ -472,7 +498,13 @@ export class TuiMainScreen extends Container {
     if (this.stopped) return;
 
     const width = Math.max(0, this.terminal.columns);
+    const viewportHeight = Math.max(
+      1,
+      Number.isFinite(this.terminal.rows) ? Math.floor(this.terminal.rows) : 24,
+    );
+    const maxCursorMove = viewportHeight - 1;
     const widthChanged = this.lastWidth !== 0 && this.lastWidth !== width;
+    const heightChanged = this.lastHeight !== 0 && this.lastHeight !== viewportHeight;
 
     if (widthChanged && !this.invalidatedForResize) {
       this.invalidate();
@@ -492,6 +524,7 @@ export class TuiMainScreen extends Container {
       }
       this.previousLines = nextLines;
       this.lastWidth = width;
+      this.lastHeight = viewportHeight;
       return;
     }
 
@@ -501,46 +534,49 @@ export class TuiMainScreen extends Container {
       if (nextLines.length > 0) {
         this.terminal.write(this.wrapSync(nextLines.join("\r\n")));
         this.cursorRow = nextLines.length - 1;
+        this.viewportTop = Math.max(0, nextLines.length - viewportHeight);
       } else {
         this.cursorRow = 0;
+        this.viewportTop = 0;
       }
       this.previousLines = nextLines;
       this.lastWidth = width;
+      this.lastHeight = viewportHeight;
       return;
     }
 
-    // Width change / SIGWINCH / forced redraw: clear live region from top with ED0 (\x1b[J), never \x1b[2J
-    const viewportHeight = Math.max(
-      1,
-      Number.isFinite(this.terminal.rows) ? Math.floor(this.terminal.rows) : 24,
-    );
-    const maxCursorMove = viewportHeight - 1;
-
-    if (widthChanged || this.pendingFullClear) {
+    // Width/height change / SIGWINCH / forced redraw: clear visible viewport from viewportTop
+    // with ED0 (\x1b[J) and repaint only the visible tail so scrollback is never duplicated.
+    if (widthChanged || heightChanged || this.pendingFullClear) {
       this.pendingFullClear = false;
       let out = "";
-      const up = Math.min(this.cursorRow, maxCursorMove);
+      const up = Math.min(Math.max(0, this.cursorRow - this.viewportTop), maxCursorMove);
       if (up > 0) {
         out += `\x1b[${up}A`;
       }
       out += `\r${ERASE_TO_END}`;
-      if (nextLines.length > 0) {
-        out += nextLines.join("\r\n");
+      const visibleStart = Math.max(0, nextLines.length - viewportHeight);
+      const visibleSlice = nextLines.slice(visibleStart);
+      if (visibleSlice.length > 0) {
+        out += visibleSlice.join("\r\n");
         this.cursorRow = nextLines.length - 1;
+        this.viewportTop = visibleStart;
       } else {
         this.cursorRow = 0;
+        this.viewportTop = 0;
       }
       this.terminal.write(this.wrapSync(out));
       this.previousLines = nextLines;
       this.lastWidth = width;
+      this.lastHeight = viewportHeight;
       return;
     }
 
     // Normal incremental diff repaint
     const prevLen = prevLines.length;
     const nextLen = nextLines.length;
-    const viewportTop = Math.max(0, prevLen - viewportHeight);
-    const changedRows: number[] = [];
+    const viewportTop = Math.max(this.viewportTop, Math.max(0, prevLen - viewportHeight));
+    let changedRows: number[] = [];
     for (let i = 0; i < nextLen; i++) {
       if (i >= prevLen || nextLines[i] !== prevLines[i]) {
         changedRows.push(i);
@@ -550,13 +586,14 @@ export class TuiMainScreen extends Container {
 
     if (changedRows.length === 0 && !shrunk) {
       this.lastWidth = width;
+      this.lastHeight = viewportHeight;
       return;
     }
 
-    // Rows above viewportTop are already in scrollback; never emit CUU past viewport height.
+    // Rows above viewportTop are already in scrollback; never emit CUU past viewportTop.
     const hasScrollbackChange = changedRows.length > 0 && changedRows[0] < viewportTop;
     const shrunkIntoScrollback = shrunk && nextLen < viewportTop;
-    if (hasScrollbackChange || shrunkIntoScrollback) {
+    if (shrunkIntoScrollback) {
       let out = "";
       const up = Math.min(Math.max(0, this.cursorRow - viewportTop), maxCursorMove);
       if (up > 0) {
@@ -568,13 +605,26 @@ export class TuiMainScreen extends Container {
       if (visibleSlice.length > 0) {
         out += visibleSlice.join("\r\n");
         this.cursorRow = nextLen - 1;
+        this.viewportTop = visibleStart;
       } else {
         this.cursorRow = 0;
+        this.viewportTop = 0;
       }
       this.previousLines = nextLines;
       this.lastWidth = width;
+      this.lastHeight = viewportHeight;
       this.terminal.write(this.wrapSync(out));
       return;
+    }
+
+    if (hasScrollbackChange) {
+      changedRows = changedRows.filter((row) => row >= viewportTop);
+      if (changedRows.length === 0 && !shrunk) {
+        this.previousLines = nextLines;
+        this.lastWidth = width;
+        this.lastHeight = viewportHeight;
+        return;
+      }
     }
 
     let out = "";
@@ -622,8 +672,13 @@ export class TuiMainScreen extends Container {
     }
 
     this.cursorRow = cur;
+    this.viewportTop =
+      nextLen === 0
+        ? 0
+        : Math.max(this.viewportTop, Math.max(0, nextLen - viewportHeight));
     this.previousLines = nextLines;
     this.lastWidth = width;
+    this.lastHeight = viewportHeight;
     this.terminal.write(this.wrapSync(out));
   }
 }

@@ -6,11 +6,13 @@
 // 7-bit and 8-bit C1 CSI sequences: ESC [ params intermediates final, or 0x9B ...
 const CSI_PATTERN = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 
-// OSC sequences: ESC ] ... (BEL | ST | C1 ST | EOF), or C1 0x9D ...
-const OSC_PATTERN = /(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|$)/g;
+// OSC sequences: ESC ] ... (BEL | ST | C1 ST | newline | EOF), or C1 0x9D ...
+// Exclude \n from body so unterminated sequences cannot swallow subsequent lines.
+const OSC_PATTERN = /(?:\x1b\]|\x9d)[^\n]*?(?:\x07|\x1b\\|\x9c|(?=\n)|$)/g;
 
 // DCS (P / 0x90), APC (_ / 0x9F), PM (^ / 0x9E), SOS (X / 0x98) string sequences.
-const STRING_SEQ_PATTERN = /(?:\x1b[P_^X]|[\x90\x9f\x9e\x98])[\s\S]*?(?:\x1b\\|\x9c|$)/g;
+// Exclude \n from body so unterminated sequences cannot swallow subsequent lines.
+const STRING_SEQ_PATTERN = /(?:\x1b[P_^X]|[\x90\x9f\x9e\x98])[^\n]*?(?:\x1b\\|\x9c|(?=\n)|$)/g;
 
 // Remaining 2-byte Fe escape sequences (ESC 0x40..0x5F).
 const FE_ESC_PATTERN = /\x1b[@-Z\\-_]/g;
@@ -18,9 +20,9 @@ const FE_ESC_PATTERN = /\x1b[@-Z\\-_]/g;
 // Remaining C0 controls (except \t=0x09 and \n=0x0A), DEL (0x7F), and C1 controls (0x80..0x9F).
 const CONTROL_EXCEPT_TAB_NL_PATTERN = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
-// Single-pass tokenizer matching ANSI sequences (including unterminated trailing sequences at EOF).
+// Single-pass tokenizer matching ANSI sequences (including unterminated trailing sequences at newline/EOF).
 const ANSI_TOKEN_RE =
-  /(\x1b\]8;[^;\x07\x1b\x9c]*;[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|\x9d8;[^;\x07\x1b\x9c]*;[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|$)|(?:\x1b[P_^X]|[\x90\x9f\x9e\x98])[\s\S]*?(?:\x1b\\|\x9c|$)|\x1b[@-Z\\-_])/g;
+  /(\x1b\]8;[^;\x07\x1b\x9c\n]*;[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c|(?=\n)|$)|\x9d8;[^;\x07\x1b\x9c\n]*;[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c|(?=\n)|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|(?:\x1b\]|\x9d)[^\n]*?(?:\x07|\x1b\\|\x9c|(?=\n)|$)|(?:\x1b[P_^X]|[\x90\x9f\x9e\x98])[^\n]*?(?:\x1b\\|\x9c|(?=\n)|$)|\x1b[@-Z\\-_])/g;
 
 // Bidi embedding/override/isolate formatting characters (Trojan Source / spoofing).
 const BIDI_OVERRIDE_PATTERN = /[\u202a-\u202e\u2066-\u2069]/g;
@@ -194,7 +196,21 @@ function graphemeWidth(grapheme: string): number {
     return 2;
   }
 
-  return isEastAsianWide(firstVisibleCp) ? 2 : 1;
+  // Non-emoji path: sum widths of code points so Indic spacing marks (Mc),
+  // conjunct consonants, Thai sara am (U+0E33), and halfwidth kana marks
+  // (U+FF9E/U+FF9F) contribute >= 1 while Mn/Me/Cf/Default_Ignorable stay 0.
+  let total = 0;
+  for (let i = 0; i < grapheme.length; ) {
+    const cp = grapheme.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+    if (isZeroWidthCodePoint(cp)) continue;
+    if (cp === 0x0e33 || cp === 0xff9e || cp === 0xff9f) {
+      total += 1;
+      continue;
+    }
+    total += isEastAsianWide(cp) ? 2 : 1;
+  }
+  return total;
 }
 
 function segmentPlainWidth(segment: string): number {
@@ -605,7 +621,16 @@ export function wrapTextWithAnsi(str: string, width: number): string[] {
       }
 
       const isSpace = isWhitespaceGrapheme(tok.value);
-      if (!current || current.isSpace !== isSpace) {
+      const isCjkWide =
+        !isSpace &&
+        tok.width >= 2 &&
+        isEastAsianWide(tok.value.codePointAt(0)!);
+      if (isCjkWide) {
+        current = { isSpace: false, tokens: [...pendingPrefixAnsi, tok], width: tok.width };
+        pendingPrefixAnsi = [];
+        units.push(current);
+        current = null;
+      } else if (!current || current.isSpace !== isSpace) {
         current = { isSpace, tokens: [...pendingPrefixAnsi, tok], width: tok.width };
         pendingPrefixAnsi = [];
         units.push(current);

@@ -43,12 +43,13 @@ export function findExtraConfigDir(override?: string): string | undefined {
 }
 
 export function loadSettings(pileHome = findPileHome()): PileSettings {
+  const filePath = join(pileHome, "settings.json");
   const raw = readJsonIfExists<{
     defaultAgent?: unknown;
     defaultModel?: unknown;
     theme?: unknown;
-  }>(join(pileHome, "settings.json"));
-  if (!raw || typeof raw !== "object") return {};
+  }>(filePath, { warn: true });
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const settings: PileSettings = {};
   if (typeof raw.defaultAgent === "string" && raw.defaultAgent.trim()) {
     settings.defaultAgent = raw.defaultAgent.trim();
@@ -67,11 +68,26 @@ export function saveSettings(
   pileHome = findPileHome(),
 ): string {
   const targetPath = join(pileHome, "settings.json");
-  const existingRaw = readJsonIfExists<Record<string, unknown>>(targetPath);
-  const merged: Record<string, unknown> =
-    existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)
-      ? { ...existingRaw }
-      : {};
+  let merged: Record<string, unknown> = {};
+  if (existsSync(targetPath)) {
+    const rawText = readFileSync(targetPath, "utf8").trim();
+    if (rawText.length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch (err) {
+        throw new Error(
+          `Refusing to overwrite malformed settings JSON at ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(
+          `Refusing to overwrite settings at ${targetPath}: expected a JSON object`,
+        );
+      }
+      merged = { ...(parsed as Record<string, unknown>) };
+    }
+  }
 
   for (const key of ["defaultAgent", "defaultModel", "theme"] as const) {
     if (!(key in patch)) continue;
@@ -116,12 +132,20 @@ function readTextIfExists(filePath: string, maxBytes = MAX_READ_BYTES): string |
   }
 }
 
-function readJsonIfExists<T>(filePath: string): T | undefined {
+function readJsonIfExists<T>(
+  filePath: string,
+  opts?: { warn?: boolean },
+): T | undefined {
   const text = readTextIfExists(filePath);
   if (!text) return undefined;
   try {
     return JSON.parse(text) as T;
-  } catch {
+  } catch (err) {
+    if (opts?.warn) {
+      process.stderr.write(
+        `pile: failed to parse JSON in ${filePath}: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
     return undefined;
   }
 }
@@ -411,26 +435,53 @@ function loadKeybindings(pileHome: string, extraConfigDir?: string): Record<stri
   }
   dirs.push(pileHome);
   for (const dir of dirs) {
-    const raw = readJsonIfExists<Record<string, unknown>>(join(dir, "keybindings.json"));
-    if (!raw || typeof raw !== "object") continue;
+    const filePath = join(dir, "keybindings.json");
+    const raw = readJsonIfExists<Record<string, unknown>>(filePath, { warn: true });
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     for (const [action, binding] of Object.entries(raw)) {
       if (Array.isArray(binding)) {
-        merged[action] = binding.filter((b): b is string => typeof b === "string");
+        const valid = binding.filter((b): b is string => typeof b === "string");
+        if (valid.length !== binding.length) {
+          process.stderr.write(
+            `pile: ignoring non-string keybinding entry for "${action}" in ${filePath}\n`,
+          );
+        }
+        merged[action] = valid;
       } else if (typeof binding === "string") {
         merged[action] = [binding];
+      } else {
+        process.stderr.write(
+          `pile: ignoring invalid keybinding for "${action}" in ${filePath}: expected string or string[]\n`,
+        );
       }
     }
   }
   return merged;
 }
 
+function loadProjectThemeOverride(cwd: string): string | undefined {
+  const filePath = join(cwd, ".pile", "settings.json");
+  const raw = readJsonIfExists<{ theme?: unknown }>(filePath, { warn: true });
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  if (typeof raw.theme === "string" && raw.theme.trim()) {
+    return raw.theme.trim();
+  }
+  return undefined;
+}
+
 function resolveThemeName(
   pileHome: string,
   extraConfigDir?: string,
   themeOverride?: string,
+  cwd?: string,
 ): string {
   const override = themeOverride?.trim();
   if (override) return override;
+
+  if (cwd) {
+    const projectTheme = loadProjectThemeOverride(cwd);
+    if (projectTheme) return projectTheme;
+  }
 
   const pileSettings = loadSettings(pileHome);
   if (pileSettings.theme) return pileSettings.theme;
@@ -446,16 +497,29 @@ function resolveThemeName(
 function buildSystemPromptAppend(sections: Array<{ heading: string; content: string }>): string {
   if (sections.length === 0) return "";
   const parts: string[] = [];
+  const omitted: string[] = [];
   let total = 0;
 
-  for (const section of sections) {
+  for (let i = 0; i < sections.length; i++) {
+    const section = sections[i];
     const header = `## ${section.heading}\n\n`;
     const remaining = MAX_SYSTEM_PROMPT_CHARS - total - header.length;
-    if (remaining <= 64) break;
+    if (remaining <= 64) {
+      for (let j = i; j < sections.length; j++) {
+        omitted.push(sections[j].heading);
+      }
+      break;
+    }
     const body = truncateText(section.content, Math.min(MAX_SECTION_CHARS, remaining));
     const chunk = `${header}${body}`;
     parts.push(chunk);
     total += chunk.length + 2;
+  }
+
+  if (omitted.length > 0) {
+    parts.push(
+      `> Note: omitted prompt context sections due to size limit (${MAX_SYSTEM_PROMPT_CHARS} chars): ${omitted.join(", ")}`,
+    );
   }
 
   return parts.join("\n\n");
@@ -511,8 +575,9 @@ export function loadPileContext(opts: {
   const skills = discoverSkills(pileHome, extraConfigDir, cwd);
   const agents = discoverAgents(pileHome, extraConfigDir, cwd);
   const keybindings = loadKeybindings(pileHome, extraConfigDir);
-  const themes = listThemeNames(pileHome, extraConfigDir);
-  const themeName = resolveThemeName(pileHome, extraConfigDir, opts.themeOverride);
+  const projectConfigDir = join(cwd, ".pile");
+  const themes = listThemeNames(pileHome, extraConfigDir, projectConfigDir);
+  const themeName = resolveThemeName(pileHome, extraConfigDir, opts.themeOverride, cwd);
 
   return {
     pileHome,

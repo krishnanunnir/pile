@@ -11,6 +11,10 @@ import {
   isPathDeniedRead,
   TerminalManager,
 } from "../src/acp/handlers.js";
+import {
+  isPathAllowedWrite as guardIsPathAllowedWrite,
+  isPathDeniedRead as guardIsPathDeniedRead,
+} from "../src/acp/path-guard.js";
 
 describe("sandbox path guards", () => {
   let tmpRoot: string;
@@ -67,6 +71,20 @@ describe("sandbox path guards", () => {
     assert.equal(isPathDeniedRead(path.join(workspace, "id_rsa")), true);
     assert.equal(isPathDeniedRead(path.join(workspace, "id_rsa.pub")), true);
     assert.equal(isPathDeniedRead(path.join(workspace, "id_ed25519_deploy")), true);
+    assert.equal(isPathDeniedRead(path.join(workspace, ".npmrc")), true);
+    assert.equal(isPathDeniedRead(path.join(workspace, ".pypirc")), true);
+    assert.equal(isPathDeniedRead(path.join(workspace, ".netrc")), true);
+    assert.equal(isPathDeniedRead(path.join(workspace, "credentials.json")), false);
+    assert.equal(isPathDeniedRead(path.join(workspace, "auth.json")), false);
+    // SDK-free path-guard module matches handlers re-exports identically.
+    assert.equal(guardIsPathDeniedRead(path.join(workspace, ".npmrc")), true);
+    assert.equal(
+      guardIsPathAllowedWrite(path.join(workspace, "src", "index.ts"), {
+        cwd: workspace,
+        enabled: true,
+      }),
+      true,
+    );
 
     assert.equal(isPathDeniedRead(path.join(workspace, ".env.example")), false);
     assert.equal(isPathDeniedRead(path.join(workspace, ".env.sample")), false);
@@ -268,6 +286,24 @@ describe("createFsHandlers", () => {
     await fsHandlers.writeTextFile({ sessionId: "s1", path: nested, content: "hello world" });
     assert.equal(fs.readFileSync(nested, "utf8"), "hello world");
 
+    // Overwriting with shorter content truncates cleanly.
+    await fsHandlers.writeTextFile({ sessionId: "s1", path: nested, content: "hi" });
+    assert.equal(fs.readFileSync(nested, "utf8"), "hi");
+
+    // Writing through a symlink is rejected via O_NOFOLLOW.
+    if (process.platform !== "win32") {
+      const linkPath = path.join(tmpDir, "write-link.txt");
+      fs.symlinkSync(nested, linkPath);
+      await assert.rejects(
+        () => fsHandlers.writeTextFile({ sessionId: "s1", path: linkPath, content: "evil" }),
+        (err: unknown) =>
+          err instanceof acp.RequestError &&
+          err.code === -32602 &&
+          /symlink/i.test(err.message),
+      );
+      fs.unlinkSync(linkPath);
+    }
+
     await assert.rejects(
       () =>
         fsHandlers.writeTextFile({
@@ -299,7 +335,7 @@ describe("TerminalManager", () => {
 
       const out = await manager.output({ sessionId: "s1", terminalId });
       assert.match(out.output, /out/);
-      assert.match(out.output, /err/);
+      assert.match(out.output, /\[stderr\]\nerr/);
       assert.equal(out.truncated, false);
       assert.equal(out.exitStatus?.exitCode, 0);
 

@@ -58,6 +58,7 @@ const PROMPT_TEXT = "› ";
 const CONTINUATION_TEXT = "  ";
 const DEFAULT_AUTOCOMPLETE_MAX_VISIBLE = 6;
 const MAX_HISTORY = 200;
+const MAX_UNDO = 100;
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
@@ -97,19 +98,6 @@ function nextGraphemeOffset(line: string, col: number): number {
     if (end > clamped) {
       return end;
     }
-  }
-  return line.length;
-}
-
-function clampToGraphemeBoundary(line: string, col: number): number {
-  if (col <= 0) return 0;
-  if (col >= line.length) return line.length;
-  const segs = segmentGraphemes(line);
-  for (let i = 0; i < segs.length; i++) {
-    const start = segs[i].index;
-    const end = start + segs[i].segment.length;
-    if (col === start) return start;
-    if (col < end) return start;
   }
   return line.length;
 }
@@ -289,6 +277,46 @@ interface PasteSpan {
   content: string;
 }
 
+interface EditorSnapshot {
+  lines: string[];
+  pasteSpans: PasteSpan[];
+}
+
+interface UndoSnapshot extends EditorSnapshot {
+  cursorLine: number;
+  cursorCol: number;
+}
+
+function cloneSpans(spans: PasteSpan[]): PasteSpan[] {
+  return spans.map((s) => ({ ...s }));
+}
+
+function offsetToDisplayCol(line: string, offset: number): number {
+  const clamped = Math.max(0, Math.min(line.length, offset));
+  let col = 0;
+  for (const seg of segmentGraphemes(line.slice(0, clamped))) {
+    col += seg.segment === "\t" ? TAB_DISPLAY_WIDTH : visibleWidth(seg.segment);
+  }
+  return col;
+}
+
+function displayColToOffset(line: string, targetDisplayCol: number): number {
+  if (targetDisplayCol <= 0 || line.length === 0) return 0;
+  const segs = segmentGraphemes(line);
+  let col = 0;
+  for (const seg of segs) {
+    const w = seg.segment === "\t" ? TAB_DISPLAY_WIDTH : visibleWidth(seg.segment);
+    if (col + w > targetDisplayCol) {
+      return seg.index;
+    }
+    col += w;
+    if (col === targetDisplayCol) {
+      return seg.index + seg.segment.length;
+    }
+  }
+  return line.length;
+}
+
 interface VisualRow {
   text: string;
   startCol: number;
@@ -406,10 +434,14 @@ export class Editor implements Component {
   private cursorLine = 0;
   private cursorCol = 0;
   private preferredCol: number | null = null;
+  private lastContentWidth = 80;
+  private scrollOffset = 0;
 
-  private history: string[] = [];
+  private history: EditorSnapshot[] = [];
   private historyIndex = -1;
-  private draft = "";
+  private savedDraft: EditorSnapshot | null = null;
+
+  private undoStack: UndoSnapshot[] = [];
 
   private stashedText: string | null = null;
   private stashedPasteSpans: PasteSpan[] | null = null;
@@ -458,18 +490,24 @@ export class Editor implements Component {
   }
 
   setText(text: string): void {
-    const normalized = text.replace(/\r\n?/g, "\n");
-    this.lines = normalized.split("\n");
+    const sanitized = sanitizePasteText(text);
+    this.lines = sanitized.split("\n");
     if (this.lines.length === 0) this.lines = [""];
     this.cursorLine = this.lines.length - 1;
     this.cursorCol = this.lines[this.cursorLine].length;
     this.preferredCol = null;
+    this.scrollOffset = 0;
     this.historyIndex = -1;
-    this.draft = "";
+    this.savedDraft = null;
+    this.undoStack = [];
     this.pasteSpans = [];
     this.updateAutocomplete();
     this.onChange?.(this.getText());
     this.tui.requestRender();
+  }
+
+  hasStash(): boolean {
+    return this.stashedText !== null;
   }
 
   getText(): string {
@@ -507,13 +545,15 @@ export class Editor implements Component {
     this.pasteBuffer = "";
   }
 
-  addToHistory(text: string): void {
+  addToHistory(text: string, pasteSpans?: PasteSpan[]): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    if (this.history.length > 0 && this.history[this.history.length - 1] === text) {
+    const spans = pasteSpans ? cloneSpans(pasteSpans) : [];
+    const last = this.history[this.history.length - 1];
+    if (last && last.lines.join("\n") === text && last.pasteSpans.length === spans.length) {
       return;
     }
-    this.history.push(text);
+    this.history.push({ lines: text.split("\n"), pasteSpans: spans });
     if (this.history.length > MAX_HISTORY) {
       this.history.splice(0, this.history.length - MAX_HISTORY);
     }
@@ -531,6 +571,7 @@ export class Editor implements Component {
     const sanitized = sanitizePasteText(raw);
     if (!sanitized) return;
 
+    this.pushUndo();
     const lineCount = sanitized.split("\n").length;
     if (lineCount > PASTE_COLLAPSE_LINES || sanitized.length > PASTE_COLLAPSE_CHARS) {
       this.pasteCounter += 1;
@@ -549,7 +590,6 @@ export class Editor implements Component {
       this.insertText(sanitized);
     }
 
-    this.exitHistoryBrowse();
     this.preferredCol = null;
     this.updateAutocomplete();
     this.onChange?.(this.getText());
@@ -653,6 +693,7 @@ export class Editor implements Component {
       const line = this.lines[this.cursorLine] ?? "";
       const before = line.slice(0, this.cursorCol);
       if (before.endsWith("\\")) {
+        this.pushUndo();
         this.replaceRangeInLine(this.cursorLine, this.cursorCol - 1, this.cursorCol, "");
         this.cursorCol -= 1;
         this.insertNewline();
@@ -662,7 +703,13 @@ export class Editor implements Component {
       return;
     }
 
-    // Stash / restore draft
+    // Undo
+    if (matchesKey(data, "ctrl+_")) {
+      this.undo();
+      return;
+    }
+
+    // Stash / swap / restore draft
     if (matchesKey(data, "ctrl+s")) {
       this.toggleStash();
       return;
@@ -747,8 +794,8 @@ export class Editor implements Component {
     const printable = this.extractPrintable(data);
     if (!printable) return;
 
+    this.pushUndo();
     this.insertText(printable);
-    this.exitHistoryBrowse();
     this.preferredCol = null;
     this.updateAutocomplete();
     this.onChange?.(this.getText());
@@ -770,11 +817,68 @@ export class Editor implements Component {
     return out;
   }
 
-  private exitHistoryBrowse(): void {
-    if (this.historyIndex !== -1) {
-      this.historyIndex = -1;
-      this.draft = "";
+  private pushUndo(): void {
+    const snap: UndoSnapshot = {
+      lines: [...this.lines],
+      cursorLine: this.cursorLine,
+      cursorCol: this.cursorCol,
+      pasteSpans: cloneSpans(this.pasteSpans),
+    };
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (
+      top &&
+      top.cursorLine === snap.cursorLine &&
+      top.cursorCol === snap.cursorCol &&
+      top.lines.length === snap.lines.length &&
+      top.lines.every((l, i) => l === snap.lines[i])
+    ) {
+      return;
     }
+    this.undoStack.push(snap);
+    if (this.undoStack.length > MAX_UNDO) {
+      this.undoStack.shift();
+    }
+  }
+
+  private undo(): void {
+    const snap = this.undoStack.pop();
+    if (!snap) return;
+    this.lines = snap.lines.length > 0 ? snap.lines : [""];
+    this.cursorLine = Math.max(0, Math.min(this.lines.length - 1, snap.cursorLine));
+    this.cursorCol = Math.max(
+      0,
+      Math.min((this.lines[this.cursorLine] ?? "").length, snap.cursorCol),
+    );
+    this.pasteSpans = snap.pasteSpans;
+    this.preferredCol = null;
+    this.updateAutocomplete();
+    this.onChange?.(this.getText());
+    this.tui.requestRender();
+  }
+
+  private buildVisualRows(contentWidth: number): {
+    rows: VisualRow[];
+    cursorVisualIdx: number;
+  } {
+    const rows: VisualRow[] = [];
+    let cursorVisualIdx = 0;
+    for (let li = 0; li < this.lines.length; li++) {
+      const line = this.lines[li];
+      const hasCursor = li === this.cursorLine;
+      const wrapped = wrapLogicalLine(line, li, contentWidth, hasCursor, this.cursorCol);
+      for (let ri = 0; ri < wrapped.length; ri++) {
+        const row = wrapped[ri];
+        if (
+          hasCursor &&
+          this.cursorCol >= row.startCol &&
+          (this.cursorCol < row.endCol || ri === wrapped.length - 1)
+        ) {
+          cursorVisualIdx = rows.length;
+        }
+        rows.push(row);
+      }
+    }
+    return { rows, cursorVisualIdx };
   }
 
   private insertText(text: string): void {
@@ -909,8 +1013,8 @@ export class Editor implements Component {
   }
 
   private insertNewline(): void {
+    this.pushUndo();
     this.insertText("\n");
-    this.exitHistoryBrowse();
     this.preferredCol = null;
     this.updateAutocomplete();
     this.onChange?.(this.getText());
@@ -923,8 +1027,10 @@ export class Editor implements Component {
     this.cursorLine = 0;
     this.cursorCol = 0;
     this.preferredCol = null;
+    this.scrollOffset = 0;
     this.historyIndex = -1;
-    this.draft = "";
+    this.savedDraft = null;
+    this.undoStack = [];
     this.pasteSpans = [];
     this.dismissAutocomplete();
     this.onChange?.("");
@@ -941,6 +1047,24 @@ export class Editor implements Component {
       return;
     }
 
+    // For @ completions on Enter, accept only if item value/label contains the query substring;
+    // otherwise dismiss the popup and submit so fuzzy false-positives never hijack Enter.
+    // Tab always accepts full fuzzy matches.
+    if (fromEnter && prefix.startsWith("@")) {
+      const query = prefix.slice(1).toLowerCase();
+      if (query.length > 0) {
+        const matchesSub =
+          item.value.toLowerCase().includes(query) ||
+          item.label.toLowerCase().includes(query);
+        if (!matchesSub) {
+          this.dismissAutocomplete();
+          this.submit();
+          return;
+        }
+      }
+    }
+
+    this.pushUndo();
     const oldLine = this.lines[this.cursorLine] ?? "";
     const result = provider.applyCompletion(
       [...this.lines],
@@ -986,7 +1110,6 @@ export class Editor implements Component {
     }
 
     this.preferredCol = null;
-    this.exitHistoryBrowse();
     this.dismissAutocomplete();
 
     const shouldSubmit =
@@ -1018,11 +1141,11 @@ export class Editor implements Component {
       this.dismissAutocomplete();
       return;
     }
-    this.autocompleteItems = res.items;
-    this.autocompletePrefix = res.prefix;
-    if (this.autocompleteSelected >= res.items.length) {
+    if (res.prefix !== this.autocompletePrefix || this.autocompleteSelected >= res.items.length) {
       this.autocompleteSelected = 0;
     }
+    this.autocompleteItems = res.items;
+    this.autocompletePrefix = res.prefix;
   }
 
   private dismissAutocomplete(): void {
@@ -1105,25 +1228,43 @@ export class Editor implements Component {
     this.tui.requestRender();
   }
 
+  private moveToVisualRow(
+    rows: VisualRow[],
+    targetIdx: number,
+    targetDisplayCol: number,
+  ): void {
+    const targetRow = rows[targetIdx];
+    let relOffset = displayColToOffset(targetRow.text, targetDisplayCol);
+    const hasNextSameLine = rows[targetIdx + 1]?.lineIndex === targetRow.lineIndex;
+    if (hasNextSameLine && relOffset >= targetRow.text.length && targetRow.text.length > 0) {
+      relOffset = prevGraphemeOffset(targetRow.text, targetRow.text.length);
+    }
+    const absCol = Math.min(targetRow.endCol, targetRow.startCol + relOffset);
+    this.cursorLine = targetRow.lineIndex;
+    this.cursorCol = this.snapCursorOutsideSpan(this.cursorLine, absCol);
+    this.preferredCol = targetDisplayCol;
+    this.updateAutocomplete();
+    this.tui.requestRender();
+  }
+
   private moveUpOrHistory(): void {
-    if (this.cursorLine > 0) {
-      const targetCol = this.preferredCol ?? this.cursorCol;
-      this.cursorLine -= 1;
-      const targetLine = this.lines[this.cursorLine] ?? "";
-      this.cursorCol = this.snapCursorOutsideSpan(
-        this.cursorLine,
-        clampToGraphemeBoundary(targetLine, Math.min(targetCol, targetLine.length)),
-      );
-      this.preferredCol = targetCol;
-      this.updateAutocomplete();
-      this.tui.requestRender();
+    const { rows, cursorVisualIdx } = this.buildVisualRows(this.lastContentWidth);
+    if (cursorVisualIdx > 0) {
+      const curRow = rows[cursorVisualIdx];
+      const targetDisplayCol =
+        this.preferredCol ??
+        offsetToDisplayCol(curRow.text, Math.max(0, this.cursorCol - curRow.startCol));
+      this.moveToVisualRow(rows, cursorVisualIdx - 1, targetDisplayCol);
       return;
     }
 
     if (this.history.length === 0) return;
 
     if (this.historyIndex === -1) {
-      this.draft = this.getText();
+      this.savedDraft = {
+        lines: [...this.lines],
+        pasteSpans: cloneSpans(this.pasteSpans),
+      };
       this.historyIndex = this.history.length - 1;
     } else if (this.historyIndex > 0) {
       this.historyIndex -= 1;
@@ -1132,8 +1273,8 @@ export class Editor implements Component {
     }
 
     const entry = this.history[this.historyIndex];
-    this.lines = entry.split("\n");
-    this.pasteSpans = [];
+    this.lines = [...entry.lines];
+    this.pasteSpans = cloneSpans(entry.pasteSpans);
     this.cursorLine = 0;
     this.cursorCol = (this.lines[0] ?? "").length;
     this.preferredCol = null;
@@ -1143,17 +1284,13 @@ export class Editor implements Component {
   }
 
   private moveDownOrHistory(): void {
-    if (this.cursorLine < this.lines.length - 1) {
-      const targetCol = this.preferredCol ?? this.cursorCol;
-      this.cursorLine += 1;
-      const targetLine = this.lines[this.cursorLine] ?? "";
-      this.cursorCol = this.snapCursorOutsideSpan(
-        this.cursorLine,
-        clampToGraphemeBoundary(targetLine, Math.min(targetCol, targetLine.length)),
-      );
-      this.preferredCol = targetCol;
-      this.updateAutocomplete();
-      this.tui.requestRender();
+    const { rows, cursorVisualIdx } = this.buildVisualRows(this.lastContentWidth);
+    if (cursorVisualIdx < rows.length - 1) {
+      const curRow = rows[cursorVisualIdx];
+      const targetDisplayCol =
+        this.preferredCol ??
+        offsetToDisplayCol(curRow.text, Math.max(0, this.cursorCol - curRow.startCol));
+      this.moveToVisualRow(rows, cursorVisualIdx + 1, targetDisplayCol);
       return;
     }
 
@@ -1162,14 +1299,16 @@ export class Editor implements Component {
     if (this.historyIndex < this.history.length - 1) {
       this.historyIndex += 1;
       const entry = this.history[this.historyIndex];
-      this.lines = entry.split("\n");
+      this.lines = [...entry.lines];
+      this.pasteSpans = cloneSpans(entry.pasteSpans);
     } else {
-      this.lines = this.draft.split("\n");
+      const draft = this.savedDraft ?? { lines: [""], pasteSpans: [] };
+      this.lines = [...draft.lines];
+      this.pasteSpans = cloneSpans(draft.pasteSpans);
       this.historyIndex = -1;
-      this.draft = "";
+      this.savedDraft = null;
     }
 
-    this.pasteSpans = [];
     this.cursorLine = this.lines.length - 1;
     this.cursorCol = (this.lines[this.cursorLine] ?? "").length;
     this.preferredCol = null;
@@ -1181,6 +1320,7 @@ export class Editor implements Component {
   private backspace(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol > 0) {
+      this.pushUndo();
       const span = this.findSpanBefore(this.cursorLine, this.cursorCol);
       if (span) {
         this.replaceRangeInLine(this.cursorLine, span.start, span.end, "");
@@ -1190,7 +1330,6 @@ export class Editor implements Component {
         this.replaceRangeInLine(this.cursorLine, prev, this.cursorCol, "");
         this.cursorCol = prev;
       }
-      this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
       this.onChange?.(this.getText());
@@ -1199,8 +1338,8 @@ export class Editor implements Component {
     }
 
     if (this.cursorLine > 0) {
+      this.pushUndo();
       this.mergeWithPrevLine(this.cursorLine);
-      this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
       this.onChange?.(this.getText());
@@ -1211,6 +1350,7 @@ export class Editor implements Component {
   private deleteForward(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol < line.length) {
+      this.pushUndo();
       const span = this.findSpanAtOrInside(this.cursorLine, this.cursorCol);
       if (span) {
         this.replaceRangeInLine(this.cursorLine, span.start, span.end, "");
@@ -1219,7 +1359,6 @@ export class Editor implements Component {
         const next = nextGraphemeOffset(line, this.cursorCol);
         this.replaceRangeInLine(this.cursorLine, this.cursorCol, next, "");
       }
-      this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
       this.onChange?.(this.getText());
@@ -1228,8 +1367,8 @@ export class Editor implements Component {
     }
 
     if (this.cursorLine < this.lines.length - 1) {
+      this.pushUndo();
       this.mergeWithPrevLine(this.cursorLine + 1);
-      this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
       this.onChange?.(this.getText());
@@ -1240,6 +1379,7 @@ export class Editor implements Component {
   private killWordBack(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol > 0) {
+      this.pushUndo();
       const span = this.findSpanBefore(this.cursorLine, this.cursorCol);
       if (span) {
         this.replaceRangeInLine(this.cursorLine, span.start, span.end, "");
@@ -1251,7 +1391,6 @@ export class Editor implements Component {
         this.replaceRangeInLine(this.cursorLine, start, this.cursorCol, "");
         this.cursorCol = start;
       }
-      this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
       this.onChange?.(this.getText());
@@ -1265,12 +1404,12 @@ export class Editor implements Component {
 
   private killToLineStart(): void {
     if (this.cursorCol === 0) return;
+    this.pushUndo();
     let delEnd = this.cursorCol;
     const inside = this.findSpanStrictlyContaining(this.cursorLine, this.cursorCol);
     if (inside) delEnd = inside.end;
     this.replaceRangeInLine(this.cursorLine, 0, delEnd, "");
     this.cursorCol = 0;
-    this.exitHistoryBrowse();
     this.preferredCol = null;
     this.updateAutocomplete();
     this.onChange?.(this.getText());
@@ -1280,12 +1419,12 @@ export class Editor implements Component {
   private killToLineEnd(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol < line.length) {
+      this.pushUndo();
       let delStart = this.cursorCol;
       const inside = this.findSpanStrictlyContaining(this.cursorLine, this.cursorCol);
       if (inside) delStart = inside.start;
       this.replaceRangeInLine(this.cursorLine, delStart, line.length, "");
       this.cursorCol = delStart;
-      this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
       this.onChange?.(this.getText());
@@ -1297,31 +1436,46 @@ export class Editor implements Component {
 
   private toggleStash(): void {
     const current = this.getText();
-    if (current.length > 0) {
+    const currentSpans = cloneSpans(this.pasteSpans);
+    const prevStashText = this.stashedText;
+    const prevStashSpans = this.stashedPasteSpans ? cloneSpans(this.stashedPasteSpans) : null;
+
+    if (current.length > 0 && prevStashText !== null) {
+      // Swap current draft with existing stash instead of discarding it.
+      this.pushUndo();
       this.stashedText = current;
-      this.stashedPasteSpans = this.pasteSpans.map((s) => ({ ...s }));
+      this.stashedPasteSpans = currentSpans;
+      this.lines = prevStashText.split("\n");
+      this.pasteSpans = prevStashSpans ?? [];
+      this.cursorLine = this.lines.length - 1;
+      this.cursorCol = (this.lines[this.cursorLine] ?? "").length;
+    } else if (current.length > 0) {
+      this.pushUndo();
+      this.stashedText = current;
+      this.stashedPasteSpans = currentSpans;
       this.lines = [""];
       this.cursorLine = 0;
       this.cursorCol = 0;
       this.pasteSpans = [];
-      this.exitHistoryBrowse();
-      this.preferredCol = null;
-      this.dismissAutocomplete();
-      this.onChange?.("");
-      this.tui.requestRender();
-    } else if (this.stashedText !== null) {
-      this.lines = this.stashedText.split("\n");
-      this.pasteSpans = this.stashedPasteSpans ? this.stashedPasteSpans.map((s) => ({ ...s })) : [];
+    } else if (prevStashText !== null) {
+      this.pushUndo();
+      this.lines = prevStashText.split("\n");
+      this.pasteSpans = prevStashSpans ?? [];
       this.stashedText = null;
       this.stashedPasteSpans = null;
       this.cursorLine = this.lines.length - 1;
       this.cursorCol = (this.lines[this.cursorLine] ?? "").length;
-      this.exitHistoryBrowse();
-      this.preferredCol = null;
-      this.updateAutocomplete();
-      this.onChange?.(this.getText());
-      this.tui.requestRender();
+    } else {
+      return;
     }
+
+    this.historyIndex = -1;
+    this.savedDraft = null;
+    this.preferredCol = null;
+    this.dismissAutocomplete();
+    this.updateAutocomplete();
+    this.onChange?.(this.getText());
+    this.tui.requestRender();
   }
 
   render(width: number): string[] {
@@ -1337,6 +1491,7 @@ export class Editor implements Component {
     const showPrompt = innerWidth >= 3;
     const prefixWidth = showPrompt ? 2 : 0;
     const contentWidth = Math.max(1, innerWidth - prefixWidth);
+    this.lastContentWidth = contentWidth;
 
     const promptStyled = showPrompt
       ? theme.prompt
@@ -1350,6 +1505,7 @@ export class Editor implements Component {
 
     const isEmpty = this.lines.length === 1 && this.lines[0].length === 0;
     if (isEmpty && this.placeholder) {
+      this.scrollOffset = 0;
       const stylePlaceholder = theme.placeholder ?? theme.borderColor;
       const availableForPlaceholder = Math.max(0, contentWidth - 1);
       const placeholderText =
@@ -1358,27 +1514,69 @@ export class Editor implements Component {
           : "";
       out.push(this.fitLine(`${padStr}${promptStyled}\x1b[7m \x1b[27m${placeholderText}`, safeWidth));
     } else {
-      let visualIndex = 0;
-      for (let li = 0; li < this.lines.length; li++) {
-        const line = this.lines[li];
-        const hasCursor = li === this.cursorLine;
-        const rows = wrapLogicalLine(line, li, contentWidth, hasCursor, this.cursorCol);
+      const { rows: allVisualRows, cursorVisualIdx } = this.buildVisualRows(contentWidth);
+      const termRows = this.tui?.terminal?.rows ?? 24;
+      const maxInputRows = Math.max(
+        5,
+        Math.floor((Number.isFinite(termRows) ? termRows : 24) * 0.3),
+      );
 
-        for (let ri = 0; ri < rows.length; ri++) {
-          const row = rows[ri];
-          const prefix = visualIndex === 0 ? promptStyled : indentStyled;
-          const isCursorRow =
-            hasCursor &&
-            this.cursorCol >= row.startCol &&
-            (this.cursorCol < row.endCol || ri === rows.length - 1);
+      let winStart = 0;
+      let winEnd = allVisualRows.length;
+      if (allVisualRows.length > maxInputRows) {
+        const computeCap = (s: number): number => {
+          let cap = maxInputRows;
+          if (s > 0) cap -= 1;
+          if (s + cap < allVisualRows.length) cap -= 1;
+          return Math.max(1, cap);
+        };
+        let s = Math.max(0, Math.min(this.scrollOffset, allVisualRows.length - 1));
+        let cap = computeCap(s);
+        if (cursorVisualIdx < s) {
+          s = cursorVisualIdx;
+        } else if (cursorVisualIdx >= s + cap) {
+          s = cursorVisualIdx - cap + 1;
+        }
+        cap = computeCap(s);
+        if (s + cap > allVisualRows.length) {
+          s = Math.max(0, allVisualRows.length - cap);
+        }
+        if (cursorVisualIdx < s) s = cursorVisualIdx;
+        if (cursorVisualIdx >= s + cap) s = cursorVisualIdx - cap + 1;
+        this.scrollOffset = s;
+        winStart = s;
+        winEnd = Math.min(allVisualRows.length, s + cap);
+      } else {
+        this.scrollOffset = 0;
+      }
 
-          const body = isCursorRow
+      if (winStart > 0) {
+        out.push(
+          this.fitLine(
+            `${padStr}${indentStyled}${theme.selectList.scrollInfo(`↑ ${winStart} more`)}`,
+            safeWidth,
+          ),
+        );
+      }
+
+      for (let vi = winStart; vi < winEnd; vi++) {
+        const row = allVisualRows[vi];
+        const prefix = vi === 0 ? promptStyled : indentStyled;
+        const body =
+          vi === cursorVisualIdx
             ? renderRowWithCursor(row.text, row.startCol, this.cursorCol)
             : expandTabsForDisplay(row.text);
+        out.push(this.fitLine(`${padStr}${prefix}${body}`, safeWidth));
+      }
 
-          out.push(this.fitLine(`${padStr}${prefix}${body}`, safeWidth));
-          visualIndex++;
-        }
+      const below = allVisualRows.length - winEnd;
+      if (below > 0) {
+        out.push(
+          this.fitLine(
+            `${padStr}${indentStyled}${theme.selectList.scrollInfo(`↓ ${below} more`)}`,
+            safeWidth,
+          ),
+        );
       }
     }
 
@@ -1390,7 +1588,18 @@ export class Editor implements Component {
       }
     }
 
-    out.push(this.fitLine(border, safeWidth));
+    if (this.hasStash() && safeWidth >= 14) {
+      const hint = " stashed ";
+      const hintW = visibleWidth(hint);
+      const fill = Math.max(0, safeWidth - hintW - 1);
+      const bottomBorder =
+        theme.borderColor("─".repeat(fill)) +
+        theme.selectList.scrollInfo(hint) +
+        theme.borderColor("─");
+      out.push(this.fitLine(bottomBorder, safeWidth));
+    } else {
+      out.push(this.fitLine(border, safeWidth));
+    }
     return out;
   }
 

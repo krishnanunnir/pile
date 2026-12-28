@@ -39,6 +39,8 @@ const MAX_COMMAND_OUTPUT_CHARS = 1024 * 1024;
 const MAX_EARLY_COMPLETED_TURNS = 64;
 const DEFAULT_THREAD_LIST_LIMIT = 50;
 const MAX_LIST_PAGES = 5;
+const MAX_THREAD_LIST_PAGES = 10;
+const MAX_INACTIVE_SESSIONS = 8;
 const MAX_DATE_MS = 8.64e15;
 const STRIPPED_ENV_PREFIXES = ["ANTHROPIC_", "MISTRAL_", "GEMINI_", "AWS_"];
 const STRIPPED_ENV_KEYS = new Set(["GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "SSH_AUTH_SOCK"]);
@@ -497,6 +499,11 @@ function extractUserInputText(value: unknown): string {
   return parts.join("\n");
 }
 
+function formatEffortLabel(level: string): string {
+  if (!level) return level;
+  return level[0].toUpperCase() + level.slice(1);
+}
+
 function parseSimpleUnifiedDiff(
   diff: string,
 ): { oldText: string; newText: string; hasDeletions: boolean } | null {
@@ -642,6 +649,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
   private readonly commandOutputs = new Map<string, string>();
   private readonly streamedAgentItems = new Set<string>();
   private readonly streamedReasoningItems = new Set<string>();
+  private readonly lastReasoningSummaryKey = new Map<string, string>();
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private agentVersion: string | undefined;
@@ -692,6 +700,32 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     return this.sessions.get(sessionId);
   }
 
+  private isSessionActive(sessionId: string, session: SessionState): boolean {
+    if (session.busy) return true;
+    if ((this.inFlightPrompts.get(sessionId) ?? 0) > 0) return true;
+    if ((this.activeTurnIds.get(sessionId)?.size ?? 0) > 0) return true;
+    for (const entry of this.pendingPermissions.values()) {
+      if (entry.sessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  private evictInactiveSessions(): void {
+    let inactiveCount = 0;
+    for (const [id, session] of this.sessions) {
+      if (!this.isSessionActive(id, session)) inactiveCount++;
+    }
+    if (inactiveCount <= MAX_INACTIVE_SESSIONS) return;
+    for (const [id, session] of this.sessions) {
+      if (inactiveCount <= MAX_INACTIVE_SESSIONS) break;
+      if (this.isSessionActive(id, session)) continue;
+      this.sessions.delete(id);
+      this.selections.delete(id);
+      this.deleteSessionCaches(id);
+      inactiveCount--;
+    }
+  }
+
   private ensureSession(sessionId: string, cwd?: string): SessionState {
     let session = this.sessions.get(sessionId);
     if (!session) {
@@ -712,8 +746,19 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         busy: false,
       };
       this.sessions.set(sessionId, session);
-    } else if (cwd) {
-      session.cwd = cwd;
+      this.evictInactiveSessions();
+    } else {
+      if (cwd) {
+        session.cwd = cwd;
+      }
+      // Refresh LRU position.
+      this.sessions.delete(sessionId);
+      this.sessions.set(sessionId, session);
+      const sel = this.selections.get(sessionId);
+      if (sel) {
+        this.selections.delete(sessionId);
+        this.selections.set(sessionId, sel);
+      }
     }
     return session;
   }
@@ -744,11 +789,19 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         category: "model",
         type: "select",
         currentValue: currentModelValue,
-        options: catalog.map((m) => ({
-          value: m.model || m.id,
-          name: m.displayName || m.model || m.id,
-          ...(m.description ? { description: m.description } : {}),
-        })),
+        options: catalog.map((m) => {
+          const baseDesc = m.description ?? "";
+          const description = m.isDefault
+            ? baseDesc
+              ? `${baseDesc} (default)`
+              : "default"
+            : baseDesc;
+          return {
+            value: m.model || m.id,
+            name: m.displayName || m.model || m.id,
+            ...(description ? { description } : {}),
+          };
+        }),
       });
     } else if (selection.model) {
       options.push({
@@ -778,7 +831,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         currentValue: preferred,
         options: efforts.map((e) => ({
           value: e.reasoningEffort,
-          name: e.reasoningEffort,
+          name: formatEffortLabel(e.reasoningEffort),
           ...(e.description ? { description: e.description } : {}),
         })),
       });
@@ -789,7 +842,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         category: "thought_level",
         type: "select",
         currentValue: selection.effort,
-        options: [{ value: selection.effort, name: selection.effort }],
+        options: [{ value: selection.effort, name: formatEffortLabel(selection.effort) }],
       });
     }
 
@@ -851,6 +904,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     for (const key of Array.from(this.streamedReasoningItems)) {
       if (key.startsWith(prefix)) this.streamedReasoningItems.delete(key);
     }
+    this.lastReasoningSummaryKey.delete(sessionId);
   }
 
   private recordStderrLine(line: string): void {
@@ -1087,7 +1141,10 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         rejectStart(new Error(`${detail} before initialize completed`));
       }
       this.cancelAllPermissions();
-      this.rejectAllPending(new Error(detail));
+      this.rejectAllPending(this.formatErrorWithStderr(new Error(detail)));
+      if (this.child === child) {
+        this.child = null;
+      }
       this.emitEvent({ type: "exit", code, signal });
     });
 
@@ -1305,10 +1362,21 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         }
         break;
       }
-      case "agentMessage":
+      case "agentMessage": {
+        if (typeof item.text === "string" && item.text.length > 0) {
+          this.emitEvent({ type: "agent_chunk", sessionId, text: item.text });
+        }
+        break;
+      }
       case "plan": {
         if (typeof item.text === "string" && item.text.length > 0) {
           this.emitEvent({ type: "agent_chunk", sessionId, text: item.text });
+          session.plan.push({
+            content: item.text,
+            priority: "medium",
+            status: mapPlanStatus(item.status),
+          });
+          this.emitEvent({ type: "plan", sessionId, entries: [...session.plan] });
         }
         break;
       }
@@ -1335,8 +1403,9 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     const seen = new Set<string>();
     const summaries: SessionSummary[] = [];
     let cursor: string | undefined;
+    let truncated = false;
 
-    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+    for (let page = 0; page < MAX_THREAD_LIST_PAGES; page++) {
       const params: Record<string, unknown> = { limit: DEFAULT_THREAD_LIST_LIMIT };
       if (cwd) {
         params.cwd = cwd;
@@ -1361,9 +1430,21 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           ? res.nextCursor
           : undefined;
       if (!nextCursor || nextCursor === cursor) {
+        truncated = false;
         break;
       }
+      truncated = true;
       cursor = nextCursor;
+    }
+
+    if (truncated) {
+      this.emitEvent({
+        type: "notice",
+        sessionId: "",
+        severity: "warning",
+        title: "Session list truncated",
+        description: `Showing the first ${summaries.length} sessions (cap: ${MAX_THREAD_LIST_PAGES * DEFAULT_THREAD_LIST_LIMIT}).`,
+      });
     }
 
     return summaries;
@@ -1438,6 +1519,8 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         resolveTurn = resolve;
         rejectTurn = reject;
       });
+      // Prevent unhandledRejection if exit rejects both turn/start and pendingTurns concurrently.
+      turnDone.catch(() => {});
 
       const waiter: PendingTurn = {
         sessionId,
@@ -1712,7 +1795,19 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           if (typeof params.itemId === "string") {
             this.streamedReasoningItems.add(`${sessionId}:${params.itemId}`);
           }
-          this.emitEvent({ type: "thought_chunk", sessionId, text: delta });
+          let outText = delta;
+          if (method === "item/reasoning/summaryTextDelta") {
+            const itemId = typeof params.itemId === "string" ? params.itemId : "";
+            const summaryIdx =
+              typeof params.summaryIndex === "number" ? params.summaryIndex : 0;
+            const nextKey = `${itemId}:${summaryIdx}`;
+            const prevKey = this.lastReasoningSummaryKey.get(sessionId);
+            if (prevKey && prevKey !== nextKey) {
+              outText = `\n\n${delta}`;
+            }
+            this.lastReasoningSummaryKey.set(sessionId, nextKey);
+          }
+          this.emitEvent({ type: "thought_chunk", sessionId, text: outText });
         }
         break;
       }
@@ -1875,16 +1970,22 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           errObj && typeof errObj.message === "string"
             ? errObj.message
             : "Codex error";
-        const description =
-          errObj && typeof errObj.additionalDetails === "string"
+        const willRetry = params.willRetry === true;
+        const details =
+          errObj && typeof errObj.additionalDetails === "string" && errObj.additionalDetails.trim().length > 0
             ? errObj.additionalDetails
-            : params.willRetry === true
-              ? "Retrying…"
-              : undefined;
+            : undefined;
+        const description = details
+          ? willRetry
+            ? `${details}\nRetrying…`
+            : details
+          : willRetry
+            ? "Retrying…"
+            : undefined;
         this.emitEvent({
           type: "notice",
           sessionId,
-          severity: "error",
+          severity: willRetry ? "warning" : "error",
           title,
           description,
         });
@@ -1980,20 +2081,35 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           const header = kindLabel ? `${kindLabel} ${headerPath}` : headerPath;
 
           if (typeof c.diff === "string" && c.diff.length > 0) {
-            const parsed = parseSimpleUnifiedDiff(c.diff);
-            if (parsed) {
-              const isPureAdd = rawKind === "add" && !parsed.hasDeletions && parsed.oldText === "";
+            const cleanedDiff = c.diff.replace(/\r?\n\r?\nMoved to:[^\r\n]*\r?\n?$/, "");
+            const targetPath = movePath ?? filePath ?? "file";
+            const parsed = parseSimpleUnifiedDiff(cleanedDiff);
+            if (rawKind === "add") {
               diffBlocks.push({
                 type: "diff",
-                path: movePath ?? filePath ?? "file",
-                oldText: isPureAdd ? null : parsed.oldText,
+                path: targetPath,
+                oldText: null,
+                newText: parsed ? parsed.newText : cleanedDiff,
+              });
+            } else if (rawKind === "delete") {
+              diffBlocks.push({
+                type: "diff",
+                path: targetPath,
+                oldText: parsed ? parsed.oldText : cleanedDiff,
+                newText: "",
+              });
+            } else if (parsed) {
+              diffBlocks.push({
+                type: "diff",
+                path: targetPath,
+                oldText: parsed.oldText,
                 newText: parsed.newText,
               });
               if (movePath && filePath && movePath !== filePath) {
                 diffBlocks.push(textContent(`diff -- ${header}`));
               }
             } else {
-              diffBlocks.push(textContent(`diff -- ${header}\n${c.diff}`));
+              diffBlocks.push(textContent(`diff -- ${header}\n${cleanedDiff}`));
             }
           } else if (movePath || rawKind === "delete" || rawKind === "add") {
             diffBlocks.push(textContent(`diff -- ${header}`));
@@ -2341,6 +2457,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       this.commandOutputs.clear();
       this.streamedAgentItems.clear();
       this.streamedReasoningItems.clear();
+      this.lastReasoningSummaryKey.clear();
       this.earlyCompletedTurns.clear();
       this.interruptedTurnIds.clear();
 

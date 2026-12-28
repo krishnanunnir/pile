@@ -20,7 +20,7 @@ import {
 } from "./engine.js";
 import { Key, matchesKey } from "./keys.js";
 import { Markdown, type MarkdownTheme } from "./markdown.js";
-import { isPathDeniedRead } from "../acp/handlers.js";
+import { isPathDeniedRead } from "../acp/path-guard.js";
 import { T3_FALLBACK_REGISTRY_PATH, findAgent, refreshRegistry, resolveAgents } from "../acp/registry.js";
 import { saveSettings } from "../env/config.js";
 import {
@@ -28,6 +28,7 @@ import {
   copyToClipboard,
   exportTranscriptMarkdown,
   loadPromptHistory,
+  redactSecrets,
   runShellCommand,
   type TranscriptEntry,
 } from "../env/extras.js";
@@ -68,9 +69,18 @@ import {
   sanitizeTerminalText,
 } from "./tool-view.js";
 
-export interface PileAppOptions {
+export interface PileAppConnectResult {
   client: AgentDriver;
   session: SessionState;
+  needsPromptPrefix?: boolean;
+  replayEvents?: AcpEvent[];
+}
+
+export interface PileAppOptions {
+  client?: AgentDriver;
+  session?: SessionState;
+  connect?: () => Promise<PileAppConnectResult>;
+  initialAgent?: ResolvedAgent;
   compat: PileContext;
   theme: ThemeFns;
   fileIndex: FileIndex;
@@ -81,20 +91,90 @@ export interface PileAppOptions {
   swarmManager?: SwarmManager;
   swarmDriverFactory?: SwarmRunOptions["driverFactory"];
   outputStream?: NodeJS.WriteStream;
-  onSwitchAgent?: (
-    agent: ResolvedAgent,
-  ) => Promise<{ client: AgentDriver; session: SessionState; needsPromptPrefix?: boolean }>;
+  onSwitchAgent?: (agent: ResolvedAgent) => Promise<PileAppConnectResult>;
   onQuit?: () => void;
   terminal?: Terminal;
 }
 
+const CONNECTING_SESSION_ID = "__connecting__";
+const CONNECT_TICK_MS = 120;
+
 const MAX_ATTACH_BYTES = 200 * 1024;
 const BINARY_SNIFF_BYTES = 8192;
 const DOUBLE_CTRL_C_MS = 1500;
-const TITLE_SPINNER_MS = 120;
+const APPROVAL_GRACE_MS = 500;
+const TITLE_SPINNER_MS = 500;
 const SWARM_SPINNER_MS = 120;
 const SHELL_COLLAPSED_MAX_LINES = 24;
 const SHELL_EXPANDED_MAX_LINES = 120;
+const MAX_PROSE_WIDTH = 100;
+const MAX_CARD_WIDTH = 120;
+const MAX_STDERR_LINES = 5;
+
+const AUTH_ERROR_RE = /\b(auth(?:entication|orization)?|unauth(?:orized|enticated)?|login|sign[\s-]?in|api[\s_-]?key|401|403|token\s+expired|credentials?)\b/i;
+
+function formatActionError(msg: string): string {
+  if (AUTH_ERROR_RE.test(msg)) {
+    return `${msg}\nsign in with the agent's own CLI, then retry`;
+  }
+  return msg;
+}
+
+function stripUnsafeKeepingTabs(text: string): string {
+  // Preserve \t and \n while stripping ANSI/CSI/OSC/DCS/APC/PM/SOS and dangerous C0/C1 controls.
+  const normalized = text.replace(/\r\n?/g, "\n");
+  return normalized
+    .replace(/\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, "")
+    .replace(/\x1b[P^_X][^\x1b\n]*(?:\x1b\\)?/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x9b[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+}
+
+function splitEscapedPipes(input: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "\\" && i + 1 < input.length && input[i + 1] === "|") {
+      current += "|";
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      const trimmed = current.trim();
+      if (trimmed) parts.push(trimmed);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function shortenDisplayPath(p: string): string {
+  const clean = sanitizeTerminalText(p, { multiline: false });
+  const home = os.homedir();
+  if (clean === home) return "~";
+  if (clean.startsWith(home + path.sep)) return `~${clean.slice(home.length)}`;
+  return clean;
+}
+
+function defaultPermissionIndex(req: PermissionRequestEvent): number {
+  const opts = req.options;
+  if (opts.length === 0) return 0;
+  const allowOnce = opts.findIndex((o) => o.kind === "allow_once");
+  if (allowOnce !== -1) return allowOnce;
+  const rejectOnce = opts.findIndex((o) => o.kind === "reject_once");
+  if (rejectOnce !== -1) return rejectOnce;
+  const anyReject = opts.findIndex((o) => o.kind.startsWith("reject"));
+  if (anyReject !== -1) return anyReject;
+  const nonAlways = opts.findIndex((o) => o.kind !== "allow_always");
+  return nonAlways !== -1 ? nonAlways : 0;
+}
 
 function makeMarkdownTheme(getTheme: () => ThemeFns): MarkdownTheme {
   return {
@@ -264,7 +344,7 @@ function renderBoxCard(
   theme: ThemeFns,
   width: number,
 ): string[] {
-  const safeWidth = Number.isFinite(width) ? Math.floor(width) : 0;
+  const safeWidth = Number.isFinite(width) ? Math.min(Math.floor(width), MAX_CARD_WIDTH) : 0;
   if (safeWidth <= 0) return [];
   if (safeWidth < 6) {
     return fitLines([title, ...bodyLines], safeWidth);
@@ -319,6 +399,15 @@ class ToolCallComponent implements Component {
   tool: ToolCallState;
   private getTheme: () => ThemeFns;
   private isExpanded: () => boolean;
+  private cachedLines?: string[];
+  private cacheKey?: {
+    tool: ToolCallState;
+    status: ToolCallState["status"];
+    finishedAt?: number;
+    width: number;
+    theme: ThemeFns;
+    expanded: boolean;
+  };
 
   constructor(tool: ToolCallState, getTheme: () => ThemeFns, isExpanded: () => boolean) {
     this.tool = tool;
@@ -326,10 +415,44 @@ class ToolCallComponent implements Component {
     this.isExpanded = isExpanded;
   }
 
-  invalidate(): void {}
+  invalidate(): void {
+    this.cachedLines = undefined;
+    this.cacheKey = undefined;
+  }
 
   render(width: number): string[] {
-    return renderToolLine(this.tool, this.getTheme(), width, this.isExpanded());
+    const theme = this.getTheme();
+    const expanded = this.isExpanded();
+    const isFinished = this.tool.status !== "in_progress" && this.tool.status !== "pending";
+    if (
+      isFinished &&
+      this.cachedLines &&
+      this.cacheKey &&
+      this.cacheKey.tool === this.tool &&
+      this.cacheKey.status === this.tool.status &&
+      this.cacheKey.finishedAt === this.tool.finishedAt &&
+      this.cacheKey.width === width &&
+      this.cacheKey.theme === theme &&
+      this.cacheKey.expanded === expanded
+    ) {
+      return this.cachedLines;
+    }
+    const lines = renderToolLine(this.tool, theme, width, expanded);
+    if (isFinished) {
+      this.cachedLines = lines;
+      this.cacheKey = {
+        tool: this.tool,
+        status: this.tool.status,
+        finishedAt: this.tool.finishedAt,
+        width,
+        theme,
+        expanded,
+      };
+    } else {
+      this.cachedLines = undefined;
+      this.cacheKey = undefined;
+    }
+    return lines;
   }
 }
 
@@ -364,16 +487,18 @@ class ThoughtComponent implements Component {
     const theme = this.getTheme();
     const elapsedMs = Math.max(0, (this.finishedAt ?? Date.now()) - this.startedAt);
     const elapsed = formatDuration(elapsedMs);
+    const elapsedSuffix = elapsedMs >= 100 ? ` · ${elapsed}` : "";
     if (!this.isExpanded()) {
       const line = this.finished
-        ? theme.dim(`◇ Thought · ${elapsed}  (Ctrl+O)`)
+        ? theme.dim(`◇ Thought${elapsedSuffix}  (Ctrl+O)`)
         : theme.dim(`◌ Thinking… ${elapsed}`);
       return [visibleWidth(line) > width ? truncateToWidth(line, width, "…") : line];
     }
     const header = this.finished
-      ? theme.dim(`◇ Thought · ${elapsed}`)
+      ? theme.dim(`◇ Thought${elapsedSuffix}`)
       : theme.dim(`◌ Thinking… ${elapsed}`);
-    const wrapped = wrapTextWithAnsi(theme.dim(this.text.trim()), Math.max(1, width - 2)).map(
+    const proseWidth = Math.min(width, MAX_PROSE_WIDTH);
+    const wrapped = wrapTextWithAnsi(theme.dim(this.text.trim()), Math.max(1, proseWidth - 2)).map(
       (l) => `  ${l}`,
     );
     return fitLines([header, ...wrapped], width);
@@ -426,14 +551,14 @@ class PileAutocompleteProvider implements AutocompleteProvider {
     }
 
     // @ file fuzzy completion
-    const atMatch = /(?:^|\s)(@([^\s]*))$/.exec(before);
+    const atMatch = /(?:^|\s)(@(?:"([^"]*)|([^\s]*)))$/.exec(before);
     if (atMatch) {
       const token = atMatch[1];
-      const query = atMatch[2];
+      const query = atMatch[2] ?? atMatch[3] ?? "";
       const hits = this.fileIndex.search(query, 12);
       if (hits.length === 0) return null;
       const items: AutocompleteItem[] = hits.map((filePath) => ({
-        value: `@${filePath}`,
+        value: /\s/.test(filePath) ? `@"${filePath}"` : `@${filePath}`,
         label: filePath,
       }));
       return { items, prefix: token };
@@ -464,15 +589,30 @@ class PileAutocompleteProvider implements AutocompleteProvider {
 }
 
 export class PileApp {
-  private client: AgentDriver;
+  private client?: AgentDriver;
   private session: SessionState;
+  private connectFn?: () => Promise<PileAppConnectResult>;
+  private connecting = false;
+  private connectFailed = false;
+  private connectError?: string;
+  private connectStartedAt?: number;
+  private connectTimer?: ReturnType<typeof setInterval>;
+  private connectGeneration = 0;
+  private connectStarted = false;
+  private queuedPrompts: Array<{
+    text: string;
+    resources?: Array<{ uri: string; text: string; mimeType?: string }>;
+    echoed?: boolean;
+  }> = [];
+  private pendingOp: string | null = null;
+  private recentStderr: string[] = [];
+  private approvalReadyAt = 0;
+  private readonly markdownTheme: MarkdownTheme;
   private compat: PileContext;
   private theme: ThemeFns;
   private fileIndex: FileIndex;
   private availableAgents: ResolvedAgent[];
-  private onSwitchAgent?: (
-    agent: ResolvedAgent,
-  ) => Promise<{ client: AgentDriver; session: SessionState; needsPromptPrefix?: boolean }>;
+  private onSwitchAgent?: (agent: ResolvedAgent) => Promise<PileAppConnectResult>;
   private onQuit?: () => void;
 
   private terminal: Terminal;
@@ -530,10 +670,30 @@ export class PileApp {
   private resolveDone?: () => void;
 
   constructor(opts: PileAppOptions) {
+    if (!opts.connect && (!opts.client || !opts.session)) {
+      throw new Error("PileApp requires either { client, session } or connect");
+    }
     this.client = opts.client;
-    this.session = opts.session;
+    this.connectFn = opts.connect;
+    this.connecting = !opts.client && Boolean(opts.connect);
+    const initialAgentId = opts.initialAgent?.id ?? "agent";
+    const initialAgentName = opts.initialAgent?.name ?? initialAgentId;
+    this.session = opts.session ?? {
+      sessionId: CONNECTING_SESSION_ID,
+      cwd: opts.compat.cwd,
+      agentId: initialAgentId,
+      agentName: initialAgentName,
+      agentVersion: opts.initialAgent?.version,
+      availableModes: [],
+      configOptions: [],
+      availableCommands: [],
+      plan: [],
+      tools: new Map(),
+      busy: false,
+    };
     this.compat = opts.compat;
     this.theme = opts.theme;
+    this.markdownTheme = makeMarkdownTheme(() => this.theme);
     this.fileIndex = opts.fileIndex;
     this.availableAgents = opts.availableAgents;
     this.onSwitchAgent = opts.onSwitchAgent;
@@ -589,7 +749,7 @@ export class PileApp {
       void this.handleSubmit(text);
     };
 
-    this.footer = new FooterBar(this.buildFooterInfo(), this.theme, () => {
+    this.footer = new FooterBar({ ...this.buildFooterInfo(), dirty: false }, this.theme, () => {
       this.tui.requestRender();
     });
 
@@ -641,9 +801,15 @@ export class PileApp {
   }
 
   private buildFooterInfo() {
+    const elapsedMs = this.session.busy
+      ? this.busyStartedAt != null
+        ? Math.max(0, Date.now() - this.busyStartedAt)
+        : undefined
+      : this.connecting && this.connectStartedAt != null
+        ? Math.max(0, Date.now() - this.connectStartedAt)
+        : undefined;
     return {
       cwd: this.session.cwd,
-      dirty: false,
       agentId: this.session.agentId,
       model: getConfigOptionValue(this.session.configOptions, "model"),
       thinking: getConfigOptionValue(this.session.configOptions, "thinking"),
@@ -653,16 +819,16 @@ export class PileApp {
       costCurrency: this.session.usage?.costCurrency,
       mode: this.session.currentModeId,
       busy: this.session.busy,
-      elapsedMs:
-        this.session.busy && this.busyStartedAt != null
-          ? Math.max(0, Date.now() - this.busyStartedAt)
-          : undefined,
+      busyStartedAt: this.session.busy ? this.busyStartedAt : undefined,
+      connecting: this.connecting,
+      statusText: this.connectFailed ? "offline" : undefined,
+      elapsedMs,
     };
   }
 
   private renderEmptyHint(width: number): string[] {
     if (!this.transcriptEmpty || width <= 0) return [];
-    const hint = this.theme.dim("Ask anything · / commands · @ files · Ctrl+O details");
+    const hint = this.theme.dim("Ask anything · / commands · @ files · Ctrl+P palette · Ctrl+O details");
     return [visibleWidth(hint) > width ? truncateToWidth(hint, width, "…") : hint];
   }
 
@@ -774,7 +940,8 @@ export class PileApp {
     this.addTranscriptChild(
       new PlainLinesComponent((width) => {
         const prefix = this.theme.accent("❯ ");
-        const wrapped = wrapTextWithAnsi(safe, Math.max(1, width - 2));
+        const proseWidth = Math.min(width, MAX_PROSE_WIDTH);
+        const wrapped = wrapTextWithAnsi(safe, Math.max(1, proseWidth - 2));
         const body = wrapped.map((line, i) =>
           i === 0 ? `${prefix}${this.theme.bold(line)}` : `  ${this.theme.bold(line)}`,
         );
@@ -890,15 +1057,53 @@ export class PileApp {
     }
   }
 
+  private beginPendingOp(label: string): boolean {
+    if (this.pendingOp) {
+      this.appendNotice(`already ${this.pendingOp} — please wait`, "warning");
+      return false;
+    }
+    this.pendingOp = label;
+    if (!this.activeShellAbort) {
+      this.statusContainer.clear();
+      this.loader.setMessage(label);
+      this.loader.start();
+      this.statusContainer.addChild(this.loader);
+    }
+    this.tui.requestRender();
+    return true;
+  }
+
+  private endPendingOp(): void {
+    this.pendingOp = null;
+    if (!this.activeShellAbort) {
+      if (this.session.busy) {
+        this.loader.setMessage(
+          this.permissionQueue.length > 0 ? "waiting for permission…" : "thinking…",
+        );
+        this.statusContainer.clear();
+        this.loader.start();
+        this.statusContainer.addChild(this.loader);
+      } else {
+        this.loader.stop();
+        this.statusContainer.clear();
+      }
+    }
+    this.tui.requestRender();
+  }
+
   private setBusy(busy: boolean, message?: string): void {
     this.session.busy = busy;
     this.busyStartedAt = busy ? Date.now() : undefined;
     this.editor.setPlaceholder(busy ? "Queue follow-up…" : undefined);
     if (busy) {
-      this.statusContainer.clear();
-      this.loader.setMessage(message ?? "thinking…");
-      this.loader.start();
-      this.statusContainer.addChild(this.loader);
+      if (!this.activeShellAbort && !this.pendingOp) {
+        const label =
+          message ?? (this.permissionQueue.length > 0 ? "waiting for permission…" : "thinking…");
+        this.statusContainer.clear();
+        this.loader.setMessage(label);
+        this.loader.start();
+        this.statusContainer.addChild(this.loader);
+      }
       if (this.permissionQueue.length > 0) {
         this.stopTitleSpinner();
         this.tabTitle.setState("blocked");
@@ -908,8 +1113,10 @@ export class PileApp {
       }
     } else {
       this.stopTitleSpinner();
-      this.loader.stop();
-      this.statusContainer.clear();
+      if (!this.activeShellAbort && !this.pendingOp) {
+        this.loader.stop();
+        this.statusContainer.clear();
+      }
       this.tabTitle.setState(this.permissionQueue.length > 0 ? "blocked" : "idle");
     }
     this.tabTitle.write();
@@ -923,11 +1130,160 @@ export class PileApp {
     return sessionId === this.session.sessionId;
   }
 
+  private hasClient(): boolean {
+    return this.client !== undefined;
+  }
+
+  private ensureConnectedForAction(): AgentDriver | undefined {
+    if (this.connecting) {
+      this.appendNotice(`still connecting to ${this.session.agentName}…`, "dim");
+      return undefined;
+    }
+    if (!this.client) {
+      this.appendNotice("not connected to an agent — run /agent to switch or /quit to exit", "warning");
+      return undefined;
+    }
+    return this.client;
+  }
+
+  private startConnectTimer(): void {
+    this.connectStartedAt = Date.now();
+    this.tabTitle.setState("busy");
+    this.tabTitle.write();
+    this.syncFooter();
+    if (this.stopped || this.connectTimer !== undefined) return;
+    this.connectTimer = setInterval(() => {
+      if (this.stopped || !this.connecting) {
+        this.stopConnectTimer();
+        return;
+      }
+      this.tabTitle.setState("busy");
+      this.tabTitle.write();
+      this.syncFooter();
+    }, CONNECT_TICK_MS);
+    if (typeof this.connectTimer.unref === "function") {
+      this.connectTimer.unref();
+    }
+  }
+
+  private stopConnectTimer(): void {
+    if (this.connectTimer !== undefined) {
+      clearInterval(this.connectTimer);
+      this.connectTimer = undefined;
+    }
+  }
+
+  private async runInitialConnect(): Promise<void> {
+    const connectFn = this.connectFn;
+    if (!connectFn || this.stopped) return;
+    const myGen = ++this.connectGeneration;
+    try {
+      const result = await connectFn();
+      if (this.stopped || myGen !== this.connectGeneration) {
+        await result.client.close().catch(() => {});
+        return;
+      }
+      this.stopConnectTimer();
+      this.connecting = false;
+      this.connectFailed = false;
+      this.connectError = undefined;
+      this.recentStderr = [];
+      this.client = result.client;
+      this.session = result.session;
+      this.needsPromptPrefix = result.needsPromptPrefix ?? !result.client.supportsSystemPrompt();
+      this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
+      if (result.replayEvents !== undefined) {
+        this.loadingSessionId = result.session.sessionId;
+        try {
+          for (const ev of result.replayEvents) {
+            this.handleAcpEvent(ev);
+          }
+          this.endCurrentAssistantBlocks();
+        } finally {
+          this.loadingSessionId = null;
+        }
+        const hasHistory = result.replayEvents.some(
+          (e) =>
+            e.type === "user_chunk" ||
+            e.type === "agent_chunk" ||
+            e.type === "thought_chunk" ||
+            e.type === "tool_call",
+        );
+        if (!hasHistory) {
+          this.appendNotice(
+            `resumed session ${result.session.sessionId} (earlier messages aren't shown; the agent keeps them)`,
+            "success",
+          );
+        } else {
+          this.appendNotice(`resumed session ${result.session.sessionId}`, "success");
+        }
+      }
+      this.bindClientEvents();
+      this.tabTitle = new TabTitleController(
+        this.session.sessionId,
+        sanitizeTerminalText(this.session.title ?? path.basename(this.session.cwd), {
+          multiline: false,
+        }),
+      );
+      this.tabTitle.setState("idle");
+      this.tabTitle.write();
+      this.syncFooter();
+      if (this.queuedPrompts.length > 0) {
+        void this.flushQueuedPrompts(myGen);
+      }
+    } catch (err) {
+      if (this.stopped || myGen !== this.connectGeneration) {
+        return;
+      }
+      this.stopConnectTimer();
+      this.connecting = false;
+      this.connectFailed = true;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.connectError = msg;
+      this.tabTitle.setState("idle");
+      this.tabTitle.write();
+      if (this.queuedPrompts.length > 0) {
+        const dropped = this.queuedPrompts.length;
+        this.queuedPrompts = [];
+        this.appendNotice(
+          `dropped ${dropped} queued prompt${dropped === 1 ? "" : "s"} because connection failed`,
+          "warning",
+        );
+      }
+      this.appendNotice(
+        `failed to connect to ${this.session.agentName}: ${formatActionError(msg)}\nrun /agent to switch or /quit to exit`,
+        "error",
+      );
+      this.syncFooter();
+    }
+  }
+
+  private async flushQueuedPrompts(expectedGen: number): Promise<void> {
+    while (
+      this.queuedPrompts.length > 0 &&
+      !this.stopped &&
+      !this.connecting &&
+      !this.pendingOp &&
+      this.hasClient() &&
+      this.connectGeneration === expectedGen
+    ) {
+      if (this.session.busy) break;
+      const next = this.queuedPrompts.shift()!;
+      if (!next.echoed) {
+        this.currentTurnAssistantText = "";
+        this.appendUserMessage(next.text);
+        this.endCurrentAssistantBlocks();
+      }
+      await this.runPrompt(next.text, next.resources);
+    }
+  }
+
   private bindClientEvents(): void {
     if (this.unsubscribeClient) {
       this.unsubscribeClient();
       this.unsubscribeClient = undefined;
     }
+    if (!this.client) return;
     this.unsubscribeClient = this.client.onEvent((ev) => this.handleAcpEvent(ev));
   }
 
@@ -961,7 +1317,8 @@ export class PileApp {
         if (!this.matchesActiveSession(ev.sessionId)) return;
         const safe = sanitizeTerminalText(ev.text, { multiline: true });
         if (!safe) return;
-        this.currentTurnAssistantText += safe;
+        const tabSafe = stripUnsafeKeepingTabs(ev.text);
+        this.currentTurnAssistantText += tabSafe;
         this.lastAssistantMessage = this.currentTurnAssistantText.trim();
         this.activeThought?.finish();
         this.activeThought = null;
@@ -971,7 +1328,7 @@ export class PileApp {
             this.activeMarkdownText,
             0,
             0,
-            () => makeMarkdownTheme(() => this.theme),
+            this.markdownTheme,
           );
           this.addTranscriptChild(this.activeMarkdown);
         } else {
@@ -1102,9 +1459,13 @@ export class PileApp {
         }
         this.permissionQueue.push(ev.request);
         if (this.permissionQueue.length === 1) {
-          this.permissionIndex = 0;
+          this.permissionIndex = defaultPermissionIndex(ev.request);
+          this.approvalReadyAt = Date.now() + APPROVAL_GRACE_MS;
           // Prevent any in-progress bracketed paste in Editor from wedging when modal steals focus.
           (this.editor as { resetPaste?: () => void }).resetPaste?.();
+          if (this.session.busy && !this.activeShellAbort && !this.pendingOp) {
+            this.loader.setMessage("waiting for permission…");
+          }
         }
         this.stopTitleSpinner();
         this.tabTitle.setState("blocked");
@@ -1113,17 +1474,46 @@ export class PileApp {
         break;
       }
 
+      case "stderr": {
+        const line = sanitizeTerminalText(ev.line, { multiline: false }).trim();
+        if (line) {
+          this.recentStderr.push(line);
+          if (this.recentStderr.length > MAX_STDERR_LINES) {
+            this.recentStderr.splice(0, this.recentStderr.length - MAX_STDERR_LINES);
+          }
+        }
+        break;
+      }
+
       case "error": {
-        this.appendNotice(`error: ${ev.error.message}`, "error");
+        this.appendNotice(`error: ${formatActionError(ev.error.message)}`, "error");
         break;
       }
 
       case "exit": {
         if (!this.stopped) {
           const detail = ev.signal ? `signal ${ev.signal}` : `code ${ev.code ?? 0}`;
+          this.client = undefined;
+          this.connectFailed = true;
+          this.connectError = `agent exited (${detail})`;
+          this.unsubscribeClient?.();
+          this.unsubscribeClient = undefined;
+          const now = Date.now();
+          for (const tool of this.session.tools.values()) {
+            if (tool.status === "in_progress") {
+              tool.status = "cancelled" as ToolCallState["status"];
+              tool.finishedAt = now;
+              this.toolComponents.get(tool.toolCallId)?.invalidate();
+            }
+          }
           this.endCurrentAssistantBlocks();
           this.drainPermissionQueue("agent exited");
-          this.appendNotice(`agent exited (${detail})`, "warning");
+          const stderrLines =
+            this.recentStderr.length > 0 ? `\n${this.recentStderr.join("\n")}` : "";
+          this.appendNotice(
+            `agent exited (${detail})${stderrLines}\nrun /agent to reconnect or /quit`,
+            "warning",
+          );
           this.setBusy(false);
         }
         break;
@@ -1138,8 +1528,12 @@ export class PileApp {
     if (this.permissionQueue.length === 0) return;
     const pending = this.permissionQueue.splice(0, this.permissionQueue.length);
     this.permissionIndex = 0;
+    this.approvalReadyAt = 0;
     for (const req of pending) {
       req.resolve(null);
+    }
+    if (this.session.busy && !this.activeShellAbort && !this.pendingOp) {
+      this.loader.setMessage("thinking…");
     }
     if (reason) {
       this.appendNotice(
@@ -1152,14 +1546,25 @@ export class PileApp {
   private resolvePermission(optionId: string | null): void {
     const req = this.permissionQueue.shift();
     if (!req) return;
-    this.permissionIndex = 0;
     if (this.permissionQueue.length > 0) {
+      this.permissionIndex = defaultPermissionIndex(this.permissionQueue[0]);
+      this.approvalReadyAt = Date.now() + APPROVAL_GRACE_MS;
       this.stopTitleSpinner();
       this.tabTitle.setState("blocked");
+      if (this.session.busy && !this.activeShellAbort && !this.pendingOp) {
+        this.loader.setMessage("waiting for permission…");
+      }
     } else if (this.session.busy) {
+      this.permissionIndex = 0;
+      this.approvalReadyAt = 0;
       this.tabTitle.setState("busy");
+      if (!this.activeShellAbort && !this.pendingOp) {
+        this.loader.setMessage("thinking…");
+      }
       this.startTitleSpinner();
     } else {
+      this.permissionIndex = 0;
+      this.approvalReadyAt = 0;
       this.stopTitleSpinner();
       this.tabTitle.setState("idle");
     }
@@ -1188,6 +1593,7 @@ export class PileApp {
     const activePermission = this.permissionQueue[0];
     if (activePermission) {
       const opts = activePermission.options;
+      const inGrace = Date.now() < this.approvalReadyAt;
       if (matchesKey(data, Key.up) || data === "k") {
         this.permissionIndex = (this.permissionIndex - 1 + opts.length) % Math.max(1, opts.length);
         this.tui.requestRender();
@@ -1199,7 +1605,9 @@ export class PileApp {
         return { consume: true };
       }
       if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
-        this.resolvePermission(opts[this.permissionIndex]?.optionId ?? null);
+        if (!inGrace) {
+          this.resolvePermission(opts[this.permissionIndex]?.optionId ?? null);
+        }
         return { consume: true };
       }
       if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
@@ -1207,21 +1615,27 @@ export class PileApp {
         return { consume: true };
       }
       if (/^[1-9]$/.test(data)) {
-        const idx = Number(data) - 1;
-        if (idx < opts.length) {
-          this.resolvePermission(opts[idx].optionId);
+        if (!inGrace) {
+          const idx = Number(data) - 1;
+          if (idx < opts.length) {
+            this.resolvePermission(opts[idx].optionId);
+          }
         }
         return { consume: true };
       }
       const lower = data.toLowerCase();
       if (lower === "y") {
-        const opt = opts.find((o) => o.kind === "allow_once") ?? opts.find((o) => o.kind.startsWith("allow"));
-        this.resolvePermission(opt?.optionId ?? opts[0]?.optionId ?? null);
+        if (!inGrace) {
+          const opt = opts.find((o) => o.kind === "allow_once") ?? opts.find((o) => o.kind.startsWith("allow"));
+          this.resolvePermission(opt?.optionId ?? opts[0]?.optionId ?? null);
+        }
         return { consume: true };
       }
       if (lower === "a") {
-        const opt = opts.find((o) => o.kind === "allow_always") ?? opts.find((o) => o.kind.startsWith("allow"));
-        this.resolvePermission(opt?.optionId ?? null);
+        if (!inGrace) {
+          const opt = opts.find((o) => o.kind === "allow_always") ?? opts.find((o) => o.kind.startsWith("allow"));
+          this.resolvePermission(opt?.optionId ?? null);
+        }
         return { consume: true };
       }
       if (lower === "n") {
@@ -1263,18 +1677,46 @@ export class PileApp {
       return { consume: true };
     }
 
-    // 7. Ctrl+C aborts active shell command, cancels active turn, or exits on double Ctrl+C / idle.
+    // 7. Ctrl+C aborts active shell command, exits while connecting, cancels active turn or subagents, clears draft, or quits on double-press.
     if (matchesKey(data, Key.ctrl("c"))) {
       if (this.activeShellAbort) {
         this.activeShellAbort.abort();
         this.appendNotice("cancelling shell command…", "warning");
         return { consume: true };
       }
+      if (this.connecting) {
+        void this.stop();
+        return { consume: true };
+      }
       const now = Date.now();
-      if (this.session.busy && now - this.lastCtrlCAt > DOUBLE_CTRL_C_MS) {
+      if (this.session.busy && this.client) {
+        if (now - this.lastCtrlCAt > DOUBLE_CTRL_C_MS) {
+          this.lastCtrlCAt = now;
+          if (!this.activeShellAbort && !this.pendingOp) {
+            this.loader.setMessage("cancelling…");
+          }
+          void this.client.cancel(this.session.sessionId).catch(() => {});
+          this.appendNotice("cancelling turn… (Ctrl+C again to quit)", "warning");
+          return { consume: true };
+        }
+        void this.stop();
+        return { consume: true };
+      }
+      if (this.swarm.hasRunning() && now - this.lastCtrlCAt > DOUBLE_CTRL_C_MS) {
         this.lastCtrlCAt = now;
-        void this.client.cancel(this.session.sessionId).catch(() => {});
-        this.appendNotice("cancelling turn… (Ctrl+C again to quit)", "warning");
+        void this.swarm.cancelAll().catch(() => {});
+        this.appendNotice("cancelled subagents — press Ctrl+C again to quit", "warning");
+        return { consume: true };
+      }
+      if (this.editor.getText().length > 0) {
+        this.editor.setText("");
+        this.lastCtrlCAt = 0;
+        this.appendNotice("draft cleared (press Ctrl+C again to quit)", "dim");
+        return { consume: true };
+      }
+      if (now - this.lastCtrlCAt > DOUBLE_CTRL_C_MS) {
+        this.lastCtrlCAt = now;
+        this.appendNotice("press Ctrl+C again to quit", "dim");
         return { consume: true };
       }
       void this.stop();
@@ -1301,10 +1743,10 @@ export class PileApp {
       // Fall back to resolved path if cwd itself cannot be realpath'd.
     }
 
-    const matches = text.matchAll(/(?:^|\s)@([^\s]+)/g);
+    const matches = text.matchAll(/(?:^|\s)@(?:"([^"]+)"|(\S+))/g);
 
     for (const m of matches) {
-      const rel = m[1];
+      const rel = m[1] ?? m[2];
       if (!rel || seen.has(rel)) continue;
       seen.add(rel);
 
@@ -1405,8 +1847,19 @@ export class PileApp {
       if (handled) return;
     }
 
+    if (this.pendingOp) {
+      this.appendNotice(`currently ${this.pendingOp} — please wait`, "warning");
+      return;
+    }
+
     if (this.session.busy) {
-      this.appendNotice("agent is busy — press Ctrl+C to cancel first", "warning");
+      const resources = this.resolveAttachedResources(text);
+      const attached = resources.length > 0 ? resources : undefined;
+      this.queuedPrompts.push({ text, resources: attached, echoed: false });
+      this.appendNotice(
+        `queued (${this.queuedPrompts.length} pending — will send when current turn finishes)`,
+        "dim",
+      );
       return;
     }
 
@@ -1414,13 +1867,25 @@ export class PileApp {
     this.appendUserMessage(text);
     this.endCurrentAssistantBlocks();
     const resources = this.resolveAttachedResources(text);
-    await this.runPrompt(text, resources.length > 0 ? resources : undefined);
+    const attached = resources.length > 0 ? resources : undefined;
+    if (this.connecting) {
+      this.queuedPrompts.push({ text, resources: attached, echoed: true });
+      this.appendNotice(`queued — connecting to ${this.session.agentName}…`, "dim");
+      return;
+    }
+    if (!this.hasClient()) {
+      this.appendNotice("not connected to an agent — run /agent to switch or /quit to exit", "warning");
+      return;
+    }
+    await this.runPrompt(text, attached);
   }
 
   private async runPrompt(
     text: string,
     resources?: Array<{ uri: string; text: string; mimeType?: string }>,
   ): Promise<void> {
+    const client = this.client;
+    if (!client) return;
     const myToken = ++this.turnToken;
     const mySessionId = this.session.sessionId;
     const startedAt = Date.now();
@@ -1430,13 +1895,17 @@ export class PileApp {
       this.promptPrefixPending = false;
     }
 
+    let promptSucceeded = false;
+    let stopReason: string | undefined;
     this.setBusy(true, "thinking…");
     try {
-      await this.client.prompt(mySessionId, wireText, resources);
+      const res = await client.prompt(mySessionId, wireText, resources);
+      stopReason = res?.stopReason;
+      promptSucceeded = true;
     } catch (err) {
       if (myToken === this.turnToken && !this.stopped) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.appendNotice(`prompt failed: ${msg}`, "error");
+        this.appendNotice(`prompt failed: ${formatActionError(msg)}`, "error");
       }
     } finally {
       if (myToken === this.turnToken && !this.stopped) {
@@ -1451,8 +1920,22 @@ export class PileApp {
             elapsedMs: elapsed,
           });
         }
-        if (elapsed >= 1000) {
+        if (
+          promptSucceeded &&
+          stopReason !== "cancelled" &&
+          stopReason !== "error" &&
+          elapsed >= 1000
+        ) {
           this.appendNotice(`done in ${formatDuration(elapsed)}`, "dim");
+        }
+        void this.fileIndex.refresh().catch(() => {});
+        if (
+          promptSucceeded &&
+          stopReason !== "cancelled" &&
+          stopReason !== "error" &&
+          this.queuedPrompts.length > 0
+        ) {
+          void this.flushQueuedPrompts(this.connectGeneration);
         }
       }
     }
@@ -1463,12 +1946,24 @@ export class PileApp {
     value: string | boolean,
     label?: string,
   ): Promise<void> {
+    const client = this.ensureConnectedForAction();
+    if (!client) return;
+    const prevEffort =
+      label === "model" ? getConfigOptionValue(this.session.configOptions, "thinking") : undefined;
     try {
-      const updated = await this.client.setConfigOption(this.session.sessionId, configId, value);
+      const updated = await client.setConfigOption(this.session.sessionId, configId, value);
       this.session.configOptions = updated;
       this.syncFooter();
+      const nextEffort =
+        label === "model" ? getConfigOptionValue(updated, "thinking") : undefined;
+      const effortNote =
+        label === "model" && prevEffort !== nextEffort
+          ? ` (effort adjusted: ${prevEffort ?? "none"} → ${nextEffort ?? "none"})`
+          : "";
       this.appendNotice(
-        label ? `${label} set to ${String(value)}` : `${configId} = ${String(value)}`,
+        label
+          ? `${label} set to ${String(value)}${effortNote}`
+          : `${configId} = ${String(value)}`,
         "success",
       );
     } catch (err) {
@@ -1481,9 +1976,11 @@ export class PileApp {
   }
 
   private async applyMode(modeId: string): Promise<void> {
+    const client = this.ensureConnectedForAction();
+    if (!client) return;
     try {
       this.modeEventReceived = false;
-      await this.client.setMode(this.session.sessionId, modeId);
+      await client.setMode(this.session.sessionId, modeId);
       if (!this.modeEventReceived) {
         this.session.currentModeId = modeId;
       }
@@ -1498,6 +1995,7 @@ export class PileApp {
   }
 
   private async cycleMode(): Promise<void> {
+    if (!this.ensureConnectedForAction()) return;
     const modes = this.session.availableModes;
     if (modes.length === 0) {
       this.appendNotice(`mode: ${this.session.currentModeId ?? "default"}`, "dim");
@@ -1521,6 +2019,11 @@ export class PileApp {
       this.appendNotice(`agent unavailable: ${target.launchHint}`, "error");
       return;
     }
+    if (this.client && target.id === this.session.agentId) {
+      this.appendNotice(`already using ${target.name}`, "dim");
+      return;
+    }
+    if (!this.beginPendingOp(`switching to ${target.name}…`)) return;
     this.appendNotice(`switching to ${target.name}…`, "dim");
     try {
       const prevClient = this.client;
@@ -1528,13 +2031,32 @@ export class PileApp {
       const wasBusy = this.session.busy;
       const next = await this.onSwitchAgent(target);
 
-      this.turnToken++;
-      if (wasBusy) {
-        await prevClient.cancel(prevSessionId).catch(() => {});
+      this.connectGeneration++;
+      this.stopConnectTimer();
+      this.connecting = false;
+      this.connectFailed = false;
+      this.connectError = undefined;
+      this.recentStderr = [];
+      if (this.queuedPrompts.length > 0) {
+        const dropped = this.queuedPrompts.length;
+        this.queuedPrompts = [];
+        this.appendNotice(
+          `cleared ${dropped} queued prompt${dropped === 1 ? "" : "s"} after switching agent`,
+          "dim",
+        );
       }
-      this.drainPermissionQueue("switched agent");
-      this.unsubscribeClient?.();
-      await prevClient.close().catch(() => {});
+      this.turnToken++;
+      if (prevClient) {
+        if (wasBusy) {
+          await prevClient.cancel(prevSessionId).catch(() => {});
+        }
+        this.drainPermissionQueue("switched agent");
+        this.unsubscribeClient?.();
+        await prevClient.close().catch(() => {});
+      } else {
+        this.drainPermissionQueue("switched agent");
+        this.unsubscribeClient?.();
+      }
 
       this.client = next.client;
       this.session = next.session;
@@ -1552,29 +2074,38 @@ export class PileApp {
       );
       this.tabTitle.write();
       this.syncFooter();
-      this.appendNotice(`connected to ${target.name}`, "success");
+      const contextNote =
+        prevClient && prevSessionId !== CONNECTING_SESSION_ID
+          ? ` (new session — earlier messages above aren't in this agent's context; prev: ${prevSessionId})`
+          : "";
+      this.appendNotice(`connected to ${target.name}${contextNote}`, "success");
     } catch (err) {
-      this.appendNotice(
-        `switch failed: ${err instanceof Error ? err.message : String(err)}`,
-        "error",
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      this.appendNotice(`switch failed: ${formatActionError(msg)}`, "error");
+    } finally {
+      this.endPendingOp();
     }
   }
 
   private async resumeSession(sessionId: string): Promise<void> {
-    const caps = this.client.getCapabilities?.();
+    const client = this.ensureConnectedForAction();
+    if (!client) return;
+    if (this.session.busy) {
+      this.appendNotice("agent is busy — press Ctrl+C to cancel first", "warning");
+      return;
+    }
+    const caps = client.getCapabilities?.();
     if (caps !== undefined && caps.loadSession !== true) {
       this.appendNotice("agent does not support resuming sessions", "warning");
       return;
     }
 
-    const prevSessionId = this.session.sessionId;
-    const wasBusy = this.session.busy;
+    if (!this.beginPendingOp(`resuming session ${sessionId.slice(0, 8)}…`)) return;
     const buffered: AcpEvent[] = [];
     this.loadingSessionId = sessionId;
     this.replayBuffer = buffered;
     try {
-      const next = await this.client.loadSession({
+      const next = await client.loadSession({
         sessionId,
         cwd: this.session.cwd,
         systemPromptAppend: this.systemPromptAppend || undefined,
@@ -1582,8 +2113,13 @@ export class PileApp {
       this.replayBuffer = null;
 
       this.turnToken++;
-      if (wasBusy) {
-        await this.client.cancel(prevSessionId).catch(() => {});
+      if (this.queuedPrompts.length > 0) {
+        const dropped = this.queuedPrompts.length;
+        this.queuedPrompts = [];
+        this.appendNotice(
+          `cleared ${dropped} queued prompt${dropped === 1 ? "" : "s"} after resuming session`,
+          "dim",
+        );
       }
       this.drainPermissionQueue("resuming session");
       this.setBusy(false);
@@ -1592,7 +2128,7 @@ export class PileApp {
       this.endCurrentAssistantBlocks();
       this.resetConversationLog();
       this.session = next;
-      this.needsPromptPrefix = !this.client.supportsSystemPrompt();
+      this.needsPromptPrefix = !client.supportsSystemPrompt();
       this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
 
       for (const ev of buffered) {
@@ -1608,7 +2144,21 @@ export class PileApp {
       );
       this.tabTitle.write();
       this.syncFooter();
-      this.appendNotice(`resumed session ${next.sessionId}`, "success");
+      const hasHistory = buffered.some(
+        (e) =>
+          e.type === "user_chunk" ||
+          e.type === "agent_chunk" ||
+          e.type === "thought_chunk" ||
+          e.type === "tool_call",
+      );
+      if (!hasHistory) {
+        this.appendNotice(
+          `resumed session ${next.sessionId} (earlier messages aren't shown; the agent keeps them)`,
+          "success",
+        );
+      } else {
+        this.appendNotice(`resumed session ${next.sessionId}`, "success");
+      }
     } catch (err) {
       this.replayBuffer = null;
       this.appendNotice(
@@ -1618,10 +2168,12 @@ export class PileApp {
     } finally {
       this.replayBuffer = null;
       this.loadingSessionId = null;
+      this.endPendingOp();
     }
   }
 
   private openModelDropdown(): void {
+    if (!this.ensureConnectedForAction()) return;
     const opt = findConfigOption(this.session.configOptions, "model");
     if (!opt) {
       this.appendNotice("agent does not expose a model config option", "dim");
@@ -1634,15 +2186,21 @@ export class PileApp {
       return;
     }
     const cur = "currentValue" in opt ? String(opt.currentValue ?? "") : "";
-    const items: DropdownItem[] = choices.map((c) => ({
-      id: c.value,
-      label: c.name,
-      description: c.name !== c.value ? c.value : c.description,
-      meta: c.group,
-      group: c.group,
-      active: c.value === cur,
-      keywords: `${c.value} ${c.name} ${c.group ?? ""}`,
-    }));
+    const items: DropdownItem[] = choices.map((c) => {
+      const isDefault = Boolean(c.description && /\bdefault\b/i.test(c.description));
+      const baseDesc = c.name !== c.value ? c.value : c.description;
+      const desc = isDefault && (!baseDesc || !/\bdefault\b/i.test(baseDesc))
+        ? [baseDesc, "default"].filter(Boolean).join(" · ")
+        : baseDesc;
+      return {
+        id: c.value,
+        label: c.name,
+        description: desc,
+        group: c.group,
+        active: c.value === cur,
+        keywords: `${c.value} ${c.name} ${c.description ?? ""} ${c.group ?? ""}`,
+      };
+    });
     this.openDropdown({
       title: "Model",
       placeholder: "Filter models…",
@@ -1654,6 +2212,7 @@ export class PileApp {
   }
 
   private openModeDropdown(): void {
+    if (!this.ensureConnectedForAction()) return;
     if (this.session.availableModes.length === 0) {
       this.appendNotice(`mode: ${this.session.currentModeId ?? "default"}`, "dim");
       return;
@@ -1677,6 +2236,7 @@ export class PileApp {
   }
 
   private openEffortDropdown(): void {
+    if (!this.ensureConnectedForAction()) return;
     const opt = findConfigOption(this.session.configOptions, "thinking");
     if (!opt) {
       this.appendNotice("agent does not expose an effort/thinking config option", "dim");
@@ -1693,7 +2253,6 @@ export class PileApp {
       id: c.value,
       label: c.name,
       description: c.description ?? (c.name !== c.value ? c.value : undefined),
-      meta: c.group,
       group: c.group,
       active: c.value === cur,
     }));
@@ -1722,7 +2281,7 @@ export class PileApp {
     const items: DropdownItem[] = sorted.map((a) => ({
       id: a.id,
       label: a.name || a.id,
-      description: a.description ?? a.launchHint,
+      description: !a.available ? a.launchHint : (a.description ?? a.launchHint),
       meta: a.protocol ?? a.source,
       group: agentGroupLabel(a),
       active: a.id === this.session.agentId,
@@ -1763,6 +2322,10 @@ export class PileApp {
       placeholder: "Filter themes (live preview)…",
       items,
       onHighlight: (item) => {
+        if (!item) {
+          this.applyThemeObject(originalTheme);
+          return;
+        }
         const preview = loadTheme(item.id, this.compat.pileHome, this.compat.extraConfigDir);
         this.applyThemeObject(preview);
       },
@@ -1778,6 +2341,7 @@ export class PileApp {
   }
 
   private openConfigDropdown(): void {
+    if (!this.ensureConnectedForAction()) return;
     if (this.session.configOptions.length === 0) {
       this.appendNotice("no session config options", "dim");
       return;
@@ -1785,12 +2349,14 @@ export class PileApp {
     const items: DropdownItem[] = this.session.configOptions.map((opt) => {
       const cur = "currentValue" in opt ? String(opt.currentValue ?? "") : "";
       const isBool = opt.type === "boolean";
+      const hasChoices = isBool || optionChoicesWithMeta(opt).length > 0;
       return {
         id: opt.id,
         label: opt.name || opt.id,
         description: opt.description ?? opt.id,
         meta: isBool ? `[${cur}]` : cur,
-        keywords: `${opt.id} ${opt.name}`,
+        disabled: !hasChoices,
+        keywords: `${opt.id} ${opt.name} ${opt.description ?? ""}`,
       };
     });
     this.openDropdown({
@@ -1830,13 +2396,28 @@ export class PileApp {
   }
 
   private async openSessionsDropdown(): Promise<void> {
+    const client = this.ensureConnectedForAction();
+    if (!client) return;
+    const prevSessionId = this.session.sessionId;
+    const prevDropdown = this.activeDropdown;
+    const prevEditorText = this.editor.getText();
+    const myGen = this.connectGeneration;
     try {
-      const caps = this.client.getCapabilities?.();
+      const caps = client.getCapabilities?.();
       if (caps !== undefined && caps.sessionCapabilities?.list == null) {
         this.appendNotice("agent does not support listing sessions", "dim");
         return;
       }
-      const sessions = await this.client.listSessions(this.session.cwd);
+      const sessions = await client.listSessions(this.session.cwd);
+      if (
+        this.stopped ||
+        this.connectGeneration !== myGen ||
+        this.session.sessionId !== prevSessionId ||
+        this.activeDropdown !== prevDropdown ||
+        this.editor.getText() !== prevEditorText
+      ) {
+        return;
+      }
       if (sessions.length === 0) {
         this.appendNotice("no saved sessions", "dim");
         return;
@@ -1936,11 +2517,21 @@ export class PileApp {
         ? T3_FALLBACK_REGISTRY_PATH
         : primaryPath;
     const cached = fs.existsSync(cachePath);
+    let registryCount = 0;
+    if (cached) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as { agents?: unknown[] } | unknown[];
+        if (Array.isArray(parsed)) registryCount = parsed.length;
+        else if (parsed && Array.isArray(parsed.agents)) registryCount = parsed.agents.length;
+      } catch {
+        // Ignore malformed cache file when counting.
+      }
+    }
     const totalCount = this.availableAgents.length;
     const availableCount = this.availableAgents.filter((a) => a.available).length;
     const lines = [
       `ACP registry: ${cachePath}${cached ? "" : " (not cached yet)"}`,
-      `agents: ${totalCount} total · ${availableCount} available`,
+      `agents: ${totalCount} total (${registryCount} in registry) · ${availableCount} available`,
       "run /registry refresh to update from the official CDN",
     ];
     this.appendNotice(lines.join("\n"), "dim");
@@ -2037,8 +2628,12 @@ export class PileApp {
       onSelect: (action) => {
         if (action.id === "view") {
           const header = `[${task.status}] ${task.agentName} — ${task.title}`;
-          const body = task.output.trim() || task.error || "(no output yet)";
-          this.appendNotice(`${header}\n${body}`, task.status === "failed" ? "error" : "dim");
+          const parts: string[] = [];
+          if (task.error) parts.push(`error: ${task.error}`);
+          if (task.output.trim()) parts.push(task.output.trim());
+          const body = parts.length > 0 ? parts.join("\n") : "(no output yet)";
+          const style = task.status === "failed" ? "error" : task.error ? "warning" : "dim";
+          this.appendNotice(`${header}\n${body}`, style);
         } else if (action.id === "insert") {
           this.editor.setText(task.output.trim() || task.error || "");
           this.tui.requestRender();
@@ -2059,7 +2654,7 @@ export class PileApp {
 
   private openCommandPalette(): void {
     const quick: DropdownItem[] = [
-      { id: "model", label: "Model", description: "Switch active model", meta: "Ctrl+M", group: "Quick Actions" },
+      { id: "model", label: "Model", description: "Switch active model", meta: "Ctrl+M (Kitty)", group: "Quick Actions" },
       { id: "mode", label: "Mode", description: "Switch session mode", meta: "Shift+Tab", group: "Quick Actions" },
       { id: "effort", label: "Effort", description: "Change reasoning/thinking level", group: "Quick Actions" },
       { id: "agent", label: "Agent", description: "Switch active agent", group: "Quick Actions" },
@@ -2075,6 +2670,7 @@ export class PileApp {
       { id: "clear", label: "Clear", description: "Clear transcript view", group: "Quick Actions" },
       { id: "registry", label: "Registry", description: "Refresh or inspect ACP registry", group: "Quick Actions" },
     ];
+    const builtinNames = new Set(BUILTIN_COMMANDS.map((c) => c.name.toLowerCase()));
     const seen = new Set(quick.map((i) => i.id));
     const allCmds = matchSlashCommands("", this.session.availableCommands);
     for (const cmd of allCmds) {
@@ -2085,7 +2681,7 @@ export class PileApp {
         label: `/${cmd.name}`,
         description: cmd.description,
         meta: cmd.hint,
-        group: "Commands",
+        group: builtinNames.has(cmd.name.toLowerCase()) ? "Commands" : "Agent Commands",
       });
     }
     this.openDropdown({
@@ -2093,14 +2689,30 @@ export class PileApp {
       placeholder: "Search commands & actions…",
       items: quick,
       onSelect: (item) => {
+        const draft = this.editor.getText().trim();
         if (item.id === "swarm") {
-          this.editor.setText("/swarm ");
+          this.editor.setText(draft ? `/swarm ${draft}` : "/swarm ");
+          this.tui.requestRender();
+          return;
+        }
+        if (item.id === "subagent") {
+          this.editor.setText(draft ? `/subagent ${draft}` : "/subagent ");
           this.tui.requestRender();
           return;
         }
         if (item.id === "rename") {
-          this.editor.setText("/rename ");
+          this.editor.setText(draft ? `/rename ${draft}` : "/rename ");
           this.tui.requestRender();
+          return;
+        }
+        if (!builtinNames.has(item.id.toLowerCase())) {
+          const cmdDef = allCmds.find((c) => c.name === item.id);
+          if (cmdDef && commandRequiresArg(cmdDef)) {
+            this.editor.setText(draft ? `/${item.id} ${draft}` : `/${item.id} `);
+            this.tui.requestRender();
+            return;
+          }
+          void this.handleSubmit(`/${item.id}`);
           return;
         }
         void this.handleSlashCommand(item.id, "", `/${item.id}`);
@@ -2115,11 +2727,12 @@ export class PileApp {
     }
     const controller = new AbortController();
     this.activeShellAbort = controller;
-    this.conversationLog.push({ role: "user", text: `!${cmd}` });
+    const redactedCmd = redactSecrets(cmd);
+    this.conversationLog.push({ role: "user", text: `!${redactedCmd}` });
 
     const startedAt = Date.now();
     this.statusContainer.clear();
-    this.loader.setMessage(`$ ${sanitizeTerminalText(cmd, { multiline: false })}`);
+    this.loader.setMessage(`$ ${sanitizeTerminalText(redactedCmd, { multiline: false })}`);
     this.loader.start();
     this.statusContainer.addChild(this.loader);
     this.tui.requestRender();
@@ -2135,6 +2748,8 @@ export class PileApp {
         : result.timedOut
           ? `timeout · ${elapsed}`
           : `exit ${result.exitCode ?? "?"} · ${elapsed}`;
+      const shortCwd = shortenDisplayPath(this.session.cwd);
+      const rightMeta = `${shortCwd} · ${statusTag}`;
 
       const combined = [
         result.stdout.trimEnd(),
@@ -2143,10 +2758,10 @@ export class PileApp {
         .filter(Boolean)
         .join("\n");
       const safeBody = combined
-        ? sanitizeTerminalText(combined, { multiline: true })
+        ? sanitizeTerminalText(redactSecrets(combined), { multiline: true })
         : "(no output)";
       const allLines = safeBody.split("\n");
-      const noteText = `$ ${cmd} (${statusTag})\n${safeBody}`;
+      const noteText = `$ ${redactedCmd} (${statusTag})\n${safeBody}`;
       this.conversationLog.push({ role: "note", text: noteText });
 
       const failed = result.aborted || result.timedOut || (result.exitCode ?? 0) !== 0;
@@ -2157,10 +2772,11 @@ export class PileApp {
           const visible = allLines.slice(0, cap).map((l) => (failed ? this.theme.warning(l) : this.theme.text(l)));
           if (allLines.length > cap) {
             visible.push(this.theme.dim(`… +${allLines.length - cap} more lines (Ctrl+O to expand)`));
-          } else if (truncatedNote) {
+          }
+          if (truncatedNote) {
             visible.push(this.theme.dim("… (output truncated at 256 KiB)"));
           }
-          return renderBoxCard(`$ ${cmd}`, statusTag, visible, this.theme, width);
+          return renderBoxCard(`$ ${redactedCmd}`, rightMeta, visible, this.theme, width);
         }),
       );
       this.tui.requestRender();
@@ -2170,12 +2786,17 @@ export class PileApp {
       if (this.activeShellAbort === controller) {
         this.activeShellAbort = null;
       }
-      if (!this.session.busy) {
+      if (this.pendingOp) {
+        this.loader.setMessage(this.pendingOp);
+      } else if (!this.session.busy) {
         this.loader.stop();
         this.statusContainer.clear();
       } else {
-        this.loader.setMessage("thinking…");
+        this.loader.setMessage(
+          this.permissionQueue.length > 0 ? "waiting for permission…" : "thinking…",
+        );
       }
+      void this.fileIndex.refresh().catch(() => {});
       this.tui.requestRender();
     }
   }
@@ -2196,9 +2817,15 @@ export class PileApp {
         ? `${usage.costCurrency === "USD" || !usage.costCurrency ? "$" : `${usage.costCurrency} `}${usage.costAmount.toFixed(4)}`
         : "n/a";
     const runningSubagents = this.swarm.listTasks().filter((t) => t.status === "running").length;
+    const firstConnectError = this.connectError?.split(/\r?\n/)[0];
+    const connState = this.connecting
+      ? "connecting…"
+      : this.connectFailed
+        ? `offline${firstConnectError ? ` (${firstConnectError})` : ""}`
+        : undefined;
 
     const lines = [
-      `${this.theme.dim("agent")}     ${this.theme.bold(this.session.agentName)} (${this.session.agentId}) · ${protocol}`,
+      `${this.theme.dim("agent")}     ${this.theme.bold(this.session.agentName)} (${this.session.agentId}) · ${protocol}${connState ? ` · ${connState}` : ""}`,
       `${this.theme.dim("model")}     ${model}  ·  ${this.theme.dim("effort")} ${effort}  ·  ${this.theme.dim("mode")} ${mode}`,
       `${this.theme.dim("context")}   ${ctxText}  ·  ${this.theme.dim("cost")} ${costText}`,
       `${this.theme.dim("session")}   ${this.session.sessionId}  ·  ${this.theme.dim("sandbox")} ${this.sandboxEnabled ? "on" : "off"}`,
@@ -2290,12 +2917,24 @@ export class PileApp {
       })
       .then((res) => {
         if (this.stopped) return;
-        const preview = res.output.trim()
-          ? `\n${res.output.trim().slice(0, 600)}${res.output.trim().length > 600 ? "…" : ""}`
-          : res.error
-            ? `\n${res.error}`
+        const parts: string[] = [];
+        if (res.error) {
+          const hint = /permission|denied/i.test(res.error)
+            ? " (re-run with --yes to allow tool permissions)"
             : "";
-        const style = res.status === "completed" ? "success" : res.status === "cancelled" ? "warning" : "error";
+          parts.push(`error: ${res.error}${hint}`);
+        }
+        if (res.output.trim()) {
+          const trimmed = res.output.trim();
+          parts.push(`${trimmed.slice(0, 600)}${trimmed.length > 600 ? "…" : ""}`);
+        }
+        const preview = parts.length > 0 ? `\n${parts.join("\n")}` : "";
+        const style =
+          res.status === "completed" && !res.error
+            ? "success"
+            : res.status === "cancelled" || (res.status === "completed" && res.error)
+              ? "warning"
+              : "error";
         this.appendNotice(`subagent ${res.agentName} [${res.status}]: ${res.title}${preview}`, style);
       })
       .catch((err) => {
@@ -2319,10 +2958,7 @@ export class PileApp {
       rest = flagMatch[2].trim();
     }
 
-    const parts = rest
-      .split("|")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const parts = splitEscapedPipes(rest);
     if (parts.length === 0) {
       this.appendNotice("usage: /swarm [--yes] [@agent:] <task1> | [@agent:] <task2> [| ...]", "warning");
       return;
@@ -2376,15 +3012,22 @@ export class PileApp {
       })
       .then((results) => {
         if (this.stopped) return;
+        let sawPermError = false;
+        let sawError = false;
         const lines = results.map((r) => {
-          const glyph = r.status === "completed" ? "✓" : r.status === "cancelled" ? "⊘" : "✗";
-          const summary = (r.lastLine ?? r.error ?? "").slice(0, 120);
+          const glyph = r.status === "completed" ? (r.error ? "!" : "✓") : r.status === "cancelled" ? "⊘" : "✗";
+          if (r.error) {
+            sawError = true;
+            if (/permission|denied/i.test(r.error)) sawPermError = true;
+          }
+          const summary = (r.error ?? r.lastLine ?? "").slice(0, 120);
           return `  ${glyph} ${r.agentName} — ${r.title}${summary ? `: ${summary}` : ""}`;
         });
-        const okCount = results.filter((r) => r.status === "completed").length;
+        const okCount = results.filter((r) => r.status === "completed" && !r.error).length;
+        const permHint = sawPermError ? "\n(re-run with --yes to allow tool permissions)" : "";
         this.appendNotice(
-          `swarm finished (${okCount}/${results.length} completed):\n${lines.join("\n")}`,
-          okCount === results.length ? "success" : "warning",
+          `swarm finished (${okCount}/${results.length} completed):\n${lines.join("\n")}${permHint}`,
+          okCount === results.length && !sawError ? "success" : "warning",
         );
       })
       .catch((err) => {
@@ -2396,10 +3039,23 @@ export class PileApp {
   private async handleSlashCommand(name: string, args: string, _rawText: string): Promise<boolean> {
     switch (name) {
       case "help": {
+        const builtinNames = new Set(BUILTIN_COMMANDS.map((c) => c.name.toLowerCase()));
+        const agentCmds = this.session.availableCommands.filter(
+          (c) => !builtinNames.has(c.name.replace(/^\/+/, "").toLowerCase()),
+        );
         const lines = [
           "Commands:",
           ...BUILTIN_COMMANDS.map((c) => `  /${c.name}${c.hint ? " " + c.hint : ""}  — ${c.description}`),
-          "Shortcuts: Ctrl+O expand/collapse · Ctrl+C cancel/quit · @file attach",
+          ...(agentCmds.length > 0
+            ? [
+                "Agent commands:",
+                ...agentCmds.map((c) => {
+                  const cleanName = c.name.replace(/^\/+/, "").trim();
+                  return `  /${cleanName}  — ${c.description || "Agent command"}`;
+                }),
+              ]
+            : []),
+          "Shortcuts: Ctrl+P palette · Shift+Tab mode · Shift+Enter/Ctrl+J newline · Ctrl+S stash/swap · Ctrl+O details · Ctrl+C cancel/clear/quit · @file attach · !<cmd> shell",
         ];
         this.appendNotice(lines.join("\n"), "dim");
         return true;
@@ -2500,6 +3156,7 @@ export class PileApp {
       }
 
       case "model": {
+        if (!this.ensureConnectedForAction()) return true;
         if (!args) {
           this.openModelDropdown();
           return true;
@@ -2515,6 +3172,7 @@ export class PileApp {
 
       case "effort":
       case "thinking": {
+        if (!this.ensureConnectedForAction()) return true;
         if (!args) {
           this.openEffortDropdown();
           return true;
@@ -2529,6 +3187,7 @@ export class PileApp {
       }
 
       case "mode": {
+        if (!this.ensureConnectedForAction()) return true;
         if (!args) {
           this.openModeDropdown();
           return true;
@@ -2538,6 +3197,7 @@ export class PileApp {
       }
 
       case "config": {
+        if (!this.ensureConnectedForAction()) return true;
         if (!args) {
           this.openConfigDropdown();
           return true;
@@ -2568,20 +3228,30 @@ export class PileApp {
       }
 
       case "new": {
+        const client = this.ensureConnectedForAction();
+        if (!client) return true;
+        if (this.session.busy) {
+          this.appendNotice("agent is busy — press Ctrl+C to cancel first", "warning");
+          return true;
+        }
+        if (!this.beginPendingOp("starting new session…")) return true;
         try {
-          const prevSessionId = this.session.sessionId;
-          const wasBusy = this.session.busy;
-          if (wasBusy) {
-            await this.client.cancel(prevSessionId).catch(() => {});
-          }
-          const next = await this.client.newSession({
+          const next = await client.newSession({
             cwd: this.session.cwd,
             systemPromptAppend: this.systemPromptAppend || undefined,
           });
           this.turnToken++;
+          if (this.queuedPrompts.length > 0) {
+            const dropped = this.queuedPrompts.length;
+            this.queuedPrompts = [];
+            this.appendNotice(
+              `cleared ${dropped} queued prompt${dropped === 1 ? "" : "s"} after starting new session`,
+              "dim",
+            );
+          }
           this.drainPermissionQueue("new session");
           this.session = next;
-          this.needsPromptPrefix = !this.client.supportsSystemPrompt();
+          this.needsPromptPrefix = !client.supportsSystemPrompt();
           this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
           this.toolComponents.clear();
           this.clearTranscriptView();
@@ -2599,11 +3269,15 @@ export class PileApp {
           this.appendNotice(`started new session ${next.sessionId}`, "success");
         } catch (err) {
           this.appendNotice(`new session failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+        } finally {
+          this.endPendingOp();
         }
         return true;
       }
 
       case "rename": {
+        const client = this.ensureConnectedForAction();
+        if (!client) return true;
         if (!args) {
           this.appendNotice("usage: /rename <title>", "warning");
           return true;
@@ -2614,7 +3288,7 @@ export class PileApp {
           return true;
         }
         try {
-          await this.client.setTitle(this.session.sessionId, safeTitle);
+          await client.setTitle(this.session.sessionId, safeTitle);
           this.session.title = safeTitle;
           this.tabTitle.setName(safeTitle);
           this.tabTitle.write();
@@ -2811,6 +3485,7 @@ export class PileApp {
 
       case "compact":
       case "fork": {
+        if (!this.ensureConnectedForAction()) return true;
         const isAgentCmd = this.session.availableCommands.some(
           (c) => c.name.replace(/^\/+/, "").toLowerCase() === name,
         );
@@ -2852,7 +3527,6 @@ export class PileApp {
         this.clearTranscriptView();
         this.toolComponents.clear();
         this.endCurrentAssistantBlocks();
-        this.resetConversationLog();
         this.tui.requestRender();
         return true;
 
@@ -2889,6 +3563,11 @@ export class PileApp {
     if (this.fileIndex.size === 0) {
       void this.fileIndex.refresh().catch(() => {});
     }
+    if (this.connecting && this.connectFn && !this.connectStarted) {
+      this.connectStarted = true;
+      this.startConnectTimer();
+      void this.runInitialConnect();
+    }
     return new Promise<void>((resolve) => {
       this.resolveDone = resolve;
     });
@@ -2897,11 +3576,13 @@ export class PileApp {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.connectGeneration++;
     this.turnToken++;
 
     this.activeShellAbort?.abort();
     this.activeShellAbort = null;
     this.closeDropdown({ invokeCancel: false });
+    this.stopConnectTimer();
     this.stopTitleSpinner();
     this.stopSwarmSpinner();
     this.unsubscribeSwarm?.();

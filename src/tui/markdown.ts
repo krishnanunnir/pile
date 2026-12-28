@@ -64,7 +64,7 @@ const DEFAULT_THEME: MarkdownTheme = {
   codeBlockIndent: "  ",
 };
 
-const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_OPEN_RE = /^( *)(`{3,}|~{3,})(.*)$/;
 const HEADING_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/;
 const HR_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const BLOCKQUOTE_RE = /^ {0,3}> ?(.*)$/;
@@ -75,19 +75,26 @@ const TABLE_DELIM_RE =
 const TASK_PREFIX_RE = /^\[([ xX])\][ \t]+(.*)$/;
 
 const BULLET_GLYPHS = ["•", "◦", "▪"];
+const MAX_PROSE_WIDTH = 100;
+const codeGraphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-function isFenceOpen(line: string): { char: string; len: number; info: string } | null {
+function isFenceOpen(line: string): { char: string; len: number; info: string; indent: number } | null {
   const m = FENCE_OPEN_RE.exec(line);
   if (!m) return null;
-  const marker = m[1];
-  const info = m[2];
+  const indent = m[1].length;
+  const marker = m[2];
+  const info = m[3];
   // CommonMark: backtick fence info strings cannot contain backticks
   if (marker[0] === "`" && info.includes("`")) return null;
-  return { char: marker[0], len: marker.length, info: info.trim() };
+  return { char: marker[0], len: marker.length, info: info.trim(), indent };
 }
 
-function isFenceClose(line: string, char: string, minLen: number): boolean {
-  const trimmed = line.replace(/^ {0,3}/, "");
+function isFenceClose(line: string, char: string, minLen: number, openIndent = 0): boolean {
+  const maxIndent = openIndent + 3;
+  let lead = 0;
+  while (lead < line.length && line[lead] === " ") lead++;
+  if (lead > maxIndent) return false;
+  const trimmed = line.slice(lead);
   if (trimmed.length < minLen || trimmed[0] !== char) return false;
   let i = 0;
   while (i < trimmed.length && trimmed[i] === char) i++;
@@ -97,6 +104,13 @@ function isFenceClose(line: string, char: string, minLen: number): boolean {
     if (ch !== " " && ch !== "\t") return false;
   }
   return true;
+}
+
+function stripLeadingSpaces(line: string, count: number): string {
+  if (count <= 0) return line;
+  let i = 0;
+  while (i < line.length && i < count && line[i] === " ") i++;
+  return line.slice(i);
 }
 
 function isTableStart(lines: string[], idx: number): boolean {
@@ -196,7 +210,7 @@ function findBacktickClose(str: string, start: number, runLen: number): number {
 
 function isWordChar(ch: string | undefined): boolean {
   if (!ch) return false;
-  return /[A-Za-z0-9]/.test(ch);
+  return /[\p{L}\p{M}\p{N}]/u.test(ch);
 }
 
 function findClosingDelimiter(
@@ -643,12 +657,41 @@ function renderTable(
   return out;
 }
 
+function hardWrapCodeLine(
+  line: string,
+  firstWidth: number,
+  contWidth: number,
+): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let used = 0;
+  let limit = Math.max(1, firstWidth);
+
+  for (const { segment } of codeGraphemeSegmenter.segment(line)) {
+    const w = visibleWidth(segment);
+    if (current.length > 0 && used + w > limit) {
+      parts.push(current);
+      current = segment;
+      used = w;
+      limit = Math.max(1, contWidth);
+    } else {
+      current += segment;
+      used += w;
+    }
+  }
+  if (current.length > 0 || parts.length === 0) {
+    parts.push(current);
+  }
+  return parts;
+}
+
 function renderCodeFence(
   codeLines: string[],
   lang: string,
   closed: boolean,
   contentWidth: number,
   theme: MarkdownTheme,
+  borderWidth = contentWidth,
 ): string[] {
   const out: string[] = [];
   const indent = theme.codeBlockIndent ?? "  ";
@@ -656,17 +699,21 @@ function renderCodeFence(
   const safeIndent = indentWidth < contentWidth ? indent : "";
   const safeIndentWidth = safeIndent.length > 0 ? indentWidth : 0;
   const codeWidth = Math.max(1, contentWidth - safeIndentWidth);
+  const showWrapMarker = codeWidth > 3;
+  const wrapMarker = showWrapMarker ? theme.codeBlockBorder("↪ ") : "";
+  const contCodeWidth = showWrapMarker ? Math.max(1, codeWidth - 2) : codeWidth;
+  const ruleWidth = Math.max(1, Math.min(borderWidth, contentWidth));
 
   const label = lang ? ` ${lang} ` : "";
   const labelW = visibleWidth(label);
-  if (label && contentWidth >= labelW + 4) {
+  if (label && ruleWidth >= labelW + 4) {
     const left = 2;
-    const right = Math.max(1, contentWidth - left - labelW);
+    const right = Math.max(1, ruleWidth - left - labelW);
     out.push(theme.codeBlockBorder(`${"─".repeat(left)}${label}${"─".repeat(right)}`));
   } else if (label) {
-    out.push(theme.codeBlockBorder(truncateToWidth(`─ ${lang}`, contentWidth)));
+    out.push(theme.codeBlockBorder(truncateToWidth(`─ ${lang}`, ruleWidth)));
   } else {
-    out.push(theme.codeBlockBorder("─".repeat(contentWidth)));
+    out.push(theme.codeBlockBorder("─".repeat(ruleWidth)));
   }
 
   for (const rawLine of codeLines) {
@@ -674,14 +721,15 @@ function renderCodeFence(
       out.push("");
       continue;
     }
-    const wrapped = wrapTextWithAnsi(rawLine, codeWidth);
-    for (const part of wrapped) {
-      out.push(`${safeIndent}${theme.codeBlock(part)}`);
+    const wrapped = hardWrapCodeLine(rawLine, codeWidth, contCodeWidth);
+    for (let idx = 0; idx < wrapped.length; idx++) {
+      const prefix = idx === 0 ? safeIndent : `${safeIndent}${wrapMarker}`;
+      out.push(`${prefix}${theme.codeBlock(wrapped[idx])}`);
     }
   }
 
   if (closed) {
-    out.push(theme.codeBlockBorder("─".repeat(contentWidth)));
+    out.push(theme.codeBlockBorder("─".repeat(ruleWidth)));
   }
 
   return out;
@@ -705,6 +753,7 @@ function renderBlockLines(
   contentWidth: number,
   theme: MarkdownTheme,
 ): string[] {
+  const proseWidth = Math.max(1, Math.min(contentWidth, MAX_PROSE_WIDTH));
   const out: string[] = [];
   let i = 0;
 
@@ -720,22 +769,24 @@ function renderBlockLines(
       continue;
     }
 
-    // 1. Fenced code block (including unclosed streaming fence)
+    // 1. Fenced code block (including 4+-space indented & unclosed streaming fences)
     const fence = isFenceOpen(line);
     if (fence) {
       const codeLines: string[] = [];
       let closed = false;
       i++;
       while (i < lines.length) {
-        if (isFenceClose(lines[i], fence.char, fence.len)) {
+        if (isFenceClose(lines[i], fence.char, fence.len, fence.indent)) {
           closed = true;
           i++;
           break;
         }
-        codeLines.push(lines[i]);
+        codeLines.push(stripLeadingSpaces(lines[i], fence.indent));
         i++;
       }
-      out.push(...renderCodeFence(codeLines, fence.info, closed, contentWidth, theme));
+      out.push(
+        ...renderCodeFence(codeLines, fence.info, closed, contentWidth, theme, proseWidth),
+      );
       continue;
     }
 
@@ -750,19 +801,19 @@ function renderBlockLines(
       if (level === 1 && theme.underline) {
         styled = theme.underline(styled);
       }
-      out.push(...wrapTextWithAnsi(styled, contentWidth));
+      out.push(...wrapTextWithAnsi(styled, proseWidth));
       i++;
       continue;
     }
 
     // 3. Horizontal rule
     if (HR_RE.test(line)) {
-      out.push(theme.hr("─".repeat(contentWidth)));
+      out.push(theme.hr("─".repeat(proseWidth)));
       i++;
       continue;
     }
 
-    // 4. GFM table
+    // 4. GFM table (always full contentWidth)
     if (isTableStart(lines, i)) {
       const headerCells = splitTableRow(lines[i]);
       const alignments = parseTableAlignments(lines[i + 1]);
@@ -785,9 +836,9 @@ function renderBlockLines(
         innerLines.push(bm[1]);
         i++;
       }
-      const quotePrefix = contentWidth > 1 ? theme.quoteBorder("│ ") : theme.quoteBorder("│");
-      const prefixW = contentWidth > 1 ? 2 : 1;
-      const innerWidth = Math.max(1, contentWidth - prefixW);
+      const quotePrefix = proseWidth > 1 ? theme.quoteBorder("│ ") : theme.quoteBorder("│");
+      const prefixW = proseWidth > 1 ? 2 : 1;
+      const innerWidth = Math.max(1, proseWidth - prefixW);
       const quoteTheme: MarkdownTheme = {
         ...theme,
         text: (s) => theme.quote(s),
@@ -854,11 +905,11 @@ function renderBlockLines(
         const renderedItem = parseInline(fullItemText, theme);
 
         const prefixWidth = visibleWidth(padDepth) + visibleWidth(markerRaw);
-        const safePrefixWidth = prefixWidth < contentWidth ? prefixWidth : 0;
+        const safePrefixWidth = prefixWidth < proseWidth ? prefixWidth : 0;
         const firstPrefix =
           safePrefixWidth > 0 ? `${padDepth}${theme.listBullet(markerRaw)}` : "";
         const contPrefix = " ".repeat(safePrefixWidth);
-        const itemWidth = Math.max(1, contentWidth - safePrefixWidth);
+        const itemWidth = Math.max(1, proseWidth - safePrefixWidth);
 
         const wrapped = wrapTextWithAnsi(renderedItem, itemWidth);
         if (wrapped.length === 0) {
@@ -867,6 +918,87 @@ function renderBlockLines(
           for (let w = 0; w < wrapped.length; w++) {
             out.push(`${w === 0 ? firstPrefix : contPrefix}${wrapped[w]}`);
           }
+        }
+
+        // Step over blank lines / indented continuation blocks (paragraphs or fences)
+        // belonging to this list item or separating loose list items.
+        while (i < lines.length) {
+          let sawBlank = false;
+          let j = i;
+          while (j < lines.length && lines[j].trim() === "") {
+            sawBlank = true;
+            j++;
+          }
+          if (j >= lines.length) {
+            i = j;
+            break;
+          }
+          const nextLine = lines[j];
+          // Next item in the list
+          if (BULLET_RE.test(nextLine) || ORDERED_RE.test(nextLine)) {
+            if (sawBlank && out.length > 0 && out[out.length - 1] !== "") {
+              out.push("");
+            }
+            i = j;
+            break;
+          }
+          // Indented code fence attached to this list item
+          const nextFence = isFenceOpen(nextLine);
+          if (nextFence && nextFence.indent > leadingSpaces) {
+            if (sawBlank && out.length > 0 && out[out.length - 1] !== "") {
+              out.push("");
+            }
+            i = j + 1;
+            const codeLines: string[] = [];
+            let closed = false;
+            while (i < lines.length) {
+              if (isFenceClose(lines[i], nextFence.char, nextFence.len, nextFence.indent)) {
+                closed = true;
+                i++;
+                break;
+              }
+              codeLines.push(stripLeadingSpaces(lines[i], nextFence.indent));
+              i++;
+            }
+            const fenceContentW = Math.max(1, contentWidth - safePrefixWidth);
+            const fenceBorderW = Math.max(1, proseWidth - safePrefixWidth);
+            const fenceLines = renderCodeFence(
+              codeLines,
+              nextFence.info,
+              closed,
+              fenceContentW,
+              theme,
+              fenceBorderW,
+            );
+            for (const fl of fenceLines) {
+              out.push(fl.length === 0 ? "" : `${contPrefix}${fl}`);
+            }
+            continue;
+          }
+          // Indented continuation paragraph inside this list item
+          if (sawBlank && /^ +/.test(nextLine) && !isSpecialLineStart(lines, j)) {
+            if (out.length > 0 && out[out.length - 1] !== "") {
+              out.push("");
+            }
+            i = j;
+            const pLines: string[] = [];
+            while (i < lines.length && lines[i].trim() !== "") {
+              if (isSpecialLineStart(lines, i)) break;
+              pLines.push(lines[i].trim());
+              i++;
+            }
+            const renderedCont = parseInline(pLines.join(" "), theme);
+            const wrappedCont = wrapTextWithAnsi(renderedCont, itemWidth);
+            for (const wc of wrappedCont) {
+              out.push(`${contPrefix}${wc}`);
+            }
+            continue;
+          }
+          // Not a list continuation; let the outer loop handle the next block
+          if (sawBlank) {
+            i = j;
+          }
+          break;
         }
       }
       continue;
@@ -908,7 +1040,7 @@ function renderBlockLines(
 
     for (const seg of hardSegments) {
       const rendered = parseInline(seg, theme);
-      const wrapped = wrapTextWithAnsi(rendered, contentWidth);
+      const wrapped = wrapTextWithAnsi(rendered, proseWidth);
       out.push(...(wrapped.length > 0 ? wrapped : [""]));
     }
   }
@@ -987,6 +1119,10 @@ export class Markdown implements Component {
     return this.rawText;
   }
 
+  /**
+   * Clear cached rendered blocks. Call this after mutating a theme object in place;
+   * replacing the theme object reference returned by a theme getter invalidates automatically.
+   */
   invalidate(): void {
     this.cachedBlocks = [];
     this.themeVersion++;
@@ -996,7 +1132,8 @@ export class Markdown implements Component {
     const tail = this.sanitizedText.slice(this.closedPrefixEnd);
     const lines = tail.split("\n");
 
-    let inFence: { char: string; len: number } | null = null;
+    let inFence: { char: string; len: number; indent: number } | null = null;
+    let inList = false;
     let current: string[] = [];
     let offset = this.closedPrefixEnd;
     let newClosedPrefixEnd = this.closedPrefixEnd;
@@ -1009,15 +1146,33 @@ export class Markdown implements Component {
 
       if (inFence) {
         current.push(line);
-        if (isFenceClose(line, inFence.char, inFence.len)) {
+        if (isFenceClose(line, inFence.char, inFence.len, inFence.indent)) {
           inFence = null;
         }
       } else if (line.trim() === "" && hasNewline) {
-        // Real blank line outside fence closes the preceding block permanently
+        // Keep a list block open across blank lines when the next non-blank line
+        // is another list item or an indented continuation (paragraph or code fence).
+        if (inList && current.length > 0) {
+          let j = i + 1;
+          while (j < lines.length && lines[j].trim() === "") j++;
+          const nextNonBlank = j < lines.length ? lines[j] : undefined;
+          const continuesList =
+            nextNonBlank !== undefined &&
+            (BULLET_RE.test(nextNonBlank) ||
+              ORDERED_RE.test(nextNonBlank) ||
+              /^ +/.test(nextNonBlank));
+          if (continuesList) {
+            current.push(line);
+            offset = lineEnd;
+            continue;
+          }
+        }
+        // Real blank line outside fence/continuing list closes the preceding block permanently
         if (current.length > 0) {
           this.closedRawBlocks.push(current.join("\n"));
           current = [];
         }
+        inList = false;
         newClosedPrefixEnd = lineEnd;
       } else if (line.trim() === "" && !hasNewline) {
         // Trailing newline/whitespace at EOF — not yet a closing blank line
@@ -1025,10 +1180,13 @@ export class Markdown implements Component {
           // Keep current active; do not commit blank line
         }
       } else {
+        if (current.length === 0) {
+          inList = BULLET_RE.test(line) || ORDERED_RE.test(line);
+        }
         current.push(line);
         const opened = isFenceOpen(line);
         if (opened) {
-          inFence = { char: opened.char, len: opened.len };
+          inFence = { char: opened.char, len: opened.len, indent: opened.indent };
         }
       }
 

@@ -157,6 +157,12 @@ describe("DropdownPicker", () => {
     picker.setQuery("copus");
     assert.equal(picker.getSelected()?.id, "claude-opus");
 
+    // Noisy fuzzy subsequence in description must NOT match, while plain substring does
+    picker.setQuery("ftr");
+    assert.equal(picker.getSelected(), undefined);
+    picker.setQuery("FRONTIER");
+    assert.equal(picker.getSelected()?.id, "gpt-5");
+
     // No matches renders emptyText
     picker.setQuery("zzzz-no-such-model");
     assert.equal(picker.getSelected(), undefined);
@@ -238,7 +244,7 @@ describe("DropdownPicker", () => {
   });
 
   it("fires onHighlight only when the selected item actually changes", () => {
-    const highlighted: string[] = [];
+    const highlighted: Array<string | undefined> = [];
     const picker = new DropdownPicker(makeTheme(), {
       title: "Theme",
       items: [
@@ -248,7 +254,7 @@ describe("DropdownPicker", () => {
       ],
       onSelect: () => {},
       onCancel: () => {},
-      onHighlight: (item) => highlighted.push(item.id),
+      onHighlight: (item) => highlighted.push(item?.id),
     });
 
     // No spurious initial fire
@@ -281,6 +287,10 @@ describe("DropdownPicker", () => {
     // Refining query that keeps dark selected does NOT re-fire
     picker.setQuery("dar");
     assert.deepEqual(highlighted, ["light", "dark", "nord", "dark"]);
+
+    // Zero matches emits undefined so theme previews can revert
+    picker.setQuery("zzzz");
+    assert.deepEqual(highlighted, ["light", "dark", "nord", "dark", undefined]);
   });
 
   it("supports onSelect with Enter and onCancel with Esc or Ctrl+C", () => {
@@ -483,18 +493,19 @@ describe("DropdownPicker", () => {
     });
 
     for (const width of [30, 60, 80, 120]) {
+      const expectedWidth = Math.min(width, 100);
       const lines = picker.render(width);
       assert.ok(lines.length >= 4);
       for (const line of lines) {
         const w = visibleWidth(line);
         assert.ok(
-          w <= width,
-          `Width ${width} exceeded: got ${w} for ${JSON.stringify(stripTerminalSequences(line))}`,
+          w <= expectedWidth,
+          `Width ${expectedWidth} exceeded: got ${w} for ${JSON.stringify(stripTerminalSequences(line))}`,
         );
         assert.equal(
           w,
-          width,
-          `Box line should align cleanly to width ${width}: got ${w} for ${JSON.stringify(stripTerminalSequences(line))}`,
+          expectedWidth,
+          `Box line should align cleanly to width ${expectedWidth}: got ${w} for ${JSON.stringify(stripTerminalSequences(line))}`,
         );
         assert.ok(!line.includes("\n"), "Rendered line must not contain newlines");
         assert.ok(!line.includes("\x1b]8;"), "Untrusted OSC 8 must be sanitized");
@@ -505,9 +516,9 @@ describe("DropdownPicker", () => {
     // Verify graceful footer shortening on narrow vs wide widths
     const w30Footer = stripTerminalSequences(picker.render(30).at(-1)!);
     const w120Footer = stripTerminalSequences(picker.render(120).at(-1)!);
-    assert.ok(w120Footer.includes("↑/↓ · enter select · esc cancel"));
+    assert.ok(w120Footer.includes("↑/↓ · Enter select · Esc cancel"));
     assert.ok(visibleWidth(w30Footer) === 30);
-    assert.ok(!w30Footer.includes("↑/↓ · enter select · esc cancel"));
+    assert.ok(!w30Footer.includes("↑/↓ · Enter select · Esc cancel"));
 
     // Tiny widths never throw or exceed width
     assert.deepEqual(picker.render(0), []);
@@ -520,13 +531,13 @@ describe("DropdownPicker", () => {
   });
 
   it("preserves selection by id across setItems when still enabled", () => {
-    const highlighted: string[] = [];
+    const highlighted: Array<string | undefined> = [];
     const picker = new DropdownPicker(makeTheme(), {
       title: "Refresh",
       items: SAMPLE_ITEMS,
       onSelect: () => {},
       onCancel: () => {},
-      onHighlight: (item) => highlighted.push(item.id),
+      onHighlight: (item) => highlighted.push(item?.id),
     });
 
     picker.handleInput("\x1b[F"); // gpt-5

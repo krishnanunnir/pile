@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import type {
@@ -21,195 +20,19 @@ import type {
   WriteTextFileResponse,
 } from "@agentclientprotocol/sdk";
 import type { SandboxOptions } from "../types.js";
+import {
+  isPathAllowedWrite,
+  isPathDeniedRead,
+  resolveRealPathBestEffort,
+  type RealPathResult,
+} from "./path-guard.js";
+
+export { isPathAllowedWrite, isPathDeniedRead, resolveRealPathBestEffort, type RealPathResult };
 
 const DEFAULT_OUTPUT_BYTE_LIMIT = 1024 * 1024; // 1 MiB
 const MAX_OUTPUT_BYTE_LIMIT = 4 * 1024 * 1024; // 4 MiB
 const MAX_READ_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
-const MAX_SYMLINK_DEPTH = 16;
 const KILL_GRACE_MS = 2000;
-const IS_CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
-
-const ALLOWED_ENV_BASENAMES = new Set([".env.example", ".env.sample"]);
-
-const realpathNative =
-  typeof fs.realpathSync.native === "function" ? fs.realpathSync.native : fs.realpathSync;
-
-function normalizeForCompare(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  return IS_CASE_INSENSITIVE_FS ? abs.toLowerCase() : abs;
-}
-
-interface RealPathResult {
-  path: string;
-  ok: boolean;
-}
-
-/**
- * Resolve a path as far as existing ancestors allow so symlink escapes (including
- * dangling symlinks whose target does not yet exist) are caught reliably.
- * Returns `{ ok: false }` on symlink loops (`ELOOP`) or depth exhaustion so callers
- * can fail closed.
- */
-function resolveRealPathBestEffort(
-  targetPath: string,
-  depth = 0,
-  seen: Set<string> = new Set(),
-): RealPathResult {
-  const abs = path.resolve(targetPath);
-  if (depth > MAX_SYMLINK_DEPTH) {
-    return { path: abs, ok: false };
-  }
-  try {
-    return { path: realpathNative(abs), ok: true };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ELOOP") {
-      return { path: abs, ok: false };
-    }
-    // Walk upward until an existing entry (possibly a dangling symlink) is found.
-    const tail: string[] = [];
-    let current = abs;
-    while (true) {
-      try {
-        const st = fs.lstatSync(current);
-        if (st.isSymbolicLink()) {
-          const linkKey = normalizeForCompare(current);
-          if (seen.has(linkKey)) {
-            return { path: abs, ok: false };
-          }
-          seen.add(linkKey);
-          const linkTarget = fs.readlinkSync(current);
-          const resolvedLink = path.resolve(path.dirname(current), linkTarget);
-          const next = tail.length > 0 ? path.join(resolvedLink, ...tail) : resolvedLink;
-          return resolveRealPathBestEffort(next, depth + 1, seen);
-        }
-        const realCurrent = realpathNative(current);
-        return {
-          path: tail.length > 0 ? path.join(realCurrent, ...tail) : realCurrent,
-          ok: true,
-        };
-      } catch (innerErr) {
-        if ((innerErr as NodeJS.ErrnoException)?.code === "ELOOP") {
-          return { path: abs, ok: false };
-        }
-        // Keep walking upward.
-      }
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return { path: abs, ok: true };
-      }
-      tail.unshift(path.basename(current));
-      current = parent;
-    }
-  }
-}
-
-function isInsideDir(targetPath: string, dirPath: string): boolean {
-  const target = normalizeForCompare(targetPath);
-  const dir = normalizeForCompare(dirPath);
-  const normalizedDir = dir.endsWith(path.sep) ? dir : dir + path.sep;
-  return target === dir || target.startsWith(normalizedDir);
-}
-
-function getDeniedDirectories(): string[] {
-  const home = os.homedir();
-  const rawDirs = [
-    path.join(home, ".ssh"),
-    path.join(home, ".aws"),
-    path.join(home, ".gnupg"),
-  ];
-  const dirs = new Set<string>();
-  for (const dir of rawDirs) {
-    dirs.add(path.resolve(dir));
-    const resolved = resolveRealPathBestEffort(dir);
-    if (resolved.ok) {
-      dirs.add(resolved.path);
-    }
-  }
-  return Array.from(dirs);
-}
-
-function isDeniedBasename(filePath: string): boolean {
-  const base = path.basename(filePath).toLowerCase();
-  if (ALLOWED_ENV_BASENAMES.has(base)) {
-    return false;
-  }
-  if (base === ".env" || base.startsWith(".env.")) {
-    return true;
-  }
-  if (base.endsWith(".pem") || base.endsWith(".key")) {
-    return true;
-  }
-  if (base.startsWith("id_rsa") || base.startsWith("id_ed25519")) {
-    return true;
-  }
-  return false;
-}
-
-function isSinglePathDeniedRead(candidate: string, deniedDirs: string[]): boolean {
-  for (const dir of deniedDirs) {
-    if (isInsideDir(candidate, dir)) {
-      return true;
-    }
-  }
-  return isDeniedBasename(candidate);
-}
-
-/**
- * Returns true if reading `absPath` is denied for security reasons.
- * Checks both the normalized path and best-effort realpath so symlinks cannot bypass the rule.
- * Fails closed on symlink loops or chains deeper than `MAX_SYMLINK_DEPTH`.
- */
-export function isPathDeniedRead(absPath: string): boolean {
-  const normalized = path.resolve(absPath);
-  const resolved = resolveRealPathBestEffort(normalized);
-  if (!resolved.ok) {
-    return true;
-  }
-  const deniedDirs = getDeniedDirectories();
-  return (
-    isSinglePathDeniedRead(normalized, deniedDirs) ||
-    isSinglePathDeniedRead(resolved.path, deniedDirs)
-  );
-}
-
-/**
- * Returns true if writing `absPath` is permitted under `opts`.
- * Always rejects paths denied by `isPathDeniedRead` (including unresolvable symlink chains).
- */
-export function isPathAllowedWrite(absPath: string, opts: SandboxOptions): boolean {
-  const normalized = path.resolve(absPath);
-  if (isPathDeniedRead(normalized)) {
-    return false;
-  }
-  if (!opts.enabled) {
-    return true;
-  }
-
-  const resolved = resolveRealPathBestEffort(normalized);
-  if (!resolved.ok) {
-    return false;
-  }
-  const candidateRoots = [
-    opts.cwd,
-    "/tmp",
-    os.tmpdir(),
-    "/private/tmp",
-    ...(opts.extraWritableDirs ?? []),
-  ];
-
-  for (const root of candidateRoots) {
-    if (!root) continue;
-    const normRoot = path.resolve(root);
-    const realRoot = resolveRealPathBestEffort(normRoot);
-    if (
-      (realRoot.ok && isInsideDir(resolved.path, realRoot.path)) ||
-      isInsideDir(resolved.path, normRoot)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function resolveRequestPath(rawPath: string, cwd: string): string {
   return path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
@@ -369,21 +192,75 @@ export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
           `Sandbox denied writing outside allowed directories: ${params.path}`,
         );
       }
-      await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-      // Re-verify after mkdir to reduce TOCTOU window.
-      if (isPathDeniedRead(targetPath)) {
+      const parentDir = path.dirname(targetPath);
+      await fs.promises.mkdir(parentDir, { recursive: true });
+      // Re-verify parent realpath and target after mkdir to tighten check-to-write race.
+      let realParent: string;
+      try {
+        realParent = await fs.promises.realpath(parentDir);
+      } catch (err) {
+        throw acp.RequestError.internalError(
+          { path: params.path, code: (err as NodeJS.ErrnoException)?.code },
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      const realTarget = path.join(realParent, path.basename(targetPath));
+      if (isPathDeniedRead(targetPath) || isPathDeniedRead(realTarget)) {
         throw acp.RequestError.invalidParams(
           { path: params.path },
           `Sandbox denied writing to sensitive path: ${params.path}`,
         );
       }
-      if (!isPathAllowedWrite(targetPath, sandbox)) {
+      if (!isPathAllowedWrite(targetPath, sandbox) || !isPathAllowedWrite(realTarget, sandbox)) {
         throw acp.RequestError.invalidParams(
           { path: params.path },
           `Sandbox denied writing outside allowed directories: ${params.path}`,
         );
       }
-      await fs.promises.writeFile(targetPath, params.content, "utf8");
+
+      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+      const flags =
+        process.platform === "win32"
+          ? fs.constants.O_WRONLY | fs.constants.O_CREAT
+          : fs.constants.O_WRONLY | fs.constants.O_CREAT | noFollow | (fs.constants.O_NONBLOCK ?? 0);
+      let fh: fs.promises.FileHandle;
+      try {
+        fh = await fs.promises.open(realTarget, flags, 0o666);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ELOOP") {
+          throw acp.RequestError.invalidParams(
+            { path: params.path },
+            `Sandbox denied writing through symlink: ${params.path}`,
+          );
+        }
+        throw acp.RequestError.internalError(
+          { path: params.path, code },
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      try {
+        const openStat = await fh.stat();
+        if (!openStat.isFile()) {
+          throw acp.RequestError.invalidParams(
+            { path: params.path },
+            `Cannot write to non-regular file: ${params.path}`,
+          );
+        }
+        // Final parent realpath check while holding the open handle.
+        const verifyParent = await fs.promises.realpath(parentDir);
+        const verifyTarget = path.join(verifyParent, path.basename(targetPath));
+        if (isPathDeniedRead(verifyTarget) || !isPathAllowedWrite(verifyTarget, sandbox)) {
+          throw acp.RequestError.invalidParams(
+            { path: params.path },
+            `Sandbox denied writing outside allowed directories: ${params.path}`,
+          );
+        }
+        await fh.truncate(0);
+        await fh.writeFile(params.content, "utf8");
+      } finally {
+        await fh.close();
+      }
       return {};
     },
   };
@@ -418,12 +295,17 @@ function isSecretEnvKey(key: string): boolean {
   return false;
 }
 
+interface OutputChunk {
+  stream: "stdout" | "stderr";
+  buf: Buffer;
+}
+
 interface ManagedTerminal {
   id: string;
   sessionId: string;
   child: ChildProcess;
   outputByteLimit: number;
-  chunks: Buffer[];
+  chunks: OutputChunk[];
   totalBytes: number;
   truncated: boolean;
   exitStatus: TerminalExitStatus | null;
@@ -477,10 +359,14 @@ export class TerminalManager {
     return entry;
   }
 
-  private appendOutput(entry: ManagedTerminal, chunk: Buffer | string): void {
+  private appendOutput(
+    entry: ManagedTerminal,
+    chunk: Buffer | string,
+    stream: "stdout" | "stderr" = "stdout",
+  ): void {
     const next = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
     if (next.length === 0) return;
-    entry.chunks.push(next);
+    entry.chunks.push({ stream, buf: next });
     entry.totalBytes += next.length;
 
     if (entry.totalBytes > entry.outputByteLimit) {
@@ -488,12 +374,12 @@ export class TerminalManager {
       let excess = entry.totalBytes - entry.outputByteLimit;
       while (excess > 0 && entry.chunks.length > 0) {
         const first = entry.chunks[0];
-        if (first.length <= excess) {
+        if (first.buf.length <= excess) {
           entry.chunks.shift();
-          entry.totalBytes -= first.length;
-          excess -= first.length;
+          entry.totalBytes -= first.buf.length;
+          excess -= first.buf.length;
         } else {
-          entry.chunks[0] = first.subarray(excess);
+          entry.chunks[0] = { stream: first.stream, buf: first.buf.subarray(excess) };
           entry.totalBytes -= excess;
           excess = 0;
         }
@@ -502,15 +388,15 @@ export class TerminalManager {
       while (entry.chunks.length > 0) {
         const first = entry.chunks[0];
         let skip = 0;
-        while (skip < first.length && (first[skip] & 0xc0) === 0x80) {
+        while (skip < first.buf.length && (first.buf[skip] & 0xc0) === 0x80) {
           skip++;
         }
         if (skip === 0) break;
-        if (skip === first.length) {
+        if (skip === first.buf.length) {
           entry.chunks.shift();
           entry.totalBytes -= skip;
         } else {
-          entry.chunks[0] = first.subarray(skip);
+          entry.chunks[0] = { stream: first.stream, buf: first.buf.subarray(skip) };
           entry.totalBytes -= skip;
           break;
         }
@@ -592,11 +478,11 @@ export class TerminalManager {
       resolveExit(status);
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => this.appendOutput(entry, chunk));
-    child.stderr?.on("data", (chunk: Buffer) => this.appendOutput(entry, chunk));
+    child.stdout?.on("data", (chunk: Buffer) => this.appendOutput(entry, chunk, "stdout"));
+    child.stderr?.on("data", (chunk: Buffer) => this.appendOutput(entry, chunk, "stderr"));
 
     child.on("error", (err) => {
-      this.appendOutput(entry, `${err.message}\n`);
+      this.appendOutput(entry, `${err.message}\n`, "stderr");
       settle({ exitCode: -1, signal: null });
     });
 
@@ -610,12 +496,23 @@ export class TerminalManager {
 
   async output(params: TerminalOutputRequest): Promise<TerminalOutputResponse> {
     const entry = this.getTerminal(params.terminalId);
-    const output =
-      entry.chunks.length === 0
-        ? ""
-        : entry.chunks.length === 1
-          ? entry.chunks[0].toString("utf8")
-          : Buffer.concat(entry.chunks, entry.totalBytes).toString("utf8");
+    const stdoutBufs: Buffer[] = [];
+    const stderrBufs: Buffer[] = [];
+    for (const chunk of entry.chunks) {
+      if (chunk.stream === "stderr") stderrBufs.push(chunk.buf);
+      else stdoutBufs.push(chunk.buf);
+    }
+    const stdout = stdoutBufs.length > 0 ? Buffer.concat(stdoutBufs).toString("utf8") : "";
+    const stderr = stderrBufs.length > 0 ? Buffer.concat(stderrBufs).toString("utf8") : "";
+    let output: string;
+    if (stderr.length === 0) {
+      output = stdout;
+    } else if (stdout.length === 0) {
+      output = `[stderr]\n${stderr}`;
+    } else {
+      const sep = stdout.endsWith("\n") ? "" : "\n";
+      output = `${stdout}${sep}[stderr]\n${stderr}`;
+    }
     return {
       output,
       truncated: entry.truncated,

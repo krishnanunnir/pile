@@ -891,5 +891,65 @@ describe("renderSwarmBar", () => {
       // Running task uses spinner frame 3 ("⠸") and appears first among rows.
       assert.ok(lines[1].includes("⠸"));
     }
+
+    // Verify sorting: running -> failed -> pending -> completed -> cancelled
+    // and lastLine / error previews when width allows.
+    const orderedTasks: SwarmTaskResult[] = [
+      { id: "d1", title: "Done", agentId: "a", agentName: "a", status: "completed", output: "", startedAt: now - 5000, finishedAt: now, toolCount: 0 },
+      { id: "x1", title: "Cancel", agentId: "a", agentName: "a", status: "cancelled", output: "", startedAt: now - 5000, finishedAt: now, toolCount: 0 },
+      { id: "p1", title: "Pend", agentId: "a", agentName: "a", status: "pending", output: "", startedAt: now - 5000, toolCount: 0 },
+      { id: "f1", title: "Fail", agentId: "a", agentName: "a", status: "failed", output: "", error: "boom error", startedAt: now - 5000, finishedAt: now, toolCount: 0 },
+      { id: "r1", title: "Run", agentId: "a", agentName: "a", status: "running", output: "", lastLine: "reading file.ts", startedAt: now - 5000, toolCount: 0 },
+    ];
+    const ordered = renderSwarmBar(orderedTasks, theme, 100, 0);
+    assert.ok(ordered[1].includes("Run"));
+    assert.ok(ordered[1].includes("reading file.ts"));
+    assert.ok(ordered[2].includes("Fail"));
+    assert.ok(ordered[2].includes("boom error"));
+    assert.ok(ordered[3].includes("Pend"));
+    assert.ok(ordered[4].includes("Done"));
+    assert.ok(ordered[5].includes("Cancel"));
+  });
+
+  it("close() force-closes drivers immediately without hanging on stalled cancel/prompt", async () => {
+    const manager = new SwarmManager();
+    const started = makeDeferred<void>();
+    const neverResolves = new Promise<{ stopReason: string }>(() => {});
+    let closedDriver = false;
+    let driver!: MockDriver;
+
+    const taskPromise = manager.runSubagent(
+      { id: "hang-1", title: "Stalled", prompt: "go", agent: MOCK_AGENT, cwd: "/tmp" },
+      {
+        sandbox: DEFAULT_SANDBOX,
+        driverFactory: async (agent) => {
+          const gate = makeDeferred<{ stopReason: string }>();
+          driver = new MockDriver(agent, "sess-hang", {
+            onPrompt: async () => {
+              started.resolve();
+              return gate.promise;
+            },
+            onCancel: async () => {
+              // Simulate a driver whose cancel() hangs forever.
+              await neverResolves;
+            },
+            onClose: async () => {
+              closedDriver = true;
+              gate.resolve({ stopReason: "cancelled" });
+            },
+          });
+          return driver;
+        },
+      },
+    );
+
+    await started.promise;
+    const startClose = Date.now();
+    await manager.close();
+    const elapsed = Date.now() - startClose;
+    assert.equal(closedDriver, true);
+    assert.equal(driver.closeCount, 1);
+    assert.ok(elapsed < 1000, `close() took too long: ${elapsed}ms`);
+    await taskPromise;
   });
 });

@@ -296,6 +296,9 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
     if (code === 0x00) {
       return { name: "space", ctrl: true, alt: false, shift: false, super: false, aliases: ["ctrl+@"] };
     }
+    if (code === 0x1f) {
+      return { name: "_", ctrl: true, alt: false, shift: false, super: false, aliases: ["ctrl+/", "ctrl+-"] };
+    }
     if (code >= 0x01 && code <= 0x1a) {
       const letter = String.fromCharCode(code + 96);
       return { name: letter, ctrl: true, alt: false, shift: false, super: false };
@@ -318,22 +321,44 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
   }
 
   // Kitty CSI u: \x1b[code(:shifted(:base))?(;mods(:event)?)?(;text)?u
-  const csiUMatch = /^\x1b\[(\d+)(?::(\d*))?(?::(\d*))?(?:;(\d+(?::\d+)?))?(?:;[\d:]*)?u$/.exec(data);
+  const csiUMatch = /^\x1b\[(\d+)(?::(\d*))?(?::(\d*))?(?:;(\d*(?::\d+)?))?(?:;([\d:]*))?u$/.exec(data);
   if (csiUMatch) {
     const code = Number(csiUMatch[1]);
     const shiftedCode = csiUMatch[2] ? Number(csiUMatch[2]) : undefined;
     const { mods, event } = parseModsAndEvent(csiUMatch[4]);
+    const textParam = csiUMatch[5];
     const flags = decodeModifierMask(mods);
     const { name, printable } = keyNameFromCodepoint(code);
     if (!name) return null;
 
     let text: string | undefined;
-    if (printable && !flags.ctrl && !flags.alt && !flags.super) {
-      const emitCode = flags.shift && shiftedCode ? shiftedCode : code;
-      text =
-        flags.shift && !shiftedCode && emitCode >= 97 && emitCode <= 122
-          ? String.fromCodePoint(emitCode - 32)
-          : String.fromCodePoint(emitCode);
+    if (!flags.ctrl && !flags.alt && !flags.super) {
+      if (textParam) {
+        const cps = textParam
+          .split(":")
+          .filter((s) => s.length > 0)
+          .map((s) => Number(s));
+        if (
+          cps.length > 0 &&
+          cps.every(
+            (cp) =>
+              Number.isInteger(cp) &&
+              cp >= 32 &&
+              cp <= 0x10ffff &&
+              !(cp >= 0x7f && cp <= 0x9f) &&
+              !(cp >= 0xe000 && cp <= 0xf8ff),
+          )
+        ) {
+          text = String.fromCodePoint(...cps);
+        }
+      }
+      if (text === undefined && printable) {
+        const emitCode = flags.shift && shiftedCode ? shiftedCode : code;
+        text =
+          flags.shift && !shiftedCode && emitCode >= 97 && emitCode <= 122
+            ? String.fromCodePoint(emitCode - 32)
+            : String.fromCodePoint(emitCode);
+      }
     }
 
     return {
@@ -716,6 +741,19 @@ export class InputDecoder {
 
         // CSI sequence: ESC [
         if (next === "[") {
+          // X10 mouse sequence: ESC [ M <cb> <cx> <cy> (3 payload bytes).
+          if (this.buf.startsWith("\x1b[M")) {
+            if (this.buf.length < 6) {
+              if (!flushIncomplete) {
+                this.scheduleEscTimer();
+                break;
+              }
+              this.buf = "";
+              break;
+            }
+            this.buf = this.buf.slice(6);
+            continue;
+          }
           const csiMatch = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(this.buf);
           if (csiMatch) {
             const raw = csiMatch[0];
@@ -835,6 +873,19 @@ export class InputDecoder {
 
       // 8-bit C1 CSI sequence: 0x9B
       if (this.buf[0] === "\x9b") {
+        // X10 mouse sequence via C1 CSI: 0x9B M <cb> <cx> <cy>.
+        if (this.buf.startsWith("\x9bM")) {
+          if (this.buf.length < 5) {
+            if (!flushIncomplete) {
+              this.scheduleEscTimer();
+              break;
+            }
+            this.buf = "";
+            break;
+          }
+          this.buf = this.buf.slice(5);
+          continue;
+        }
         const csiMatch = /^\x9b[0-?]*[ -/]*[@-~]/.exec(this.buf);
         if (csiMatch) {
           const raw = csiMatch[0];

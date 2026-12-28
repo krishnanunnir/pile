@@ -1,4 +1,10 @@
-import { sanitizeControl, stripTerminalSequences, truncateToWidth, visibleWidth } from "./ansi.js";
+import os from "node:os";
+import {
+  sanitizeControl,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "./ansi.js";
 import type {
   PermissionRequestEvent,
   ThemeFns,
@@ -6,17 +12,22 @@ import type {
   ToolCallState,
 } from "../types.js";
 
+const MAX_TOOL_WIDTH = 100;
+const MAX_PERMISSION_WIDTH = 100;
+const MAX_PERMISSION_LOCATIONS = 6;
+
 /**
  * Format a duration in milliseconds as compact human text:
  * `< 1s` -> `420ms`, `< 60s` -> `1.2s`, `>= 60s` -> `1m 05s`.
  */
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "0ms";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 999.5) return `${Math.round(ms)}ms`;
   const totalSec = ms / 1000;
-  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
-  const mins = Math.floor(totalSec / 60);
-  const secs = Math.floor(totalSec % 60);
+  if (totalSec < 59.95) return `${totalSec.toFixed(1)}s`;
+  const totalWholeSec = Math.round(totalSec);
+  const mins = Math.floor(totalWholeSec / 60);
+  const secs = totalWholeSec % 60;
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
@@ -33,7 +44,7 @@ export function sanitizeTerminalText(
   if (multiline) {
     return sanitizeControl(text, { multiline: true, tabWidth: 2 });
   }
-  return stripTerminalSequences(text.replace(/\r\n?/g, "\n")).replace(/[\n\t]+/g, " ");
+  return sanitizeControl(text, { multiline: false, tabWidth: 1 });
 }
 
 function escapeRegExp(str: string): string {
@@ -41,9 +52,18 @@ function escapeRegExp(str: string): string {
 }
 
 function cleanSingleLine(text: string): string {
-  return sanitizeTerminalText(text, { multiline: false })
+  return sanitizeControl(text, { multiline: false, tabWidth: 1 })
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+function tildePath(p: string): string {
+  const clean = cleanSingleLine(p);
+  const home = os.homedir();
+  if (home && (clean === home || clean.startsWith(`${home}/`) || clean.startsWith(`${home}\\`))) {
+    return `~${clean.slice(home.length)}`;
+  }
+  return clean;
 }
 
 function shortenPath(p: string): string {
@@ -51,6 +71,48 @@ function shortenPath(p: string): string {
   const parts = clean.split(/[\\/]/).filter(Boolean);
   if (parts.length <= 3) return clean;
   return `…/${parts.slice(-3).join("/")}`;
+}
+
+function looksLikePath(s: string): boolean {
+  if (!s || /\s/.test(s)) return false;
+  return s.includes("/") || s.includes("\\");
+}
+
+function truncateTargetToWidth(target: string, maxWidth: number): string {
+  if (visibleWidth(target) <= maxWidth) return target;
+  if (looksLikePath(target) && maxWidth >= 4) {
+    const sep = target.includes("\\") && !target.includes("/") ? "\\" : "/";
+    const parts = target.split(/[\\/]/).filter(Boolean);
+    if (parts.length > 0) {
+      const base = parts[parts.length - 1];
+      const withEllipsis = `…${sep}${base}`;
+      if (visibleWidth(withEllipsis) <= maxWidth) {
+        let kept = base;
+        for (let i = parts.length - 2; i >= 0; i--) {
+          const candidate = `${parts[i]}${sep}${kept}`;
+          if (visibleWidth(`…${sep}${candidate}`) <= maxWidth) {
+            kept = candidate;
+          } else {
+            break;
+          }
+        }
+        return `…${sep}${kept}`;
+      }
+      if (visibleWidth(base) <= maxWidth) {
+        return base;
+      }
+      // Keep the tail of a very long basename.
+      const chars = [...base];
+      let tail = "";
+      for (let i = chars.length - 1; i >= 0; i--) {
+        const next = chars[i] + tail;
+        if (visibleWidth(`…${next}`) > maxWidth) break;
+        tail = next;
+      }
+      if (tail) return `…${tail}`;
+    }
+  }
+  return truncateToWidth(target, maxWidth, "…");
 }
 
 function normalizeVerb(tool: ToolCallState): string {
@@ -87,11 +149,38 @@ function normalizeVerb(tool: ToolCallState): string {
   return tool.name ? cleanSingleLine(tool.name).toLowerCase().slice(0, 12) : "tool";
 }
 
-function extractTarget(tool: ToolCallState, verb: string): string {
+function extractTarget(tool: ToolCallState, verb: string, expanded = false): string {
+  const formatPath = (p: string): string => (expanded ? cleanSingleLine(p) : shortenPath(p));
+
+  if (verb === "search" && tool.rawInput && typeof tool.rawInput === "object") {
+    const input = tool.rawInput as Record<string, unknown>;
+    const rawQuery =
+      typeof input.pattern === "string" && input.pattern.trim()
+        ? input.pattern
+        : typeof input.query === "string" && input.query.trim()
+          ? input.query
+          : undefined;
+    if (rawQuery) {
+      const q = cleanSingleLine(rawQuery);
+      const rawDir =
+        typeof input.path === "string" && input.path.trim()
+          ? input.path
+          : typeof input.dir === "string" && input.dir.trim()
+            ? input.dir
+            : tool.locations && tool.locations.length === 1
+              ? tool.locations[0].path
+              : undefined;
+      if (rawDir) {
+        return `${q} (${formatPath(rawDir)})`;
+      }
+      return q;
+    }
+  }
+
   if (tool.locations && tool.locations.length === 1) {
     const loc = tool.locations[0];
     const lineSuffix = loc.line != null ? `:${loc.line}` : "";
-    return cleanSingleLine(`${shortenPath(loc.path)}${lineSuffix}`);
+    return cleanSingleLine(`${formatPath(loc.path)}${lineSuffix}`);
   }
 
   if (tool.locations && tool.locations.length > 1) {
@@ -107,11 +196,21 @@ function extractTarget(tool: ToolCallState, verb: string): string {
 
   if (tool.rawInput && typeof tool.rawInput === "object") {
     const input = tool.rawInput as Record<string, unknown>;
-    for (const key of ["path", "file_path", "filePath", "command", "cmd", "pattern", "query", "url"]) {
+    for (const key of [
+      "path",
+      "file_path",
+      "filePath",
+      "dir",
+      "command",
+      "cmd",
+      "pattern",
+      "query",
+      "url",
+    ]) {
       const val = input[key];
       if (typeof val === "string" && val.trim().length > 0) {
         const cleaned = cleanSingleLine(val);
-        return key.toLowerCase().includes("path") ? shortenPath(cleaned) : cleaned;
+        return key.toLowerCase().includes("path") || key === "dir" ? formatPath(cleaned) : cleaned;
       }
     }
   }
@@ -251,6 +350,70 @@ function computeLineDiff(oldLines: string[], newLines: string[]): DiffOp[] {
   return ops;
 }
 
+interface FormattedDiffLine {
+  kind: "add" | "del" | "other";
+  text: string;
+}
+
+function capFormattedDiffLines(
+  formatted: FormattedDiffLine[],
+  theme: ThemeFns,
+  width: number,
+  maxLines: number,
+  showExpandHint: boolean,
+): string[] {
+  if (formatted.length <= maxLines) {
+    return formatted.map((entry) => clampLine(entry.text, width));
+  }
+  if (maxLines === 1) {
+    const hint = showExpandHint ? " (Ctrl+O)" : "";
+    return [clampLine(theme.dim(`  … +${formatted.length} more diff lines${hint}`), width)];
+  }
+
+  const budget = maxLines - 1;
+  const delIndices: number[] = [];
+  const addIndices: number[] = [];
+  const otherIndices: number[] = [];
+  for (let i = 0; i < formatted.length; i++) {
+    const k = formatted[i].kind;
+    if (k === "del") delIndices.push(i);
+    else if (k === "add") addIndices.push(i);
+    else otherIndices.push(i);
+  }
+
+  const chosen = new Set<number>();
+  if (delIndices.length > 0 && addIndices.length > 0) {
+    // Split collapsed diff budget evenly between removals (-) and additions (+).
+    const half = Math.max(1, Math.floor(budget / 2));
+    let delQuota = Math.min(delIndices.length, half);
+    let addQuota = Math.min(addIndices.length, budget - half);
+    const spareAfterBase = budget - delQuota - addQuota;
+    if (spareAfterBase > 0) {
+      const extraDel = Math.min(delIndices.length - delQuota, spareAfterBase);
+      delQuota += extraDel;
+      const spare2 = spareAfterBase - extraDel;
+      if (spare2 > 0) {
+        addQuota += Math.min(addIndices.length - addQuota, spare2);
+      }
+    }
+    for (let i = 0; i < delQuota; i++) chosen.add(delIndices[i]);
+    for (let i = 0; i < addQuota; i++) chosen.add(addIndices[i]);
+    for (const idx of otherIndices) {
+      if (chosen.size >= budget) break;
+      chosen.add(idx);
+    }
+  } else {
+    for (let i = 0; i < budget; i++) chosen.add(i);
+  }
+
+  const sorted = [...chosen].sort((a, b) => a - b);
+  const remaining = formatted.length - sorted.length;
+  const out = sorted.map((idx) => clampLine(formatted[idx].text, width));
+  const hint = showExpandHint ? " (Ctrl+O)" : "";
+  out.push(clampLine(theme.dim(`  … +${remaining} more diff lines${hint}`), width));
+  return out;
+}
+
 /**
  * Render an inline unified-style diff preview bounded to `maxLines` and `width`.
  */
@@ -260,6 +423,7 @@ export function renderDiffLines(
   theme: ThemeFns,
   width: number,
   maxLines = 16,
+  showExpandHint = false,
 ): string[] {
   if (width <= 0 || maxLines <= 0) return [];
   const safeNew = sanitizeTerminalText(newText, { multiline: true });
@@ -286,12 +450,12 @@ export function renderDiffLines(
     }
   }
 
-  const formatted: string[] = [];
+  const formatted: FormattedDiffLine[] = [];
   let skipping = false;
   for (let i = 0; i < ops.length; i++) {
     if (!keep[i]) {
       if (!skipping) {
-        formatted.push(theme.dim("    …"));
+        formatted.push({ kind: "other", text: theme.dim("    …") });
         skipping = true;
       }
       continue;
@@ -300,22 +464,15 @@ export function renderDiffLines(
     const op = ops[i];
     const clean = op.text.replace(/\t/g, "  ");
     if (op.type === "add") {
-      formatted.push(theme.diffAdd(`  + ${clean}`));
+      formatted.push({ kind: "add", text: theme.diffAdd(`  + ${clean}`) });
     } else if (op.type === "del") {
-      formatted.push(theme.diffRemove(`  - ${clean}`));
+      formatted.push({ kind: "del", text: theme.diffRemove(`  - ${clean}`) });
     } else {
-      formatted.push(theme.dim(`    ${clean}`));
+      formatted.push({ kind: "other", text: theme.dim(`    ${clean}`) });
     }
   }
 
-  if (formatted.length > maxLines) {
-    const remaining = formatted.length - (maxLines - 1);
-    const out = formatted.slice(0, maxLines - 1).map((line) => clampLine(line, width));
-    out.push(clampLine(theme.dim(`  … +${remaining} more diff lines`), width));
-    return out;
-  }
-
-  return formatted.map((line) => clampLine(line, width));
+  return capFormattedDiffLines(formatted, theme, width, maxLines, showExpandHint);
 }
 
 function extractTextFromContent(items: ToolCallContent[]): string[] {
@@ -348,28 +505,32 @@ function extractTextFromContent(items: ToolCallContent[]): string[] {
   return lines;
 }
 
-function isUnifiedDiffLines(lines: string[]): boolean {
-  let hasHunk = false;
-  let hasGitHeader = false;
-  let hasOldHeader = false;
+function findUnifiedDiffStart(lines: string[]): number {
+  let firstGitOrHunk = -1;
+  let firstOldHeader = -1;
   let hasNewHeader = false;
   let hasChangeLine = false;
-  for (const line of lines) {
-    if (line.startsWith("@@ ") && line.includes(" @@")) hasHunk = true;
-    else if (line.startsWith("diff --git ")) hasGitHeader = true;
-    else if (line.startsWith("--- ")) hasOldHeader = true;
-    else if (line.startsWith("+++ ")) hasNewHeader = true;
-    else if (
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("diff --git ") || (line.startsWith("@@ ") && line.includes(" @@"))) {
+      if (firstGitOrHunk === -1) firstGitOrHunk = i;
+      break;
+    } else if (line.startsWith("--- ")) {
+      if (firstOldHeader === -1) firstOldHeader = i;
+    } else if (line.startsWith("+++ ")) {
+      hasNewHeader = true;
+    } else if (
       (line.startsWith("+") && !line.startsWith("+++")) ||
       (line.startsWith("-") && !line.startsWith("---"))
     ) {
       hasChangeLine = true;
     }
-    if (hasHunk || hasGitHeader || (hasOldHeader && hasNewHeader && hasChangeLine)) {
-      return true;
-    }
   }
-  return false;
+
+  if (firstGitOrHunk !== -1) return firstGitOrHunk;
+  if (firstOldHeader !== -1 && hasNewHeader && hasChangeLine) return firstOldHeader;
+  return -1;
 }
 
 function renderUnifiedDiffTextLines(
@@ -380,38 +541,34 @@ function renderUnifiedDiffTextLines(
   showExpandHint: boolean,
 ): string[] {
   if (width <= 0 || maxLines <= 0) return [];
-  const formatted: string[] = [];
+  const formatted: FormattedDiffLine[] = [];
+  let inHunk = false;
+
   for (const raw of rawLines) {
     const clean = raw.replace(/\t/g, "  ");
-    if (clean.startsWith("@@ ") && clean.includes(" @@")) {
-      formatted.push(theme.accent(`  ${clean}`));
+    if (clean.startsWith("diff --git ")) {
+      inHunk = false;
+      formatted.push({ kind: "other", text: theme.dim(`  ${clean}`) });
+    } else if (clean.startsWith("@@ ") && clean.includes(" @@")) {
+      inHunk = true;
+      formatted.push({ kind: "other", text: theme.accent(`  ${clean}`) });
     } else if (
-      clean.startsWith("diff --git ") ||
-      clean.startsWith("index ") ||
-      clean.startsWith("--- ") ||
-      clean.startsWith("+++ ")
+      !inHunk &&
+      (clean.startsWith("index ") || clean.startsWith("--- ") || clean.startsWith("+++ "))
     ) {
-      formatted.push(theme.dim(`  ${clean}`));
+      formatted.push({ kind: "other", text: theme.dim(`  ${clean}`) });
     } else if (clean.startsWith("+")) {
-      formatted.push(theme.diffAdd(`  + ${clean.slice(1)}`));
+      formatted.push({ kind: "add", text: theme.diffAdd(`  + ${clean.slice(1)}`) });
     } else if (clean.startsWith("-")) {
-      formatted.push(theme.diffRemove(`  - ${clean.slice(1)}`));
+      formatted.push({ kind: "del", text: theme.diffRemove(`  - ${clean.slice(1)}`) });
     } else if (clean.startsWith(" ")) {
-      formatted.push(theme.dim(`    ${clean.slice(1)}`));
+      formatted.push({ kind: "other", text: theme.dim(`    ${clean.slice(1)}`) });
     } else {
-      formatted.push(theme.dim(`    ${clean}`));
+      formatted.push({ kind: "other", text: theme.dim(`    ${clean}`) });
     }
   }
 
-  if (formatted.length > maxLines) {
-    const remaining = formatted.length - (maxLines - 1);
-    const out = formatted.slice(0, maxLines - 1).map((line) => clampLine(line, width));
-    const hint = showExpandHint ? " (Ctrl+O)" : "";
-    out.push(clampLine(theme.dim(`  … +${remaining} more diff lines${hint}`), width));
-    return out;
-  }
-
-  return formatted.map((line) => clampLine(line, width));
+  return capFormattedDiffLines(formatted, theme, width, maxLines, showExpandHint);
 }
 
 function extractRawOutputLines(rawOutput: unknown): string[] {
@@ -437,10 +594,13 @@ export function renderToolLine(
   expanded = false,
 ): string[] {
   if (width <= 0) return [];
-  const { verb, target, statusGlyph } = summarizeToolCall(tool);
+  const verb = normalizeVerb(tool);
+  const target = extractTarget(tool, verb, expanded);
+  const statusGlyph = statusGlyphFor(tool.status);
+  const isFailed = tool.status === "failed";
 
   const glyphStyled =
-    tool.status === "failed"
+    isFailed
       ? theme.error(statusGlyph)
       : tool.status === "completed"
         ? theme.success(statusGlyph)
@@ -455,6 +615,7 @@ export function renderToolLine(
         ? formatDuration(Math.max(0, Date.now() - tool.startedAt))
         : undefined;
 
+  const alignWidth = Math.min(width, MAX_TOOL_WIDTH);
   const sep = theme.dim(" · ");
   const prefix = `${glyphStyled} ${theme.dim(verb)}`;
   const elapsedText =
@@ -463,15 +624,14 @@ export function renderToolLine(
       : undefined;
   const rightSuffix = elapsedText ? `${sep}${theme.dim(elapsedText)}` : "";
   const leftReserved = visibleWidth(prefix) + visibleWidth(sep) + visibleWidth(rightSuffix);
-  const targetWidth = Math.max(0, width - leftReserved);
+  const targetWidth = Math.max(0, (expanded ? width : alignWidth) - leftReserved);
 
   let headerLine: string;
   if (targetWidth >= 4 && target.length > 0) {
-    const fittedTarget =
-      visibleWidth(target) > targetWidth ? truncateToWidth(target, targetWidth, "…") : target;
+    const fittedTarget = truncateTargetToWidth(target, targetWidth);
     const leftPart = `${prefix}${sep}${theme.muted(fittedTarget)}`;
     if (elapsedText) {
-      const gap = width - visibleWidth(leftPart) - visibleWidth(elapsedText);
+      const gap = alignWidth - visibleWidth(leftPart) - visibleWidth(elapsedText);
       headerLine =
         gap >= 2
           ? `${leftPart}${" ".repeat(gap)}${theme.dim(elapsedText)}`
@@ -495,24 +655,28 @@ export function renderToolLine(
     const maxDiffLines = expanded ? 32 : 8;
     for (const diff of diffItems) {
       if (expanded || diffItems.length > 1) {
-        lines.push(clampLine(theme.dim(`  ${shortenPath(diff.path)}`), width));
+        lines.push(clampLine(theme.dim(`  ${expanded ? cleanSingleLine(diff.path) : shortenPath(diff.path)}`), width));
       }
-      lines.push(...renderDiffLines(diff.oldText, diff.newText, theme, width, maxDiffLines));
+      lines.push(
+        ...renderDiffLines(diff.oldText, diff.newText, theme, width, maxDiffLines, !expanded),
+      );
     }
   }
 
   // Also detect & color unified diff blocks embedded inside type:"content" text blocks
+  // (skip diff detection for failed tool outputs so errors aren't misread as diffs).
   const unifiedDiffBlocks: string[][] = [];
   const plainItems: ToolCallContent[] = [];
   for (const item of nonDiffItems) {
-    if (item.type === "content" && item.content.type === "text" && item.content.text) {
+    if (!isFailed && item.type === "content" && item.content.type === "text" && item.content.text) {
       const blockLines = sanitizeTerminalText(item.content.text, { multiline: true }).split("\n");
       while (blockLines.length > 0 && blockLines[0].trim() === "") blockLines.shift();
       while (blockLines.length > 0 && blockLines[blockLines.length - 1].trim() === "") {
         blockLines.pop();
       }
-      if (isUnifiedDiffLines(blockLines)) {
-        unifiedDiffBlocks.push(blockLines);
+      const diffStart = findUnifiedDiffStart(blockLines);
+      if (diffStart !== -1) {
+        unifiedDiffBlocks.push(blockLines.slice(diffStart));
         continue;
       }
     }
@@ -529,7 +693,6 @@ export function renderToolLine(
   }
 
   // Details: always show tail on failure; otherwise only show when expanded.
-  const isFailed = tool.status === "failed";
   if (isFailed || expanded) {
     let textLines = extractTextFromContent(plainItems);
     if (textLines.length === 0 && unifiedDiffBlocks.length === 0 && tool.rawOutput != null) {
@@ -545,8 +708,16 @@ export function renderToolLine(
         const nonEmpty = textLines.filter((l) => l.trim().length > 0);
         const tail = nonEmpty.slice(-5);
         if (nonEmpty.length > 5) {
-          lines.push(clampLine(theme.dim(`  … (${nonEmpty.length - 5} earlier lines)`), width));
+          lines.push(clampLine(theme.dim(`  … ${nonEmpty.length - 5} earlier lines`), width));
         }
+        for (const l of tail) lines.push(clampLine(styleLine(`  ${l.replace(/\t/g, "  ")}`), width));
+      } else if (isFailed && expanded) {
+        // Expanded failure shows the error tail (last 24 lines) with earlier-line count above.
+        const limit = 24;
+        if (textLines.length > limit) {
+          lines.push(clampLine(theme.dim(`  … ${textLines.length - limit} earlier lines`), width));
+        }
+        const tail = textLines.slice(-limit);
         for (const l of tail) lines.push(clampLine(styleLine(`  ${l.replace(/\t/g, "  ")}`), width));
       } else {
         const limit = 24;
@@ -589,6 +760,7 @@ export function renderPermissionPrompt(
   queueCount?: number,
 ): string[] {
   if (width <= 0) return [];
+  const boxWidth = Math.min(width, MAX_PERMISSION_WIDTH);
   const safeKind = req.kind ? cleanSingleLine(req.kind) : "";
   const safeTitle = cleanSingleLine(req.title);
   const queueTag = queueCount && queueCount > 1 ? ` [1/${queueCount}]` : "";
@@ -596,26 +768,26 @@ export function renderPermissionPrompt(
     ? ` Permission (${safeKind})${queueTag} `
     : ` Permission${queueTag} `;
 
-  if (width <= 2) {
-    return [clampLine(theme.border("─".repeat(width)), width)];
+  if (boxWidth <= 2) {
+    return [clampLine(theme.border("─".repeat(boxWidth)), boxWidth)];
   }
 
-  const sidePad = width >= 4 ? " " : "";
-  const innerWidth = width >= 4 ? width - 4 : 1;
+  const sidePad = boxWidth >= 4 ? " " : "";
+  const innerWidth = boxWidth >= 4 ? boxWidth - 4 : 1;
   const lines: string[] = [];
 
   const borderChar = "─";
-  const leadDash = width >= 5 ? borderChar : "";
-  const maxLabelWidth = Math.max(0, width - 2 - leadDash.length);
+  const leadDash = boxWidth >= 5 ? borderChar : "";
+  const maxLabelWidth = Math.max(0, boxWidth - 2 - leadDash.length);
   const topLabel =
     visibleWidth(rawTopLabel) > maxLabelWidth
       ? truncateToWidth(rawTopLabel, maxLabelWidth, "…")
       : rawTopLabel;
-  const remTop = Math.max(0, width - visibleWidth(topLabel) - 2 - leadDash.length);
+  const remTop = Math.max(0, boxWidth - visibleWidth(topLabel) - 2 - leadDash.length);
   lines.push(
     clampLine(
       `${theme.border("╭" + leadDash)}${theme.warning(theme.bold(topLabel))}${theme.border(borderChar.repeat(remTop))}${theme.border("╮")}`,
-      width,
+      boxWidth,
     ),
   );
 
@@ -624,16 +796,32 @@ export function renderPermissionPrompt(
     const pad = Math.max(0, innerWidth - visibleWidth(fitted));
     return clampLine(
       `${theme.border("│")}${sidePad}${fitted}${" ".repeat(pad)}${sidePad}${theme.border("│")}`,
-      width,
+      boxWidth,
     );
   };
 
-  lines.push(boxRow(theme.bold(safeTitle)));
+  const pushWrapped = (content: string): void => {
+    if (innerWidth < 12) {
+      lines.push(boxRow(content));
+      return;
+    }
+    const wrapped = wrapTextWithAnsi(content, innerWidth);
+    for (const row of wrapped) {
+      lines.push(boxRow(row));
+    }
+  };
+
+  pushWrapped(theme.bold(safeTitle));
 
   if (req.locations && req.locations.length > 0) {
-    const loc = req.locations[0];
-    const lineSuffix = loc.line != null ? `:${loc.line}` : "";
-    lines.push(boxRow(theme.dim(`${shortenPath(loc.path)}${lineSuffix}`)));
+    const shownLocs = req.locations.slice(0, MAX_PERMISSION_LOCATIONS);
+    for (const loc of shownLocs) {
+      const lineSuffix = loc.line != null ? `:${loc.line}` : "";
+      pushWrapped(theme.dim(`${tildePath(loc.path)}${lineSuffix}`));
+    }
+    if (req.locations.length > MAX_PERMISSION_LOCATIONS) {
+      lines.push(boxRow(theme.dim(`+${req.locations.length - MAX_PERMISSION_LOCATIONS} more`)));
+    }
   }
 
   const clampedIdx =
@@ -654,7 +842,7 @@ export function renderPermissionPrompt(
     lines.push(boxRow(singleRowOptions));
   } else {
     for (const chip of optionChips) {
-      lines.push(boxRow(chip));
+      pushWrapped(chip);
     }
   }
 
@@ -668,8 +856,8 @@ export function renderPermissionPrompt(
     hintCandidates[hintCandidates.length - 1];
   lines.push(boxRow(theme.dim(hintText)));
 
-  const bottomRule = borderChar.repeat(Math.max(0, width - 2));
-  lines.push(clampLine(theme.border(`╰${bottomRule}╯`), width));
+  const bottomRule = borderChar.repeat(Math.max(0, boxWidth - 2));
+  lines.push(clampLine(theme.border(`╰${bottomRule}╯`), boxWidth));
 
   return lines;
 }

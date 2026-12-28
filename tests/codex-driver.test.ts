@@ -488,7 +488,7 @@ describe("CodexAppServerClient", () => {
 
       const notice = events.find((e) => e.type === "notice");
       assert.ok(notice && notice.type === "notice");
-      assert.equal(notice.severity, "error");
+      assert.equal(notice.severity, "warning");
       assert.equal(notice.title, "Transient warning");
       assert.equal(notice.description, "Retrying…");
     } finally {
@@ -1343,16 +1343,19 @@ describe("CodexAppServerClient", () => {
       assert.ok(s.usage);
       assert.ok(s.tools.has("cmd-done"));
 
-      // #10 reload clears stale tools/plan/usage
+      // #10 reload clears stale tools/plan/usage and replays stored plan items
       const replayEvents: AcpEvent[] = [];
       const unsub = client.onEvent((ev) => replayEvents.push(ev));
       const reloaded = await client.loadSession({ sessionId: "t-mix", cwd });
       unsub();
       assert.equal(reloaded.tools.size, 0);
-      assert.deepEqual(reloaded.plan, []);
+      assert.deepEqual(reloaded.plan, [
+        { content: "Replayed plan", priority: "medium", status: "pending" },
+      ]);
       assert.equal(reloaded.usage, undefined);
       assert.ok(replayEvents.some((e) => e.type === "user_chunk" && e.text.includes("@app.ts")));
       assert.ok(replayEvents.some((e) => e.type === "agent_chunk" && e.text === "Replayed plan"));
+      assert.ok(replayEvents.some((e) => e.type === "plan" && e.sessionId === "t-mix"));
     } finally {
       await client.close();
     }
@@ -1526,6 +1529,168 @@ describe("CodexAppServerClient", () => {
       },
     );
     await client.close(); // idempotent
+  });
+
+  it("handles fileChange add/delete raw content, Moved to footer, willRetry details, summaryIndex separator, friendly effort labels, default marker, plan replay, stderr on mid-session exit, LRU eviction, and thread/list cap notice", async () => {
+    const cwd = makeTempDir();
+    const script = writeMockCodexServer(`
+      ${DEFAULT_MODELS_SCRIPT}
+      let threadCounter = 0;
+      function onRequest(msg) {
+        if (msg.method === "initialize") {
+          respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        } else if (msg.method === "model/list") {
+          respond(msg.id, { data: MODELS });
+        } else if (msg.method === "thread/start") {
+          const id = "thr-lru-" + (++threadCounter);
+          respond(msg.id, {
+            thread: makeThread({ id, cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            reasoningEffort: "medium",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "thread/list") {
+          const pageIdx = msg.params.cursor ? Number(msg.params.cursor) : 0;
+          const items = [];
+          for (let i = 0; i < 50; i++) {
+            items.push(makeThread({ id: "cap-" + pageIdx + "-" + i, cwd: msg.params.cwd ?? "/repo" }));
+          }
+          respond(msg.id, { data: items, nextCursor: String(pageIdx + 1) });
+        } else if (msg.method === "thread/resume") {
+          respond(msg.id, {
+            thread: makeThread({
+              id: msg.params.threadId,
+              cwd: msg.params.cwd,
+              turns: [{
+                id: "tp1",
+                status: "completed",
+                items: [{ type: "plan", id: "pl-item", text: "1. Write tests\\n2. Ship" }],
+              }],
+            }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "turn/start") {
+          const txt = msg.params.input?.[0]?.text ?? "";
+          if (txt === "crash-after-init") {
+            process.stderr.write("mid-session boom\\n");
+            process.exit(9);
+            return;
+          }
+          respond(msg.id, { turn: { id: "tu-ux", status: "inProgress", items: [] } });
+          notify("item/reasoning/summaryTextDelta", { threadId: msg.params.threadId, turnId: "tu-ux", itemId: "r-s", summaryIndex: 0, delta: "Section one" });
+          notify("item/reasoning/summaryTextDelta", { threadId: msg.params.threadId, turnId: "tu-ux", itemId: "r-s", summaryIndex: 1, delta: "Section two" });
+          notify("item/completed", {
+            threadId: msg.params.threadId,
+            turnId: "tu-ux",
+            item: {
+              type: "fileChange",
+              id: "fc-raw",
+              status: "completed",
+              changes: [
+                { path: "new.ts", kind: { type: "add" }, diff: "export const a = 1;\\n\\nMoved to: dest.ts" },
+                { path: "old.ts", kind: { type: "delete" }, diff: "export const gone = true;" },
+              ],
+            },
+          });
+          notify("error", {
+            threadId: msg.params.threadId,
+            turnId: "tu-ux",
+            willRetry: true,
+            error: { message: "Rate limited", additionalDetails: "HTTP 429" },
+          });
+          notify("turn/completed", { threadId: msg.params.threadId, turn: { id: "tu-ux", status: "completed", items: [] } });
+        }
+      }
+    `);
+
+    const client = new CodexAppServerClient(makeAgent(script), makeSandbox(cwd));
+    const events = collectEvents(client);
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+
+      // Model default marker + capitalized effort labels with description
+      const modelOpt = s.configOptions.find((o) => o.id === "model");
+      assert.ok(modelOpt && modelOpt.type === "select");
+      const defaultOpt = (modelOpt.options as Array<{ value: string; description?: string }>).find(
+        (o) => o.value === "gpt-5.4",
+      );
+      assert.match(defaultOpt?.description ?? "", /default/i);
+      const effortOpt = s.configOptions.find((o) => o.id === "thought_level");
+      assert.ok(effortOpt && effortOpt.type === "select");
+      const medOpt = (effortOpt.options as Array<{ value: string; name: string; description?: string }>).find(
+        (o) => o.value === "medium",
+      );
+      assert.equal(medOpt?.name, "Medium");
+      assert.equal(medOpt?.description, "Balanced");
+
+      // Trigger turn with raw add/delete, Moved to footer, summaryIndex separation, willRetry + details
+      await client.prompt(s.sessionId, "ux-checks");
+      const thoughts = events
+        .filter((e): e is Extract<AcpEvent, { type: "thought_chunk" }> => e.type === "thought_chunk")
+        .map((e) => e.text)
+        .join("");
+      assert.equal(thoughts, "Section one\n\nSection two");
+
+      const fcRaw = s.tools.get("fc-raw");
+      assert.ok(fcRaw);
+      assert.deepEqual(fcRaw.content[0], {
+        type: "diff",
+        path: "new.ts",
+        oldText: null,
+        newText: "export const a = 1;",
+      });
+      assert.deepEqual(fcRaw.content[1], {
+        type: "diff",
+        path: "old.ts",
+        oldText: "export const gone = true;",
+        newText: "",
+      });
+
+      const retryNotice = events.find((e) => e.type === "notice" && e.title === "Rate limited");
+      assert.ok(retryNotice && retryNotice.type === "notice");
+      assert.equal(retryNotice.severity, "warning");
+      assert.equal(retryNotice.description, "HTTP 429\nRetrying…");
+
+      // loadSession replays stored plan items into session.plan + plan event
+      const resumed = await client.loadSession({ sessionId: "thr-plan-replay", cwd });
+      assert.equal(resumed.plan.length, 1);
+      assert.equal(resumed.plan[0].content, "1. Write tests\n2. Ship");
+      assert.ok(events.some((e) => e.type === "plan" && e.sessionId === "thr-plan-replay"));
+
+      // thread/list hits 500 cap and emits truncation notice
+      const list = await client.listSessions(cwd);
+      assert.equal(list.length, 500);
+      assert.ok(events.some((e) => e.type === "notice" && /truncated/i.test(e.title)));
+
+      // LRU eviction past 8 inactive sessions
+      for (let i = 0; i < 10; i++) {
+        await client.newSession({ cwd });
+      }
+      assert.equal(client.getSession("thr-lru-1"), undefined);
+      assert.ok(client.getSession("thr-lru-11"));
+
+      // Stderr tail included on premature exit mid-session
+      await assert.rejects(
+        () => client.prompt("thr-lru-11", "crash-after-init"),
+        (err: Error) => {
+          assert.match(err.message, /exited with code 9/i);
+          assert.match(err.message, /mid-session boom/);
+          return true;
+        },
+      );
+    } finally {
+      await client.close();
+    }
   });
 
   it("close() is idempotent and rejects pending requests cleanly", async () => {

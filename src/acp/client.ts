@@ -30,9 +30,12 @@ import type {
   ToolCallState,
 } from "../types.js";
 import { createFsHandlers, TerminalManager, type FsHandlers } from "./handlers.js";
+import { resolveSpawnCommand } from "./registry.js";
 
 const CLIENT_NAME = "pile";
 const CLIENT_VERSION = "0.1.0";
+const DEFAULT_INIT_TIMEOUT_MS = 30_000;
+const MAX_INACTIVE_SESSIONS = 8;
 const CLOSE_SIGTERM_TIMEOUT_MS = 1500;
 const CLOSE_SIGKILL_TIMEOUT_MS = 500;
 const MAX_STDERR_RING_LINES = 20;
@@ -43,6 +46,7 @@ const STDERR_DRAIN_TIMEOUT_MS = 150;
 export interface AcpClientOptions {
   autoApprove?: boolean;
   extraEnv?: Record<string, string>;
+  initTimeoutMs?: number;
 }
 
 function extractText(content: ContentBlock | undefined | null): string {
@@ -100,6 +104,7 @@ export class AcpClient extends EventEmitter {
   private readonly sandbox: SandboxOptions;
   private readonly autoApprove: boolean;
   private readonly extraEnv?: Record<string, string>;
+  private readonly initTimeoutMs: number;
   private readonly fsHandlers: FsHandlers;
   private readonly terminals: TerminalManager;
   private readonly sessions = new Map<string, SessionState>();
@@ -125,6 +130,10 @@ export class AcpClient extends EventEmitter {
     this.sandbox = sandbox;
     this.autoApprove = opts?.autoApprove ?? false;
     this.extraEnv = opts?.extraEnv;
+    this.initTimeoutMs =
+      opts?.initTimeoutMs !== undefined && Number.isFinite(opts.initTimeoutMs) && opts.initTimeoutMs > 0
+        ? opts.initTimeoutMs
+        : DEFAULT_INIT_TIMEOUT_MS;
     this.fsHandlers = createFsHandlers(sandbox);
     this.terminals = new TerminalManager(sandbox.cwd, sandbox);
   }
@@ -152,6 +161,26 @@ export class AcpClient extends EventEmitter {
     return this.sessions.get(sessionId);
   }
 
+  private isSessionActive(sessionId: string, session: SessionState): boolean {
+    return session.busy || (this.inFlightPrompts.get(sessionId) ?? 0) > 0;
+  }
+
+  private evictInactiveSessions(): void {
+    let inactiveCount = 0;
+    for (const [id, session] of this.sessions) {
+      if (!this.isSessionActive(id, session)) {
+        inactiveCount++;
+      }
+    }
+    if (inactiveCount <= MAX_INACTIVE_SESSIONS) return;
+    for (const [id, session] of this.sessions) {
+      if (inactiveCount <= MAX_INACTIVE_SESSIONS) break;
+      if (this.isSessionActive(id, session)) continue;
+      this.sessions.delete(id);
+      inactiveCount--;
+    }
+  }
+
   private ensureSession(sessionId: string, cwd?: string): SessionState {
     let session = this.sessions.get(sessionId);
     if (!session) {
@@ -169,8 +198,14 @@ export class AcpClient extends EventEmitter {
         busy: false,
       };
       this.sessions.set(sessionId, session);
-    } else if (cwd) {
-      session.cwd = cwd;
+      this.evictInactiveSessions();
+    } else {
+      if (cwd) {
+        session.cwd = cwd;
+      }
+      // Refresh LRU position.
+      this.sessions.delete(sessionId);
+      this.sessions.set(sessionId, session);
     }
     return session;
   }
@@ -232,9 +267,11 @@ export class AcpClient extends EventEmitter {
       ...this.extraEnv,
     };
 
-    const child = spawn(this.agent.command, this.agent.args, {
+    const spawnSpec = resolveSpawnCommand(this.agent.command, this.agent.args);
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: this.sandbox.cwd,
       env,
+      shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
@@ -355,7 +392,18 @@ export class AcpClient extends EventEmitter {
       throw spawnError;
     }
 
+    let initTimer: NodeJS.Timeout | undefined;
     try {
+      const initTimeout = new Promise<never>((_resolve, reject) => {
+        initTimer = setTimeout(() => {
+          reject(
+            new Error(
+              `Agent initialization timed out after ${this.initTimeoutMs}ms`,
+            ),
+          );
+        }, this.initTimeoutMs);
+        initTimer.unref?.();
+      });
       const initRes = await Promise.race([
         connection.agent.request(acp.methods.agent.initialize, {
           protocolVersion: acp.PROTOCOL_VERSION,
@@ -370,6 +418,7 @@ export class AcpClient extends EventEmitter {
           clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
         }),
         startFailed,
+        initTimeout,
       ]);
 
       initSettled = true;
@@ -389,6 +438,10 @@ export class AcpClient extends EventEmitter {
       const enriched = this.formatErrorWithStderr(err);
       await this.close();
       throw enriched;
+    } finally {
+      if (initTimer !== undefined) {
+        clearTimeout(initTimer);
+      }
     }
   }
 

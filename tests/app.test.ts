@@ -349,7 +349,12 @@ describe("PileApp: permission queue & session scoping", () => {
       assert.ok(view1.includes("[1/3]"));
       assert.ok(view1.includes("First perm"));
 
-      // Pressing 'y' resolves first and advances to second.
+      // During the 500ms approval grace period, 'y' must be ignored.
+      term.onInput?.("y");
+      assert.deepEqual(r1, []);
+      await flushAsync(530);
+
+      // After grace period, pressing 'y' resolves first and advances to second.
       term.onInput?.("y");
       assert.deepEqual(r1, ["allow-1"]);
       assert.deepEqual(r2, []);
@@ -359,10 +364,13 @@ describe("PileApp: permission queue & session scoping", () => {
       assert.ok(view2.includes("[1/2]"));
       assert.ok(view2.includes("Second perm"));
 
+      // 'n' / Esc stays immediate even during the grace period for the second prompt.
+      term.onInput?.("n");
+      assert.deepEqual(r2, ["deny-2"]);
+
       // /new cancels remaining queued permission requests.
       const handleSubmit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
       await handleSubmit("/new");
-      assert.deepEqual(r2, [null]);
       assert.deepEqual(r3, [null]);
 
       await app.stop();
@@ -655,6 +663,9 @@ describe("PileApp: /agent switch, /theme validation, /sessions capability, and t
       await flushAsync();
       assert.equal((app as unknown as { session: SessionState }).session.busy, true);
 
+      // Simulate turn boundary advancing (turnToken incremented + idle) before /new.
+      (app as unknown as { turnToken: number; session: SessionState }).turnToken++;
+      (app as unknown as { session: SessionState }).session.busy = false;
       await handleSubmit("/new");
       assert.equal((app as unknown as { session: SessionState }).session.busy, false);
 
@@ -878,7 +889,7 @@ describe("PileApp: /registry command & branding", () => {
         await handleSubmit("/registry status");
         const statusView = renderedText(app, 240);
         assert.ok(statusView.includes(regFile), `expected ${regFile} in:\n${statusView}`);
-        assert.ok(statusView.includes("2 total · 1 available"));
+        assert.ok(statusView.includes("2 total (1 in registry) · 1 available"));
         assert.ok(statusView.includes("/registry refresh"));
 
         await handleSubmit("/registry invalid-arg");
@@ -1201,7 +1212,7 @@ describe("PileApp: audit #58 regression fixes & UX polish", () => {
     }
   });
 
-  it("/new cancels busy previous session before calling newSession()", async () => {
+  it("/new refuses when previous session is busy", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-new-order-"));
     try {
       const calls: string[] = [];
@@ -1227,7 +1238,8 @@ describe("PileApp: audit #58 regression fixes & UX polish", () => {
       const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
       await submit("/new");
 
-      assert.deepEqual(calls, ["cancel:s1", "newSession"]);
+      assert.deepEqual(calls, []);
+      assert.ok(renderedText(app).includes("agent is busy — press Ctrl+C to cancel first"));
       await app.stop();
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -1274,14 +1286,14 @@ describe("PileApp: audit #58 regression fixes & UX polish", () => {
         availableAgents: [],
         terminal: new StubTerminal(),
       });
-      assert.ok(renderedText(app, 100).includes("Ask anything · / commands · @ files · Ctrl+O details"));
+      assert.ok(renderedText(app, 100).includes("Ask anything · / commands · @ files · Ctrl+P palette · Ctrl+O details"));
 
       client.emitEvent({ type: "agent_chunk", sessionId: "s1", text: "Hello!" });
       assert.ok(!renderedText(app, 100).includes("Ask anything · / commands"));
 
       const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
       await submit("/clear");
-      assert.ok(renderedText(app, 100).includes("Ask anything · / commands · @ files · Ctrl+O details"));
+      assert.ok(renderedText(app, 100).includes("Ask anything · / commands · @ files · Ctrl+P palette · Ctrl+O details"));
 
       await app.stop();
     } finally {
@@ -1561,7 +1573,8 @@ describe("PileApp: Phase 2 dropdown pickers, swarm, and Pi-parity features", () 
       });
       assert.ok(renderedText(app).includes("Urgent permission"));
 
-      // Pressing 'y' resolves permission instead of typing into dropdown search.
+      // Wait past 500ms approval grace period, then press 'y' (not typed into dropdown search).
+      await flushAsync(530);
       term.onInput?.("y");
       assert.deepEqual(resolved, ["allow-p-pri"]);
 
@@ -1704,7 +1717,9 @@ describe("PileApp: Phase 2 dropdown pickers, swarm, and Pi-parity features", () 
       void app.start();
 
       // Persistent history loaded on start()
-      const editorHistory = (app as unknown as { editor: { history: string[] } }).editor.history;
+      const editorHistory = (
+        app as unknown as { editor: { history: Array<string | { lines: string[] }> } }
+      ).editor.history.map((entry) => (typeof entry === "string" ? entry : entry.lines.join("\n")));
       assert.deepEqual(editorHistory, ["prior prompt"]);
 
       const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
@@ -1762,6 +1777,551 @@ describe("PileApp: Phase 2 dropdown pickers, swarm, and Pi-parity features", () 
       assert.ok(persisted.includes("prior prompt"));
       assert.ok(persisted.includes("hello"));
       assert.ok(persisted.includes("!echo PILE_SHELL_OK"));
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PileApp: instant boot & deferred connect", () => {
+  const initialAgent: ResolvedAgent = {
+    id: "slow-agent",
+    name: "Slow Agent",
+    command: "slow-agent",
+    args: [],
+    source: "local",
+    available: true,
+    launchHint: "local binary",
+  };
+
+  it("renders immediately while connecting, runs local commands, guards agent commands, and auto-sends queued prompts", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-instant-"));
+    try {
+      fs.writeFileSync(path.join(tmp, "note.txt"), "queued file content\n");
+
+      let resolveConnect!: (res: {
+        client: AcpClient;
+        session: SessionState;
+        needsPromptPrefix?: boolean;
+      }) => void;
+
+      const realClient = new MockAcpClient();
+      const term = new StubTerminal();
+      const app = new PileApp({
+        initialAgent,
+        connect: () =>
+          new Promise((resolve) => {
+            resolveConnect = resolve;
+          }),
+        compat: makeCompat(tmp, "BOOT_SYS"),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [initialAgent],
+        terminal: term,
+      });
+
+      const done = app.start();
+      // Immediately rendered with connecting cue (no blocking on connect()).
+      const initialView = renderedText(app, 120);
+      assert.ok(initialView.includes("Slow Agent"), `expected agent name in:\n${initialView}`);
+      assert.ok(initialView.includes("connecting"), `expected connecting cue in:\n${initialView}`);
+
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+
+      // Local commands work immediately while connecting.
+      await submit("/help");
+      assert.ok(renderedText(app, 120).includes("Commands:"));
+      await submit("/status");
+      assert.ok(renderedText(app, 120).includes("connecting…"));
+
+      // Agent-only commands show concise connecting notice instead of throwing.
+      for (const cmd of ["/model", "/mode", "/effort", "/config", "/sessions", "/resume s1", "/new", "/rename hi", "/compact", "/fork"]) {
+        await submit(cmd);
+      }
+      assert.ok(renderedText(app, 120).includes("still connecting to Slow Agent…"));
+
+      // Normal prompt with @file is queued cleanly.
+      await submit("summarize @note.txt");
+      assert.ok(renderedText(app, 120).includes("queued — connecting to Slow Agent…"));
+      assert.equal(realClient.prompts.length, 0);
+
+      // Resolve connection: footer switches to ready and queued prompt auto-sends once.
+      resolveConnect({
+        client: realClient as unknown as AcpClient,
+        session: makeSession("s-live", tmp, "slow-agent"),
+        needsPromptPrefix: true,
+      });
+      await flushAsync(40);
+
+      const readyView = renderedText(app, 120);
+      assert.ok(readyView.includes("● ready"), `expected ready cue in:\n${readyView}`);
+      assert.equal(realClient.prompts.length, 1);
+      assert.ok(realClient.prompts[0].text.startsWith("BOOT_SYS\n\n---\n\nsummarize @note.txt"));
+      assert.equal(realClient.prompts[0].resources?.length, 1);
+      assert.equal(realClient.prompts[0].resources?.[0].text, "queued file content\n");
+
+      await app.stop();
+      await done;
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles connect() failure gracefully with offline footer and /agent hint", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-connfail-"));
+    try {
+      let rejectConnect!: (err: Error) => void;
+      const app = new PileApp({
+        initialAgent,
+        connect: () =>
+          new Promise((_, reject) => {
+            rejectConnect = reject;
+          }),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [initialAgent],
+        terminal: new StubTerminal(),
+      });
+
+      const done = app.start();
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("hello offline");
+      assert.ok(renderedText(app, 120).includes("queued — connecting"));
+
+      rejectConnect(new Error("spawn ENOENT"));
+      await flushAsync(30);
+
+      const view = renderedText(app, 120);
+      assert.ok(view.includes("failed to connect to Slow Agent: spawn ENOENT"));
+      assert.ok(view.includes("run /agent to switch or /quit to exit"));
+      assert.ok(view.includes("dropped 1 queued prompt"));
+      assert.ok(view.includes("✗ offline"), `expected offline footer in:\n${view}`);
+
+      await submit("retry later");
+      assert.ok(renderedText(app, 120).includes("not connected to an agent"));
+
+      await app.stop();
+      await done;
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("exits immediately on Ctrl+C while connecting and closes late-arriving client", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-ctrlc-conn-"));
+    try {
+      let resolveConnect!: (res: { client: AcpClient; session: SessionState }) => void;
+      const lateClient = new MockAcpClient();
+      const term = new StubTerminal();
+
+      const app = new PileApp({
+        initialAgent,
+        connect: () =>
+          new Promise((resolve) => {
+            resolveConnect = resolve;
+          }),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [initialAgent],
+        terminal: term,
+      });
+
+      const done = app.start();
+      assert.ok(renderedText(app, 120).includes("connecting"));
+
+      // Single Ctrl+C exits immediately while connecting.
+      term.onInput?.("\x03");
+      await done;
+
+      // Late connect resolution closes the orphaned client cleanly.
+      resolveConnect({
+        client: lateClient as unknown as AcpClient,
+        session: makeSession("s-late", tmp, "slow-agent"),
+      });
+      await flushAsync(20);
+      assert.equal(lateClient.closed, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supersedes in-flight connect() when /agent switches and closes the stale client on arrival", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-switch-conn-"));
+    try {
+      const fastAgent: ResolvedAgent = {
+        id: "fast-agent",
+        name: "Fast Agent",
+        command: "fast-agent",
+        args: [],
+        source: "local",
+        available: true,
+        launchHint: "local binary",
+      };
+
+      let resolveStale!: (res: { client: AcpClient; session: SessionState }) => void;
+      const staleClient = new MockAcpClient();
+      const fastClient = new MockAcpClient();
+
+      const app = new PileApp({
+        initialAgent,
+        connect: () =>
+          new Promise((resolve) => {
+            resolveStale = resolve;
+          }),
+        onSwitchAgent: async () => ({
+          client: fastClient as unknown as AcpClient,
+          session: makeSession("s-fast", tmp, "fast-agent"),
+        }),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [initialAgent, fastAgent],
+        terminal: new StubTerminal(),
+      });
+
+      const done = app.start();
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("queued for slow");
+      await submit("/agent fast-agent");
+
+      assert.ok(renderedText(app, 120).includes("connected to Fast Agent"));
+      assert.ok(renderedText(app, 120).includes("cleared 1 queued prompt"));
+      assert.ok(renderedText(app, 120).includes("● ready"));
+
+      // Stale initial connect arrives later: must close without overwriting Fast Agent.
+      resolveStale({
+        client: staleClient as unknown as AcpClient,
+        session: makeSession("s-stale", tmp, "slow-agent"),
+      });
+      await flushAsync(20);
+
+      assert.equal(staleClient.closed, true);
+      assert.equal(fastClient.closed, false);
+      assert.equal((app as unknown as { session: SessionState }).session.agentId, "fast-agent");
+
+      await app.stop();
+      await done;
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PileApp: UX audit fixes", () => {
+  it("ignores approvals during 500ms grace period and never defaults to allow_always", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-grace-"));
+    try {
+      const client = new MockAcpClient();
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: term,
+      });
+      void app.start();
+
+      const resolved: Array<string | null> = [];
+      client.emitEvent({
+        type: "permission_request",
+        request: {
+          id: "perm-g",
+          sessionId: "s1",
+          title: "Dangerous cmd",
+          kind: "execute",
+          options: [
+            { optionId: "always-opt", name: "Allow always", kind: "allow_always" },
+            { optionId: "once-opt", name: "Allow once", kind: "allow_once" },
+            { optionId: "deny-opt", name: "Deny", kind: "reject_once" },
+          ],
+          resolve: (choice) => resolved.push(choice),
+        },
+      });
+
+      // Default index must be allow_once (1), never allow_always (0).
+      assert.equal((app as unknown as { permissionIndex: number }).permissionIndex, 1);
+
+      // All approval keys ignored inside grace period.
+      term.onInput?.("\r");
+      term.onInput?.("y");
+      term.onInput?.("a");
+      term.onInput?.("1");
+      assert.deepEqual(resolved, []);
+
+      await flushAsync(530);
+      term.onInput?.("\r");
+      assert.deepEqual(resolved, ["once-opt"]);
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("queues follow-ups while busy and flushes automatically when the turn completes", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-queue-"));
+    try {
+      let resolveFirst!: (res: { stopReason: string }) => void;
+      const client = new MockAcpClient();
+      client.promptImpl = async (_sid, text) => {
+        if (text === "first") {
+          return new Promise((res) => {
+            resolveFirst = res;
+          });
+        }
+        return { stopReason: "end_turn" };
+      };
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      const firstPromise = submit("first");
+      await flushAsync(20);
+
+      await submit("second follow-up");
+      assert.equal(client.prompts.length, 1);
+      assert.ok(renderedText(app).includes("queued (1 pending"));
+
+      resolveFirst({ stopReason: "end_turn" });
+      await firstPromise;
+      await flushAsync(40);
+
+      assert.equal(client.prompts.length, 2);
+      assert.equal(client.prompts[1].text, "second follow-up");
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("protects drafts and requires double Ctrl+C while idle", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-ctrlc-safety-"));
+    try {
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: new MockAcpClient() as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: term,
+      });
+      const done = app.start();
+      const editor = (app as unknown as { editor: { setText(t: string): void; getText(): string } }).editor;
+
+      editor.setText("multiline draft");
+      term.onInput?.("\x03");
+      assert.equal(editor.getText(), "");
+      assert.equal((app as unknown as { stopped: boolean }).stopped, false);
+      assert.ok(renderedText(app).includes("draft cleared"));
+
+      // First Ctrl+C while empty & idle warns instead of quitting.
+      term.onInput?.("\x03");
+      assert.equal((app as unknown as { stopped: boolean }).stopped, false);
+      assert.ok(renderedText(app).includes("press Ctrl+C again to quit"));
+
+      // Second Ctrl+C quits cleanly.
+      term.onInput?.("\x03");
+      await done;
+      assert.equal((app as unknown as { stopped: boolean }).stopped, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles agent exit offline state, stderr tail, tool cancellation, /clear preservation, and /copy tabs", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-exit-copy-"));
+    try {
+      const client = new MockAcpClient();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+
+      client.emitEvent({ type: "agent_chunk", sessionId: "s1", text: "col1\tcol2" });
+      await submit("/clear");
+      assert.equal((app as unknown as { lastAssistantMessage: string }).lastAssistantMessage, "col1\tcol2");
+      assert.ok((app as unknown as { conversationLog: unknown[] }).conversationLog.length > 0);
+
+      client.emitEvent({
+        type: "tool_call",
+        sessionId: "s1",
+        tool: {
+          toolCallId: "t-hang",
+          title: "Run tests",
+          kind: "execute",
+          status: "in_progress",
+          content: [],
+          locations: [],
+          startedAt: Date.now() - 200,
+        },
+      });
+      for (let i = 1; i <= 6; i++) {
+        client.emitEvent({ type: "stderr", line: `stderr line ${i}` });
+      }
+      client.emitEvent({ type: "exit", code: 1, signal: null });
+
+      const view = renderedText(app, 120);
+      assert.ok(view.includes("✗ offline"));
+      assert.ok(view.includes("run /agent to reconnect or /quit"));
+      assert.ok(!view.includes("stderr line 1"));
+      assert.ok(view.includes("stderr line 6"));
+      const tool = (app as unknown as { session: SessionState }).session.tools.get("t-hang");
+      assert.equal(tool?.status, "cancelled");
+      assert.ok(tool?.finishedAt !== undefined);
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports quoted @\"file with spaces\" attachments and escaped pipes in /swarm", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-quoted-swarm-"));
+    try {
+      fs.writeFileSync(path.join(tmp, "my file.md"), "SPACED_CONTENT");
+      const seenPrompts: string[] = [];
+      const agents: ResolvedAgent[] = [
+        {
+          id: "alpha",
+          name: "Alpha",
+          command: "alpha",
+          args: [],
+          source: "local",
+          available: true,
+          launchHint: "local",
+        },
+      ];
+      const client = new MockAcpClient();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp, "alpha"),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(["my file.md"]),
+        availableAgents: agents,
+        swarmDriverFactory: async () => {
+          const sub = new MockAcpClient();
+          sub.promptImpl = async (sid, text) => {
+            seenPrompts.push(text);
+            sub.emitEvent({ type: "agent_chunk", sessionId: sid, text: "done" });
+            return { stopReason: "end_turn" };
+          };
+          return sub as unknown as AcpClient;
+        },
+        terminal: new StubTerminal(),
+      });
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit('read @"my file.md"');
+      assert.equal(client.prompts[0].resources?.[0]?.text, "SPACED_CONTENT");
+
+      await submit(String.raw`/swarm grep foo\|bar | second task`);
+      await flushAsync(80);
+      assert.deepEqual(seenPrompts, ["grep foo|bar", "second task"]);
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("guards same-agent switch, notes empty /resume replay, notes model effort adjustment, and omits <100ms Thought duration", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-polish-"));
+    try {
+      const sameAgent: ResolvedAgent = {
+        id: "mock-agent",
+        name: "Mock Agent",
+        command: "mock-agent",
+        args: [],
+        source: "local",
+        available: true,
+        launchHint: "local",
+      };
+      const client = new MockAcpClient();
+      client.setConfigOption = async () => [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "new-model",
+          options: [{ value: "new-model", name: "New Model" }],
+        },
+        {
+          id: "effort",
+          name: "Effort",
+          category: "thought_level",
+          type: "select",
+          currentValue: "low",
+          options: [{ value: "low", name: "Low" }],
+        },
+      ];
+      const session = makeSession("s1", tmp, "mock-agent");
+      session.configOptions = [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "old-model",
+          options: [{ value: "old-model", name: "Old Model" }],
+        },
+        {
+          id: "effort",
+          name: "Effort",
+          category: "thought_level",
+          type: "select",
+          currentValue: "high",
+          options: [{ value: "high", name: "High" }],
+        },
+      ];
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session,
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [sameAgent],
+        onSwitchAgent: async () => {
+          throw new Error("should not be called");
+        },
+        terminal: new StubTerminal(),
+      });
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("/agent mock-agent");
+      assert.ok(renderedText(app).includes("already using Mock Agent"));
+
+      await submit("/model new-model");
+      assert.ok(renderedText(app).includes("effort adjusted: high → low"));
+
+      await submit("/resume empty-sess");
+      assert.ok(renderedText(app).includes("earlier messages aren't shown; the agent keeps them"));
+
+      client.emitEvent({ type: "thought_chunk", sessionId: "empty-sess", text: "quick thought" });
+      client.emitEvent({ type: "agent_chunk", sessionId: "empty-sess", text: "done" });
+      const view = renderedText(app);
+      assert.ok(view.includes("◇ Thought  (Ctrl+O)"), `expected no 0ms in:\n${view}`);
+      assert.ok(!view.includes("◇ Thought · 0ms"));
 
       await app.stop();
     } finally {

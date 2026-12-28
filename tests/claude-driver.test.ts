@@ -959,18 +959,21 @@ rl.on("line", (line) => {
       await client.start();
       const s = await client.newSession({ cwd: dir });
 
-      // Set xhigh on Opus 5.6; mock rejects apply_flag_settings -> emits info notice instead of failing.
-      await client.setConfigOption(s.sessionId, "thought_level", "xhigh");
+      // Set xhigh on Opus 5.6; mock rejects apply_flag_settings -> rolls back selectedEffort and emits warning notice.
+      const rollbackOpts = await client.setConfigOption(s.sessionId, "thought_level", "xhigh");
+      const rolledEffort = rollbackOpts.find((o) => o.id === "thought_level");
+      assert.ok(rolledEffort && rolledEffort.type === "select");
+      assert.equal(rolledEffort.currentValue, "medium");
       assert.ok(
         events.some(
           (e) =>
             e.type === "notice" &&
-            e.severity === "info" &&
-            /next session/i.test(e.description ?? ""),
+            e.severity === "warning" &&
+            /reverted/i.test(e.description ?? ""),
         ),
       );
 
-      // Switch to Sonnet (supports low/medium/high, no xhigh) -> clamps to medium and passes --effort medium on respawn.
+      // Switch to Sonnet (supports low/medium/high, no xhigh) — since xhigh rolled back, no --effort flag is forced on respawn.
       const sonnetOpts = await client.setConfigOption(s.sessionId, "model", "sonnet");
       const sonnetEffort = sonnetOpts.find((o) => o.id === "thought_level");
       assert.ok(sonnetEffort && sonnetEffort.type === "select");
@@ -979,7 +982,7 @@ rl.on("line", (line) => {
       await client.loadSession({ sessionId: "resume-sonnet", cwd: dir });
       let spawns = readLog(logFile).filter((e) => e.event === "spawn");
       const sonnetArgs = spawns[1].args as string[];
-      assert.equal(sonnetArgs[sonnetArgs.indexOf("--effort") + 1], "medium");
+      assert.equal(sonnetArgs.indexOf("--effort"), -1);
 
       // Switch to Haiku (no supportedEffortLevels) -> removes thought_level, rejects arbitrary effort, and omits --effort on respawn.
       const haikuOpts = await client.setConfigOption(
@@ -1125,6 +1128,171 @@ rl.on("line", (line) => {
 
       const r3 = await client.prompt(s.sessionId, "error-budget");
       assert.equal(r3.stopReason, "error");
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "notice" &&
+            e.severity === "error" &&
+            /error_max_budget_usd/.test(e.description ?? ""),
+        ),
+      );
+    } finally {
+      await client.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits diffs for Edit/Write kept across tool_result, shows full command and tool-scoped allow_always in permission requests, selects active model contextWindow, caps commands at 50, and recovers previous session on failed loadSession", async () => {
+    const dir = makeTempDir();
+    const logFile = path.join(dir, "ux-fixes.log");
+    const manyCommands = Array.from({ length: 65 }, (_, i) => ({
+      name: i < 5 ? `core${i}` : `plugin:skill-${i}`,
+      description: i < 5 ? "core cmd" : "x".repeat(i),
+    }));
+    const longCommand = `echo ${"a".repeat(120)} && ls -la`;
+
+    const script = writeMockClaudeScript(
+      dir,
+      `
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    if (args.includes("--resume") && args[args.indexOf("--resume") + 1] === "broken-id") {
+      process.stderr.write("session not found\\n");
+      process.exit(5);
+      return;
+    }
+    send({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: {
+          claude_code_version: "2.1.358",
+          current_permission_mode: "default",
+          models: [
+            {
+              value: "sonnet",
+              resolvedModel: "claude-sonnet-5-6",
+              displayName: "Sonnet",
+              supportsEffort: true,
+              supportedEffortLevels: ["low", "medium", "high"]
+            }
+          ],
+          commands: ${JSON.stringify(manyCommands)}
+        }
+      }
+    });
+    return;
+  }
+  if (msg.type === "user") {
+    const text = msg.message?.content?.[0]?.text || "";
+    if (text === "edit-and-write") {
+      send({
+        type: "assistant",
+        session_id: "good-sid",
+        message: {
+          id: "m-ew",
+          content: [
+            { type: "tool_use", id: "tu-edit", name: "Edit", input: { file_path: "a.ts", old_string: "foo", new_string: "bar" } },
+            { type: "tool_use", id: "tu-write", name: "Write", input: { file_path: "b.ts", content: "hello" } }
+          ]
+        }
+      });
+      send({
+        type: "user",
+        session_id: "good-sid",
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: "tu-edit", content: "Updated a.ts", is_error: false },
+            { type: "tool_result", tool_use_id: "tu-write", content: "Created b.ts", is_error: false }
+          ]
+        }
+      });
+      send({
+        type: "result",
+        subtype: "success",
+        session_id: "good-sid",
+        is_error: false,
+        stop_reason: "end_turn",
+        usage: { input_tokens: 100, output_tokens: 10 },
+        modelUsage: {
+          "claude-haiku-small": { contextWindow: 50000 },
+          "claude-sonnet-5-6": { contextWindow: 200000 }
+        }
+      });
+      return;
+    }
+    if (text === "perm-detail") {
+      send({
+        type: "control_request",
+        request_id: "p-detail",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: ${JSON.stringify(longCommand)} },
+          decision_reason: "Runs shell command"
+        }
+      });
+      return;
+    }
+  }
+  if (msg.type === "control_response") {
+    send({
+      type: "result",
+      subtype: "success",
+      session_id: "good-sid",
+      is_error: false,
+      stop_reason: "end_turn"
+    });
+  }
+});
+`,
+    );
+
+    const client = new ClaudeStreamClient(makeAgent(script, { MOCK_CLAUDE_LOG: logFile }), {
+      cwd: dir,
+      enabled: true,
+    });
+    const events: AcpEvent[] = [];
+    let permTitle = "";
+    let allowAlwaysLabel = "";
+    client.onEvent((ev) => {
+      events.push(ev);
+      if (ev.type === "permission_request") {
+        permTitle = ev.request.title;
+        allowAlwaysLabel =
+          ev.request.options.find((o) => o.optionId === "allow_always")?.name ?? "";
+        ev.request.resolve("allow_once");
+      }
+    });
+
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd: dir });
+      assert.equal(s.availableCommands.length, 50);
+      assert.ok(s.availableCommands.some((c) => c.name === "core0"));
+
+      await client.prompt(s.sessionId, "edit-and-write");
+      assert.deepEqual(s.tools.get("tu-edit")?.content, [
+        { type: "diff", path: "a.ts", oldText: "foo", newText: "bar" },
+      ]);
+      assert.deepEqual(s.tools.get("tu-write")?.content, [
+        { type: "diff", path: "b.ts", oldText: null, newText: "hello" },
+      ]);
+      assert.equal(s.usage?.size, 200000);
+
+      await client.prompt(s.sessionId, "perm-detail");
+      assert.ok(permTitle.includes(longCommand), "permission title must keep full command");
+      assert.ok(permTitle.includes("Runs shell command"));
+      assert.equal(allowAlwaysLabel, "Allow all Bash this session");
+
+      // Failed loadSession respawns previous session ("good-sid") before rethrowing.
+      await assert.rejects(() => client.loadSession({ sessionId: "broken-id", cwd: dir }));
+      const spawns = readLog(logFile).filter((e) => e.event === "spawn");
+      assert.equal(spawns.length, 3);
+      const recoveredArgs = spawns[2].args as string[];
+      assert.equal(recoveredArgs[recoveredArgs.indexOf("--resume") + 1], "good-sid");
     } finally {
       await client.close();
       fs.rmSync(dir, { recursive: true, force: true });
