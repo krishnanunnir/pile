@@ -39,12 +39,14 @@ const SSH_VALUE_FLAGS = new Set([
 export function redactSecrets(text: string): string {
   if (!text) return text;
   return text
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
-    .replace(/\b(password\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&;]+)/gi, "$1[REDACTED]")
-    .replace(/\b(token\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&;]+)/gi, "$1[REDACTED]")
-    .replace(/\b(api[_-]?key\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"'&;]+)/gi, "$1[REDACTED]")
+    .replace(/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
+    .replace(
+      /((?:^|[\s"'`{,;(&?])(?:[A-Za-z0-9_-]*_)?(?:password|secret|token|api[_-]?key)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&;,}]+)/gi,
+      "$1[REDACTED]",
+    )
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
-    .replace(/\bgh[po]_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+    .replace(/\bgh[pos]_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, "[REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
 }
 
@@ -322,28 +324,30 @@ export function exportTranscriptMarkdown(opts: ExportTranscriptOptions): string 
 
   for (const entry of opts.entries) {
     blocks.push("", "---", "");
+    const safeText = redactSecrets(entry.text);
     if (entry.role === "user") {
-      blocks.push("## User", "", entry.text);
+      blocks.push("## User", "", safeText);
     } else if (entry.role === "assistant") {
-      blocks.push("## Assistant", "", entry.text);
+      blocks.push("## Assistant", "", safeText);
     } else if (entry.role === "tool") {
       if (entry.detail !== undefined) {
-        const fence = fenceForContent(entry.detail);
+        const safeDetail = redactSecrets(entry.detail);
+        const fence = fenceForContent(safeDetail);
         blocks.push(
           "## Tool",
           "",
-          entry.text,
+          safeText,
           "",
           formatOpenFence(fence, entry.fence),
-          entry.detail,
+          safeDetail,
           fence,
         );
       } else {
-        const fence = fenceForContent(entry.text);
-        blocks.push("## Tool", "", formatOpenFence(fence, entry.fence), entry.text, fence);
+        const fence = fenceForContent(safeText);
+        blocks.push("## Tool", "", formatOpenFence(fence, entry.fence), safeText, fence);
       }
     } else {
-      const quoted = entry.text
+      const quoted = safeText
         .split(/\r?\n/)
         .map((line) => (line.length > 0 ? `> ${line}` : ">"))
         .join("\n");
@@ -352,7 +356,19 @@ export function exportTranscriptMarkdown(opts: ExportTranscriptOptions): string 
   }
 
   const markdown = `${blocks.join("\n").trimEnd()}\n`;
-  writeFileAtomic(targetPath, markdown, 0o600);
+  if (opts.outPath !== undefined) {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+    try {
+      fs.writeFileSync(targetPath, markdown, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        throw new Error(`Refusing to overwrite existing file: ${opts.outPath}`);
+      }
+      throw err;
+    }
+  } else {
+    writeFileAtomic(targetPath, markdown, 0o600);
+  }
   return targetPath;
 }
 
@@ -376,8 +392,10 @@ function buildSanitizedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Proc
   const clean: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
-    if (SECRET_ENV_NAMES.has(key) || SECRET_ENV_NAMES.has(key.toUpperCase())) continue;
-    if (SECRET_ENV_PREFIXES.test(key)) continue;
+    const upper = key.toUpperCase();
+    if (SECRET_ENV_NAMES.has(upper)) continue;
+    if (SECRET_ENV_PREFIXES.test(upper)) continue;
+    if (upper.endsWith("_API_KEY")) continue;
     clean[key] = value;
   }
   return clean;

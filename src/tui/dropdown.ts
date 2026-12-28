@@ -314,30 +314,113 @@ export class DropdownPicker implements Component {
       lines.push(this.renderEmptyRow(theme, innerWidth));
     } else {
       this.ensureScroll();
-      const start = this.scrollOffset;
-      const end = Math.min(totalFiltered, start + this.maxVisible);
-      const visibleEntries = this.filtered.slice(start, end);
       const hasAnyActive = this.filtered.some((e) => e.item.active);
       const showDigits = !this.searchable && innerWidth >= 24;
+      const maxFilteredLabelW = this.filtered.reduce(
+        (m, e) => (e.description ? Math.max(m, visibleWidth(e.label)) : m),
+        0,
+      );
 
-      if (start > 0) {
-        lines.push(this.renderScrollHint(theme, innerWidth, `↑ ${start} more`));
-      }
+      type BodySlot =
+        | { kind: "header"; group: string }
+        | { kind: "item"; index: number };
 
+      const slots: BodySlot[] = [];
       let lastGroup: string | undefined;
-      let digitCounter = 0;
-
-      for (let i = 0; i < visibleEntries.length; i++) {
-        const globalIdx = start + i;
-        const entry = visibleEntries[i];
-
+      for (let i = 0; i < totalFiltered; i++) {
+        const entry = this.filtered[i];
         if (!isFiltering && entry.group && entry.group !== lastGroup) {
-          lines.push(this.renderGroupHeader(theme, innerWidth, entry.group));
+          slots.push({ kind: "header", group: entry.group });
         }
         if (!isFiltering) {
           lastGroup = entry.group || undefined;
         }
+        slots.push({ kind: "item", index: i });
+      }
 
+      const bodyHeight = Math.max(1, this.maxVisible);
+      let winStart = 0;
+      let winEnd = slots.length;
+
+      if (slots.length > bodyHeight) {
+        const selectedSlotIdx = Math.max(
+          0,
+          slots.findIndex((s) => s.kind === "item" && s.index === this.selectedIndex),
+        );
+        if (bodyHeight === 1) {
+          winStart = selectedSlotIdx;
+          winEnd = selectedSlotIdx + 1;
+        } else if (bodyHeight === 2) {
+          if (selectedSlotIdx === 0) {
+            winStart = 0;
+            winEnd = 1;
+          } else {
+            winStart = selectedSlotIdx;
+            winEnd = selectedSlotIdx + 1;
+          }
+        } else {
+          const anchorSlotIdx = slots.findIndex(
+            (s) => s.kind === "item" && s.index === this.scrollOffset,
+          );
+          let s = anchorSlotIdx >= 0 ? anchorSlotIdx : 0;
+          if (s > 0 && slots[s - 1]?.kind === "header") {
+            s -= 1;
+          }
+
+          const computeEnd = (start: number): { s: number; e: number } => {
+            if (start <= 0) {
+              return { s: 0, e: bodyHeight - 1 };
+            }
+            const maxStart = slots.length - (bodyHeight - 1);
+            if (start >= maxStart) {
+              return { s: maxStart, e: slots.length };
+            }
+            return { s: start, e: start + (bodyHeight - 2) };
+          };
+
+          let win = computeEnd(s);
+          if (selectedSlotIdx < win.s) {
+            s = selectedSlotIdx;
+            if (s > 0 && slots[s - 1]?.kind === "header") {
+              s -= 1;
+            }
+            win = computeEnd(s);
+            if (selectedSlotIdx >= win.e) {
+              win = computeEnd(selectedSlotIdx);
+            }
+          } else if (selectedSlotIdx >= win.e) {
+            const needTop = selectedSlotIdx - (bodyHeight - 3);
+            win = computeEnd(Math.max(1, needTop));
+            while (selectedSlotIdx >= win.e && win.s < slots.length - 1) {
+              win = computeEnd(win.s + 1);
+            }
+          }
+          winStart = win.s;
+          winEnd = win.e;
+        }
+      }
+
+      const showTopHint = slots.length > bodyHeight && bodyHeight >= 2 && winStart > 0;
+      const showBottomHint =
+        slots.length > bodyHeight &&
+        (bodyHeight >= 3 ? winEnd < slots.length : bodyHeight === 2 && !showTopHint && winEnd < slots.length);
+
+      let itemsAbove = 0;
+      if (showTopHint) {
+        for (let k = 0; k < winStart; k++) {
+          if (slots[k].kind === "item") itemsAbove++;
+        }
+        lines.push(this.renderScrollHint(theme, innerWidth, `↑ ${itemsAbove} more`));
+      }
+
+      let digitCounter = 0;
+      for (let k = winStart; k < winEnd; k++) {
+        const slot = slots[k];
+        if (slot.kind === "header") {
+          lines.push(this.renderGroupHeader(theme, innerWidth, slot.group));
+          continue;
+        }
+        const entry = this.filtered[slot.index];
         let digitLabel: string | undefined;
         if (showDigits && !entry.item.disabled) {
           digitCounter++;
@@ -345,19 +428,22 @@ export class DropdownPicker implements Component {
             digitLabel = String(digitCounter);
           }
         }
-
         lines.push(
-          this.renderItemRow(theme, innerWidth, entry, globalIdx === this.selectedIndex, {
+          this.renderItemRow(theme, innerWidth, entry, slot.index === this.selectedIndex, {
             hasAnyActive,
             showDigits,
             digitLabel,
+            maxFilteredLabelW,
           }),
         );
       }
 
-      const below = totalFiltered - end;
-      if (below > 0) {
-        lines.push(this.renderScrollHint(theme, innerWidth, `↓ ${below} more`));
+      if (showBottomHint) {
+        let itemsBelow = 0;
+        for (let k = winEnd; k < slots.length; k++) {
+          if (slots[k].kind === "item") itemsBelow++;
+        }
+        lines.push(this.renderScrollHint(theme, innerWidth, `↓ ${itemsBelow} more`));
       }
     }
 
@@ -665,10 +751,10 @@ export class DropdownPicker implements Component {
   }
 
   private renderGroupHeader(theme: ThemeFns, innerWidth: number, group: string): string {
-    const usable = Math.max(0, innerWidth - 4);
+    const usable = Math.max(0, innerWidth - 2);
     if (usable === 0) return this.wrapBoxRow(theme, innerWidth, "");
     const text = truncateToWidth(group, usable, "…");
-    return this.wrapBoxRow(theme, innerWidth, `   ${theme.muted(theme.bold(text))}`);
+    return this.wrapBoxRow(theme, innerWidth, ` ${theme.muted(theme.bold(text))}`);
   }
 
   private renderItemRow(
@@ -676,7 +762,12 @@ export class DropdownPicker implements Component {
     innerWidth: number,
     entry: IndexedEntry,
     isSelected: boolean,
-    opts: { hasAnyActive: boolean; showDigits: boolean; digitLabel?: string },
+    opts: {
+      hasAnyActive: boolean;
+      showDigits: boolean;
+      digitLabel?: string;
+      maxFilteredLabelW?: number;
+    },
   ): string {
     const padX = innerWidth >= 6 ? 1 : 0;
     const contentWidth = Math.max(0, innerWidth - padX * 2);
@@ -687,7 +778,11 @@ export class DropdownPicker implements Component {
     const leftPad = " ".repeat(padX);
     const rightPad = " ".repeat(padX);
 
-    const cursorPrefix = isSelected ? `${theme.accent("▸")} ` : "  ";
+    const cursorPrefix = entry.item.disabled
+      ? `${theme.dim("×")} `
+      : isSelected
+        ? `${theme.accent("▸")} `
+        : "  ";
     const digitPrefix = opts.showDigits
       ? opts.digitLabel
         ? `${theme.dim(opts.digitLabel)} `
@@ -737,18 +832,33 @@ export class DropdownPicker implements Component {
     let descText = "";
     let leftWidth = 0;
 
-    if (rawLabelW >= leftBudget || !entry.description) {
+    if (!entry.description) {
       labelText = truncateToWidth(entry.label, leftBudget, "…");
       leftWidth = visibleWidth(labelText);
     } else {
-      labelText = entry.label;
-      const labelW = rawLabelW;
-      const descBudget = leftBudget - labelW - 2;
-      if (descBudget >= 4) {
-        descText = truncateToWidth(entry.description, descBudget, "…");
-        leftWidth = labelW + 2 + visibleWidth(descText);
+      const descColCap = Math.floor(avail * 0.4);
+      const maxFilteredLabelW = opts.maxFilteredLabelW ?? rawLabelW;
+      const targetLabelCol = Math.min(maxFilteredLabelW, descColCap);
+      const alignedDescBudget = leftBudget - targetLabelCol - 2;
+      if (targetLabelCol >= 1 && alignedDescBudget >= 4) {
+        const clampedLabel = truncateToWidth(entry.label, targetLabelCol, "…");
+        const clampedW = visibleWidth(clampedLabel);
+        labelText = clampedLabel + " ".repeat(Math.max(0, targetLabelCol - clampedW));
+        descText = truncateToWidth(entry.description, alignedDescBudget, "…");
+        leftWidth = targetLabelCol + 2 + visibleWidth(descText);
+      } else if (rawLabelW >= leftBudget) {
+        labelText = truncateToWidth(entry.label, leftBudget, "…");
+        leftWidth = visibleWidth(labelText);
       } else {
-        leftWidth = labelW;
+        labelText = entry.label;
+        const labelW = rawLabelW;
+        const descBudget = leftBudget - labelW - 2;
+        if (descBudget >= 4) {
+          descText = truncateToWidth(entry.description, descBudget, "…");
+          leftWidth = labelW + 2 + visibleWidth(descText);
+        } else {
+          leftWidth = labelW;
+        }
       }
     }
 

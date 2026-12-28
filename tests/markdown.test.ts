@@ -47,8 +47,9 @@ describe("Markdown: basic block & inline syntax", () => {
     const plain = lines.map(stripTerminalSequences);
     assert.ok(plain.some((l) => l.includes("Title")));
     assert.ok(plain.some((l) => l.includes("Section")));
-    assert.ok(plain.some((l) => l.includes("### Sub")));
-    assert.ok(plain.some((l) => l.includes("###### Deep")));
+    assert.ok(plain.some((l) => l.includes("Sub") && !l.includes("###")));
+    assert.ok(plain.some((l) => l.includes("Deep") && !l.includes("######")));
+    assert.ok(plain.some((l) => /^─+$/.test(l)));
   });
 
   it("renders bold, italic, strikethrough, inline code, and links", () => {

@@ -1,16 +1,18 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgentProfile, PileContext, SkillEntry } from "../types.js";
 import { listThemeNames } from "./theme.js";
 
@@ -67,7 +69,15 @@ export function saveSettings(
   patch: Partial<PileSettings>,
   pileHome = findPileHome(),
 ): string {
-  const targetPath = join(pileHome, "settings.json");
+  const rawTargetPath = join(pileHome, "settings.json");
+  let targetPath = rawTargetPath;
+  try {
+    if (lstatSync(rawTargetPath).isSymbolicLink()) {
+      targetPath = realpathSync(rawTargetPath);
+    }
+  } catch {
+    // Missing file or dangling symlink: fall back to rawTargetPath.
+  }
   let merged: Record<string, unknown> = {};
   if (existsSync(targetPath)) {
     const rawText = readFileSync(targetPath, "utf8").trim();
@@ -99,10 +109,11 @@ export function saveSettings(
     }
   }
 
-  mkdirSync(pileHome, { recursive: true, mode: 0o700 });
+  const targetDir = dirname(targetPath);
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   const tmpPath = join(
-    pileHome,
-    `.settings.json.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    targetDir,
+    `.${basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
   );
   const serialized = `${JSON.stringify(merged, null, 2)}\n`;
   try {

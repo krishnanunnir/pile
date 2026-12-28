@@ -177,7 +177,43 @@ function decodeModifierMask(modsParam: number | undefined): {
   };
 }
 
-function keyNameFromCodepoint(code: number): { name: string; printable: boolean } {
+const KITTY_NUMPAD_MAP: Record<number, { name: string; text?: string }> = {
+  57399: { name: "0", text: "0" },
+  57400: { name: "1", text: "1" },
+  57401: { name: "2", text: "2" },
+  57402: { name: "3", text: "3" },
+  57403: { name: "4", text: "4" },
+  57404: { name: "5", text: "5" },
+  57405: { name: "6", text: "6" },
+  57406: { name: "7", text: "7" },
+  57407: { name: "8", text: "8" },
+  57408: { name: "9", text: "9" },
+  57409: { name: ".", text: "." },
+  57410: { name: "/", text: "/" },
+  57411: { name: "*", text: "*" },
+  57412: { name: "-", text: "-" },
+  57413: { name: "+", text: "+" },
+  57414: { name: "enter" },
+  57415: { name: "=", text: "=" },
+  57416: { name: ",", text: "," },
+  57417: { name: "left" },
+  57418: { name: "right" },
+  57419: { name: "up" },
+  57420: { name: "down" },
+  57421: { name: "pageup" },
+  57422: { name: "pagedown" },
+  57423: { name: "home" },
+  57424: { name: "end" },
+  57425: { name: "insert" },
+  57426: { name: "delete" },
+  57427: { name: "clear" },
+};
+
+function keyNameFromCodepoint(code: number): { name: string; printable: boolean; text?: string } {
+  const kp = KITTY_NUMPAD_MAP[code];
+  if (kp) {
+    return { name: kp.name, printable: kp.text !== undefined, text: kp.text };
+  }
   switch (code) {
     case 9:
       return { name: "tab", printable: false };
@@ -328,8 +364,20 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
     const { mods, event } = parseModsAndEvent(csiUMatch[4]);
     const textParam = csiUMatch[5];
     const flags = decodeModifierMask(mods);
-    const { name, printable } = keyNameFromCodepoint(code);
+    const { name, printable, text: mappedText } = keyNameFromCodepoint(code);
     if (!name) return null;
+
+    if (code === 45 && flags.ctrl && flags.shift && !flags.alt && !flags.super) {
+      return {
+        name: "_",
+        ctrl: true,
+        alt: false,
+        shift: false,
+        super: false,
+        isRelease: event === 3,
+        aliases: ["ctrl+shift+-"],
+      };
+    }
 
     let text: string | undefined;
     if (!flags.ctrl && !flags.alt && !flags.super) {
@@ -353,11 +401,15 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
         }
       }
       if (text === undefined && printable) {
-        const emitCode = flags.shift && shiftedCode ? shiftedCode : code;
-        text =
-          flags.shift && !shiftedCode && emitCode >= 97 && emitCode <= 122
-            ? String.fromCodePoint(emitCode - 32)
-            : String.fromCodePoint(emitCode);
+        if (mappedText !== undefined) {
+          text = mappedText;
+        } else {
+          const emitCode = flags.shift && shiftedCode ? shiftedCode : code;
+          text =
+            flags.shift && !shiftedCode && emitCode >= 97 && emitCode <= 122
+              ? String.fromCodePoint(emitCode - 32)
+              : String.fromCodePoint(emitCode);
+        }
       }
     }
 
@@ -378,13 +430,25 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
     const mods = Number(modOtherMatch[1]);
     const code = Number(modOtherMatch[2]);
     const flags = decodeModifierMask(mods);
-    const { name, printable } = keyNameFromCodepoint(code);
+    const { name, printable, text: mappedText } = keyNameFromCodepoint(code);
     if (!name) return null;
+    if (code === 45 && flags.ctrl && flags.shift && !flags.alt && !flags.super) {
+      return {
+        name: "_",
+        ctrl: true,
+        alt: false,
+        shift: false,
+        super: false,
+        aliases: ["ctrl+shift+-"],
+      };
+    }
     const text =
       printable && !flags.ctrl && !flags.alt && !flags.super
-        ? flags.shift && code >= 97 && code <= 122
-          ? String.fromCodePoint(code - 32)
-          : String.fromCodePoint(code)
+        ? mappedText !== undefined
+          ? mappedText
+          : flags.shift && code >= 97 && code <= 122
+            ? String.fromCodePoint(code - 32)
+            : String.fromCodePoint(code)
         : undefined;
     return {
       name,

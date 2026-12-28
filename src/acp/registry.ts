@@ -248,27 +248,40 @@ function hasPathSeparator(command: string): boolean {
 }
 
 function quoteCmdArg(arg: string): string {
-  // Double quotes + escape cmd.exe metacharacters inside a `/d /s /c "..."` string.
-  const escaped = arg
-    .replace(/([()%!^"<>&|])/g, "^$1");
-  return /\s|^$/.test(arg) ? `"${escaped}"` : escaped;
+  if (/[\r\n\0%]/.test(arg)) {
+    throw new Error(
+      `Refusing to pass unsafe character (CR/LF/NUL/%) to Windows cmd.exe shim: ${JSON.stringify(arg)}`,
+    );
+  }
+  if (arg.length === 0) return '""';
+  // Only quote when needed. Inside double quotes cmd.exe treats ()&|<>^ literally,
+  // so do NOT caret-escape inside quotes (which corrupts paths like "Program Files (x86)").
+  if (!/[\s()"^&|<>!]/.test(arg)) {
+    return arg;
+  }
+  const inner = arg
+    .replace(/(\\*)"/g, '$1$1""')
+    .replace(/(\\+)$/, "$1$1");
+  return `"${inner}"`;
 }
 
 /**
  * Resolve a spawn invocation safely without `shell: true`.
- * On Windows, `.cmd`/`.bat` shims are invoked through `cmd.exe /d /s /c`.
+ * On Windows, `.cmd`/`.bat` shims are invoked through `cmd.exe /d /s /c`
+ * with `windowsVerbatimArguments: true`.
  */
 export function resolveSpawnCommand(
   command: string,
   args: string[],
   platform: NodeJS.Platform = process.platform,
-): { command: string; args: string[]; shell: false } {
+): { command: string; args: string[]; shell: false; windowsVerbatimArguments?: boolean } {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
     const cmdLine = [quoteCmdArg(command), ...args.map(quoteCmdArg)].join(" ");
     return {
       command: process.env.ComSpec || "cmd.exe",
       args: ["/d", "/s", "/c", `"${cmdLine}"`],
       shell: false,
+      windowsVerbatimArguments: true,
     };
   }
   return { command, args: [...args], shell: false };
@@ -635,17 +648,17 @@ function resolveRegistryAgent(
   if (effectiveNpx) {
     command = "npx";
     args = ["-y", effectiveNpx.package, ...(effectiveNpx.args ?? [])];
-    launchHint = `unavailable: requires npx on PATH (${effectiveNpx.package})`;
+    launchHint = `requires npx on PATH (${effectiveNpx.package})`;
   } else if (uvxSpec) {
     command = "uvx";
     args = [uvxSpec.package, ...(uvxSpec.args ?? [])];
-    launchHint = `unavailable: requires uvx on PATH (${uvxSpec.package})`;
+    launchHint = `requires uvx on PATH (${uvxSpec.package})`;
   } else if (binSpec?.cmd) {
     command = path.basename(binSpec.cmd.replace(/^\.\//, ""));
     args = binSpec.args ? [...binSpec.args] : [];
-    launchHint = `unavailable: ${command} not found on PATH`;
+    launchHint = `${command} not found on PATH`;
   } else {
-    launchHint = "unavailable: no supported binary or runner found";
+    launchHint = "no supported binary or runner found";
   }
 
   const refUrl =
@@ -692,7 +705,7 @@ function resolveCustomAgent(
   const command = resolvedPath ?? expanded;
   const launchHint = available
     ? `custom: ${command}${args.length ? ` ${args.join(" ")}` : ""}`
-    : `unavailable: custom command not found (${custom.command})`;
+    : `custom command not found (${custom.command})`;
 
   const env =
     existing?.env || custom.env

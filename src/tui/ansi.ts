@@ -24,8 +24,8 @@ const CONTROL_EXCEPT_TAB_NL_PATTERN = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const ANSI_TOKEN_RE =
   /(\x1b\]8;[^;\x07\x1b\x9c\n]*;[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c|(?=\n)|$)|\x9d8;[^;\x07\x1b\x9c\n]*;[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c|(?=\n)|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|(?:\x1b\]|\x9d)[^\n]*?(?:\x07|\x1b\\|\x9c|(?=\n)|$)|(?:\x1b[P_^X]|[\x90\x9f\x9e\x98])[^\n]*?(?:\x1b\\|\x9c|(?=\n)|$)|\x1b[@-Z\\-_])/g;
 
-// Bidi embedding/override/isolate formatting characters (Trojan Source / spoofing).
-const BIDI_OVERRIDE_PATTERN = /[\u202a-\u202e\u2066-\u2069]/g;
+// Bidi formatting/embedding/override/isolate characters (Trojan Source / spoofing).
+const BIDI_OVERRIDE_PATTERN = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]*$/;
 const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
@@ -121,11 +121,14 @@ function isEastAsianWide(cp: number): boolean {
     (cp >= 0xffe0 && cp <= 0xffe6) || // Fullwidth currency/signs
     (cp >= 0x16fe0 && cp <= 0x16fe4) ||
     (cp >= 0x16ff0 && cp <= 0x16ff1) ||
+    (cp >= 0x17000 && cp <= 0x187f7) || // Tangut
+    (cp >= 0x18800 && cp <= 0x18aff) || // Tangut Components
     (cp >= 0x1b000 && cp <= 0x1b122) ||
     cp === 0x1b132 ||
     (cp >= 0x1b150 && cp <= 0x1b152) ||
     cp === 0x1b155 ||
     (cp >= 0x1b164 && cp <= 0x1b167) ||
+    (cp >= 0x1b170 && cp <= 0x1b2ff) || // Nüshu
     (cp >= 0x1f200 && cp <= 0x1f251) ||
     (cp >= 0x20000 && cp <= 0x2fffd) || // CJK Unified Ext B–F
     (cp >= 0x30000 && cp <= 0x3fffd) // CJK Unified Ext G–I

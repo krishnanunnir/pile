@@ -625,14 +625,15 @@ export function renderToolLine(
       : undefined;
   const rightSuffix = elapsedText ? `${sep}${theme.dim(elapsedText)}` : "";
   const leftReserved = visibleWidth(prefix) + visibleWidth(sep) + visibleWidth(rightSuffix);
-  const targetWidth = Math.max(0, (expanded ? width : alignWidth) - leftReserved);
+  const headerWidth = expanded ? width : alignWidth;
+  const targetWidth = Math.max(0, headerWidth - leftReserved);
 
   let headerLine: string;
   if (targetWidth >= 4 && target.length > 0) {
     const fittedTarget = truncateTargetToWidth(target, targetWidth);
     const leftPart = `${prefix}${sep}${theme.muted(fittedTarget)}`;
     if (elapsedText) {
-      const gap = alignWidth - visibleWidth(leftPart) - visibleWidth(elapsedText);
+      const gap = headerWidth - visibleWidth(leftPart) - visibleWidth(elapsedText);
       headerLine =
         gap >= 2
           ? `${leftPart}${" ".repeat(gap)}${theme.dim(elapsedText)}`
@@ -714,7 +715,7 @@ export function renderToolLine(
         const nonEmpty = textLines.filter((l) => l.trim().length > 0);
         const tail = nonEmpty.slice(-5);
         if (nonEmpty.length > 5) {
-          lines.push(clampLine(theme.dim(`  … ${nonEmpty.length - 5} earlier lines`), width));
+          lines.push(clampLine(theme.dim(`  … ${nonEmpty.length - 5} earlier lines (Ctrl+O)`), width));
         }
         for (const l of tail) lines.push(clampLine(styleLine(`  ${l.replace(/\t/g, "  ")}`), width));
       } else if (isFailed && expanded) {
@@ -724,11 +725,23 @@ export function renderToolLine(
           lines.push(clampLine(theme.dim(`  … ${textLines.length - limit} earlier lines`), width));
         }
         const tail = textLines.slice(-limit);
-        for (const l of tail) lines.push(clampLine(styleLine(`  ${l.replace(/\t/g, "  ")}`), width));
+        const detailWidth = Math.max(1, width - 2);
+        for (const l of tail) {
+          const wrapped = wrapTextWithAnsi(styleLine(l.replace(/\t/g, "  ")), detailWidth);
+          for (const wl of wrapped) {
+            lines.push(clampLine(`  ${wl}`, width));
+          }
+        }
       } else {
         const limit = 24;
         const shown = textLines.slice(0, limit);
-        for (const l of shown) lines.push(clampLine(styleLine(`  ${l.replace(/\t/g, "  ")}`), width));
+        const detailWidth = Math.max(1, width - 2);
+        for (const l of shown) {
+          const wrapped = wrapTextWithAnsi(styleLine(l.replace(/\t/g, "  ")), detailWidth);
+          for (const wl of wrapped) {
+            lines.push(clampLine(`  ${wl}`, width));
+          }
+        }
         if (textLines.length > limit) {
           lines.push(clampLine(theme.dim(`  … +${textLines.length - limit} more lines`), width));
         }
@@ -861,10 +874,20 @@ export function renderPermissionPrompt(
     }
   }
 
+  const hasAllowOnce = req.options.some((o) => o.kind === "allow_once");
+  const hasAllowAlways = req.options.some((o) => o.kind === "allow_always");
+  const hasReject = req.options.some(
+    (o) => o.kind === "reject_once" || o.kind === "reject_always",
+  );
+  const actionParts: string[] = [];
+  if (hasAllowOnce) actionParts.push("y allow");
+  if (hasAllowAlways) actionParts.push("a always");
+  if (hasReject) actionParts.push("n deny");
+
   const hintCandidates = [
-    "↑/↓ · Enter confirm · y allow · a always · n deny · Esc cancel",
-    "y allow · a always · n deny · Esc cancel",
-    "y allow · n deny · Esc",
+    ["↑/↓", "Enter confirm", ...actionParts, "Esc cancel"].join(" · "),
+    [...actionParts, "Esc cancel"].join(" · "),
+    [...actionParts.filter((p) => p !== "a always"), "Esc"].join(" · "),
   ];
   const hintText =
     hintCandidates.find((h) => visibleWidth(h) <= innerWidth) ??

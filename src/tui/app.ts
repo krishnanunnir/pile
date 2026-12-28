@@ -39,6 +39,7 @@ import { formatBoardLines, listSwarms, openSwarmBoard } from "../swarm/board.js"
 import {
   SwarmManager,
   renderSwarmBar,
+  splitEscapedPipes,
   type SwarmRunOptions,
   type SwarmTaskResult,
   type SwarmTaskSpec,
@@ -138,29 +139,6 @@ function stripUnsafeKeepingTabs(text: string): string {
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
 }
 
-function splitEscapedPipes(input: string): string[] {
-  const parts: string[] = [];
-  let current = "";
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === "\\" && i + 1 < input.length && input[i + 1] === "|") {
-      current += "|";
-      i++;
-      continue;
-    }
-    if (ch === "|") {
-      const trimmed = current.trim();
-      if (trimmed) parts.push(trimmed);
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  const tail = current.trim();
-  if (tail) parts.push(tail);
-  return parts;
-}
-
 function shortenDisplayPath(p: string): string {
   const clean = sanitizeTerminalText(p, { multiline: false });
   const home = os.homedir();
@@ -187,11 +165,14 @@ function makeMarkdownTheme(getTheme: () => ThemeFns): MarkdownTheme {
     heading: (s) => getTheme().bold(getTheme().accent(s)),
     link: (s) => getTheme().accent(s),
     linkUrl: (s) => getTheme().dim(s),
-    code: (s) => getTheme().accent(s),
+    code: (s) => {
+      const t = getTheme();
+      return t.codeBg ? t.codeBg(s) : t.accent(s);
+    },
     codeBlock: (s) => getTheme().text(s),
     codeBlockBorder: (s) => getTheme().border(s),
     quote: (s) => getTheme().muted(s),
-    quoteBorder: (s) => getTheme().border(s),
+    quoteBorder: (s) => getTheme().dim(s),
     hr: (s) => getTheme().dim(s),
     listBullet: (s) => getTheme().accent(s),
     bold: (s) => getTheme().bold(s),
@@ -464,7 +445,7 @@ class ToolCallComponent implements Component {
 
 class ThoughtComponent implements Component {
   text = "";
-  private readonly startedAt = Date.now();
+  private startedAt?: number;
   private finishedAt?: number;
   private finished = false;
   private getTheme: () => ThemeFns;
@@ -476,6 +457,9 @@ class ThoughtComponent implements Component {
   }
 
   append(chunk: string): void {
+    if (this.startedAt === undefined && chunk.trim().length > 0) {
+      this.startedAt = Date.now();
+    }
     this.text += chunk;
   }
 
@@ -491,7 +475,8 @@ class ThoughtComponent implements Component {
   render(width: number): string[] {
     if (width <= 0 || !this.text.trim()) return [];
     const theme = this.getTheme();
-    const elapsedMs = Math.max(0, (this.finishedAt ?? Date.now()) - this.startedAt);
+    const start = this.startedAt ?? Date.now();
+    const elapsedMs = Math.max(0, (this.finishedAt ?? Date.now()) - start);
     const elapsed = formatDuration(elapsedMs);
     const elapsedSuffix = elapsedMs >= 100 ? ` · ${elapsed}` : "";
     if (!this.isExpanded()) {
@@ -503,9 +488,11 @@ class ThoughtComponent implements Component {
     const header = this.finished
       ? theme.dim(`◇ Thought${elapsedSuffix}`)
       : theme.dim(`◌ Thinking… ${elapsed}`);
+    const body = this.text.replace(/^\n+|\s+$/g, "");
     const proseWidth = Math.min(width, MAX_PROSE_WIDTH);
-    const wrapped = wrapTextWithAnsi(theme.dim(this.text.trim()), Math.max(1, proseWidth - 2)).map(
-      (l) => `  ${l}`,
+    const rail = theme.dim("│ ");
+    const wrapped = wrapTextWithAnsi(theme.dim(body), Math.max(1, proseWidth - 2)).map(
+      (l) => `${rail}${l}`,
     );
     return fitLines([header, ...wrapped], width);
   }
@@ -745,7 +732,7 @@ export class PileApp {
       this.tui,
       () => makeEditorTheme(() => this.theme),
       {
-        paddingX: 1,
+        paddingX: 2,
         autocompleteMaxVisible: 6,
       },
     );
@@ -764,9 +751,7 @@ export class PileApp {
     this.tui.addChild(this.emptyHint);
     this.tui.addChild(this.transcript);
     this.tui.addChild(this.statusContainer);
-    this.tui.addChild(
-      new PlainLinesComponent(() => (this.transcriptEmpty ? [] : [""])),
-    );
+    this.tui.addChild(new PlainLinesComponent(() => [""]));
     this.tui.addChild(this.permissionContainer);
     this.tui.addChild(this.swarmContainer);
     this.tui.addChild(this.editor);
@@ -941,15 +926,27 @@ export class PileApp {
       summary = truncateToWidth(summary, width, "…");
     }
 
-    const rule = this.theme.border("─".repeat(Math.max(0, width)));
-    return [summary, rule];
+    return [summary, ""];
   }
 
   private appendNotice(text: string, style: "dim" | "warning" | "error" | "success" = "dim"): void {
     const safe = sanitizeTerminalText(text, { multiline: true });
     if (!safe) return;
     this.conversationLog.push({ role: "note", text: safe });
-    const styled = () => this.theme[style](safe);
+    const marker =
+      style === "error"
+        ? "✗ "
+        : style === "warning"
+          ? "! "
+          : style === "success"
+            ? "✓ "
+            : "· ";
+    const styled = () => {
+      const lines = safe.split("\n");
+      return lines
+        .map((line, i) => this.theme[style](`${i === 0 ? marker : "  "}${line}`))
+        .join("\n");
+    };
     this.addTranscriptChild(new PlainLinesComponent((width) => wrapLines(styled(), width)));
     this.tui.requestRender();
   }
@@ -961,13 +958,23 @@ export class PileApp {
     const needsLeadBlank = !this.transcriptEmpty;
     this.addTranscriptChild(
       new PlainLinesComponent((width) => {
-        const prefix = this.theme.accent("❯ ");
-        const proseWidth = Math.min(width, MAX_PROSE_WIDTH);
-        const wrapped = wrapTextWithAnsi(safe, Math.max(1, proseWidth - 2));
-        const body = wrapped.map((line, i) =>
-          i === 0 ? `${prefix}${this.theme.bold(line)}` : `  ${this.theme.bold(line)}`,
-        );
-        return needsLeadBlank ? ["", ...body] : body;
+        const bubbleWidth = Math.max(1, Math.min(width, MAX_PROSE_WIDTH));
+        const hasBg = Boolean(this.theme.userBg && this.theme.userBg(" ") !== " ");
+        const contentWidth = Math.max(1, bubbleWidth - (hasBg ? 4 : 2));
+        const wrapped = wrapTextWithAnsi(safe, contentWidth);
+        const body = wrapped.map((line, i) => {
+          if (hasBg && this.theme.userBg) {
+            const lead = i === 0 ? this.theme.accent(" ❯ ") : "   ";
+            const rawLen = 3 + visibleWidth(line);
+            const padRight = Math.max(1, bubbleWidth - rawLen);
+            return this.theme.userBg(`${lead}${this.theme.bold(line)}${" ".repeat(padRight)}`);
+          }
+          const prefix = i === 0 ? this.theme.accent("❯ ") : "  ";
+          return `${prefix}${this.theme.bold(line)}`;
+        });
+        const out = needsLeadBlank ? ["", ...body] : [...body];
+        if (hasBg) out.push("");
+        return out;
       }),
     );
     this.tui.requestRender();
@@ -1111,6 +1118,15 @@ export class PileApp {
       }
     }
     this.tui.requestRender();
+    if (
+      !this.stopped &&
+      !this.connecting &&
+      !this.session.busy &&
+      this.hasClient() &&
+      this.queuedPrompts.length > 0
+    ) {
+      void this.flushQueuedPrompts(this.connectGeneration);
+    }
   }
 
   private setBusy(busy: boolean, message?: string): void {
@@ -1699,8 +1715,8 @@ export class PileApp {
       return { consume: true };
     }
 
-    // 6b. Alt+S opens the live swarm message board.
-    if (matchesKey(data, Key.alt("s"))) {
+    // 6b. Alt+S opens the live swarm message board (also Alt+Shift+S for Caps Lock in legacy terminals).
+    if (matchesKey(data, Key.alt("s")) || matchesKey(data, "alt+shift+s")) {
       this.openBoardView("");
       return { consume: true };
     }
@@ -1891,6 +1907,14 @@ export class PileApp {
       return;
     }
 
+    if (!this.connecting && this.hasClient() && this.queuedPrompts.length > 0) {
+      const resources = this.resolveAttachedResources(text);
+      const attached = resources.length > 0 ? resources : undefined;
+      this.queuedPrompts.push({ text, resources: attached, echoed: false });
+      await this.flushQueuedPrompts(this.connectGeneration);
+      return;
+    }
+
     this.currentTurnAssistantText = "";
     this.appendUserMessage(text);
     this.endCurrentAssistantBlocks();
@@ -1918,7 +1942,14 @@ export class PileApp {
     const mySessionId = this.session.sessionId;
     const startedAt = Date.now();
     let wireText = text;
-    if (this.promptPrefixPending && this.systemPromptAppend) {
+    const parsedSlash = parseSlashCommand(text);
+    const isAgentSlashCommand = Boolean(
+      parsedSlash &&
+        this.session.availableCommands.some(
+          (c) => c.name.replace(/^\/+/, "").toLowerCase() === parsedSlash.name,
+        ),
+    );
+    if (this.promptPrefixPending && this.systemPromptAppend && !isAgentSlashCommand) {
       wireText = `${this.systemPromptAppend}\n\n---\n\n${text}`;
       this.promptPrefixPending = false;
     }
@@ -1957,13 +1988,22 @@ export class PileApp {
           this.appendNotice(`done in ${formatDuration(elapsed)}`, "dim");
         }
         void this.fileIndex.refresh().catch(() => {});
-        if (
-          promptSucceeded &&
-          stopReason !== "cancelled" &&
-          stopReason !== "error" &&
-          this.queuedPrompts.length > 0
-        ) {
-          void this.flushQueuedPrompts(this.connectGeneration);
+        if (this.queuedPrompts.length > 0) {
+          if (stopReason === "cancelled") {
+            const dropped = this.queuedPrompts.length;
+            this.queuedPrompts = [];
+            this.appendNotice(
+              `cleared ${dropped} queued prompt${dropped === 1 ? "" : "s"} after cancel`,
+              "dim",
+            );
+          } else if (promptSucceeded && stopReason !== "error") {
+            void this.flushQueuedPrompts(this.connectGeneration);
+          } else {
+            this.appendNotice(
+              `${this.queuedPrompts.length} queued prompt${this.queuedPrompts.length === 1 ? "" : "s"} paused after error`,
+              "dim",
+            );
+          }
         }
       }
     }
@@ -2054,10 +2094,10 @@ export class PileApp {
     if (!this.beginPendingOp(`switching to ${target.name}…`)) return;
     this.appendNotice(`switching to ${target.name}…`, "dim");
     try {
+      const next = await this.onSwitchAgent(target);
       const prevClient = this.client;
       const prevSessionId = this.session.sessionId;
       const wasBusy = this.session.busy;
-      const next = await this.onSwitchAgent(target);
 
       this.connectGeneration++;
       this.stopConnectTimer();
@@ -2074,7 +2114,7 @@ export class PileApp {
         );
       }
       this.turnToken++;
-      if (prevClient) {
+      if (prevClient && prevClient !== next.client) {
         if (wasBusy) {
           await prevClient.cancel(prevSessionId).catch(() => {});
         }
@@ -2695,11 +2735,13 @@ export class PileApp {
         label: "Inspect worktree diff",
         description: task.branch ?? task.worktreePath,
       });
-      items.push({
-        id: "wt-remove",
-        label: "Remove worktree",
-        description: "Refuses if uncommitted changes exist",
-      });
+      if (!isActive) {
+        items.push({
+          id: "wt-remove",
+          label: "Remove worktree",
+          description: "Refuses if uncommitted changes exist",
+        });
+      }
     }
     items.push({ id: "insert", label: "Insert result into editor", description: "Paste output into composer" });
     if (isActive) {
@@ -2727,7 +2769,7 @@ export class PileApp {
           const style = task.status === "failed" ? "error" : task.error ? "warning" : "dim";
           this.appendNotice(`${header}\n${body}`, style);
         } else if (action.id === "msg") {
-          this.editor.setText(`/msg ${handle} `);
+          this.editor.setText(`/msg ${task.id} `);
           this.tui.requestRender();
         } else if (action.id === "board") {
           this.openBoardView(task.swarmId ?? "");
@@ -2757,11 +2799,21 @@ export class PileApp {
     if (!task.worktreePath) return;
     try {
       const status = await getWorktreeStatus(task.worktreePath);
+      const stateText = !status.exists
+        ? this.theme.warning("missing")
+        : status.dirty
+          ? this.theme.warning(sanitizeTerminalText(status.summary, { multiline: false }))
+          : this.theme.success("clean");
       const bodyParts = [
         `${this.theme.dim("path")}    ${sanitizeTerminalText(status.path, { multiline: false })}`,
         `${this.theme.dim("branch")}  ${sanitizeTerminalText(status.branch ?? task.branch ?? "(detached)", { multiline: false })}`,
-        `${this.theme.dim("state")}   ${status.dirty ? this.theme.warning(sanitizeTerminalText(status.summary, { multiline: false })) : this.theme.success("clean")}`,
+        `${this.theme.dim("state")}   ${stateText}`,
       ];
+      if (status.changedFiles.length > 0) {
+        bodyParts.push(
+          `${this.theme.dim("files")}   ${sanitizeTerminalText(status.changedFiles.slice(0, 8).join(", "), { multiline: false })}${status.changedFiles.length > 8 ? ` (+${status.changedFiles.length - 8} more)` : ""}`,
+        );
+      }
       if (status.diffStat) {
         bodyParts.push("", this.theme.muted(sanitizeTerminalText(status.diffStat, { multiline: true })));
       }
@@ -2773,7 +2825,7 @@ export class PileApp {
         new PlainLinesComponent((width) =>
           renderBoxCard(
             `Worktree · @${task.name ?? task.id}`,
-            status.dirty ? "dirty" : "clean",
+            !status.exists ? "missing" : status.dirty ? "dirty" : "clean",
             lines,
             this.theme,
             width,
@@ -2791,6 +2843,13 @@ export class PileApp {
 
   private async removeWorkerWorktree(task: SwarmTaskResult): Promise<void> {
     if (!task.worktreePath) return;
+    if (task.status === "running" || task.status === "pending" || task.status === "waiting") {
+      this.appendNotice(
+        `cannot remove worktree for @${task.name ?? task.id} while worker is ${task.status}`,
+        "warning",
+      );
+      return;
+    }
     try {
       const repoRoot = task.repoRoot ?? (await getRepoRoot(this.session.cwd)) ?? this.session.cwd;
       const result = await removeWorktree({
@@ -2802,6 +2861,7 @@ export class PileApp {
         this.appendNotice(`kept worktree for @${task.name ?? task.id}: ${result.reason}`, "warning");
         return;
       }
+      this.swarm.clearWorktreePath(task.id);
       this.appendNotice(
         `removed worktree for @${task.name ?? task.id}${result.branchDeleted ? " and branch" : ""}`,
         "success",
@@ -2938,18 +2998,18 @@ export class PileApp {
       items: quick,
       onSelect: (item) => {
         const draft = this.editor.getText().trim();
-        if (item.id === "swarm") {
-          this.editor.setText(draft ? `/swarm ${draft}` : "/swarm ");
-          this.tui.requestRender();
+        if (item.id === "compact" || item.id === "fork") {
+          void this.handleSubmit(`/${item.id}`);
           return;
         }
-        if (item.id === "subagent") {
-          this.editor.setText(draft ? `/subagent ${draft}` : "/subagent ");
-          this.tui.requestRender();
-          return;
-        }
-        if (item.id === "rename") {
-          this.editor.setText(draft ? `/rename ${draft}` : "/rename ");
+        if (
+          item.id === "swarm" ||
+          item.id === "subagent" ||
+          item.id === "rename" ||
+          item.id === "msg" ||
+          item.id === "kill"
+        ) {
+          this.editor.setText(draft ? `/${item.id} ${draft}` : `/${item.id} `);
           this.tui.requestRender();
           return;
         }
@@ -3149,7 +3209,7 @@ export class PileApp {
       }
     }
     if (!targetAgent) {
-      this.appendNotice(`unknown subagent: ${targetToken}`, "error");
+      this.appendNotice(`unknown subagent "${targetToken}" — run pile --list-agents to see available agents`, "error");
       return;
     }
     if (!targetAgent.available) {
@@ -3258,7 +3318,7 @@ export class PileApp {
 
       const resolved = this.resolveAgentForSwarm(agentId);
       if (!resolved) {
-        this.appendNotice(`swarm: unknown agent "${agentId}"`, "error");
+        this.appendNotice(`swarm: unknown agent "${agentId}" — run pile --list-agents to see available agents`, "error");
         return;
       }
       if (!resolved.available) {
@@ -3494,7 +3554,7 @@ export class PileApp {
         }
         const target = findAgent(args, this.availableAgents);
         if (!target) {
-          this.appendNotice(`unknown agent: ${args}`, "error");
+          this.appendNotice(`unknown agent "${args}" — run pile --list-agents to see available agents`, "error");
           return true;
         }
         await this.switchToAgent(target);

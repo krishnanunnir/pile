@@ -1349,13 +1349,11 @@ describe("CodexAppServerClient", () => {
       const reloaded = await client.loadSession({ sessionId: "t-mix", cwd });
       unsub();
       assert.equal(reloaded.tools.size, 0);
-      assert.deepEqual(reloaded.plan, [
-        { content: "Replayed plan", priority: "medium", status: "pending" },
-      ]);
+      assert.deepEqual(reloaded.plan, []);
       assert.equal(reloaded.usage, undefined);
       assert.ok(replayEvents.some((e) => e.type === "user_chunk" && e.text.includes("@app.ts")));
       assert.ok(replayEvents.some((e) => e.type === "agent_chunk" && e.text === "Replayed plan"));
-      assert.ok(replayEvents.some((e) => e.type === "plan" && e.sessionId === "t-mix"));
+      assert.ok(!replayEvents.some((e) => e.type === "plan" && e.sessionId === "t-mix"));
     } finally {
       await client.close();
     }
@@ -1661,11 +1659,12 @@ describe("CodexAppServerClient", () => {
       assert.equal(retryNotice.severity, "warning");
       assert.equal(retryNotice.description, "HTTP 429\nRetrying…");
 
-      // loadSession replays stored plan items into session.plan + plan event
-      const resumed = await client.loadSession({ sessionId: "thr-plan-replay", cwd });
-      assert.equal(resumed.plan.length, 1);
-      assert.equal(resumed.plan[0].content, "1. Write tests\n2. Ship");
-      assert.ok(events.some((e) => e.type === "plan" && e.sessionId === "thr-plan-replay"));
+      // loadSession replays stored plan items as agent_chunk without inventing pending plan entries
+      await client.loadSession({ sessionId: "thr-plan-replay", cwd });
+      assert.ok(
+        events.some((e) => e.type === "agent_chunk" && e.sessionId === "thr-plan-replay" && e.text === "1. Write tests\n2. Ship"),
+      );
+      assert.ok(!events.some((e) => e.type === "plan" && e.sessionId === "thr-plan-replay"));
 
       // thread/list hits 500 cap and emits truncation notice
       const list = await client.listSessions(cwd);

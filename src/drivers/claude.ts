@@ -34,6 +34,21 @@ const STDERR_DRAIN_TIMEOUT_MS = 150;
 const INIT_TIMEOUT_MS = 30_000;
 const CONTROL_TIMEOUT_MS = 15_000;
 const MAX_AVAILABLE_COMMANDS = 50;
+const MAX_DIFF_TEXT_BYTES = 64 * 1024;
+const DIFF_TRUNCATION_NOTICE = "\n…[truncated at 64 KiB]";
+const DIFF_TRUNCATION_NOTICE_BYTES = Buffer.byteLength(DIFF_TRUNCATION_NOTICE, "utf8");
+
+function capDiffText(text: string): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= MAX_DIFF_TEXT_BYTES) {
+    return text;
+  }
+  let end = Math.max(0, MAX_DIFF_TEXT_BYTES - DIFF_TRUNCATION_NOTICE_BYTES);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf8") + DIFF_TRUNCATION_NOTICE;
+}
 
 const DEFAULT_BASE_ARGS = [
   "-p",
@@ -248,8 +263,8 @@ function buildEditDiffContent(name: string, input: unknown): ToolCallContent[] {
       {
         type: "diff",
         path: filePath,
-        oldText: input.old_string,
-        newText: input.new_string,
+        oldText: capDiffText(input.old_string),
+        newText: capDiffText(input.new_string),
       },
     ];
   }
@@ -259,7 +274,7 @@ function buildEditDiffContent(name: string, input: unknown): ToolCallContent[] {
         type: "diff",
         path: filePath,
         oldText: null,
-        newText: input.content,
+        newText: capDiffText(input.content),
       },
     ];
   }
@@ -1000,7 +1015,9 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
           if (this.child === child) {
             this.child = null;
           }
-          this.emitEvent({ type: "exit", code, signal });
+          if (initSettled) {
+            this.emitEvent({ type: "exit", code, signal });
+          }
         });
 
         if (spawnError) {
@@ -1312,13 +1329,11 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     if (!this.child) {
       throw new Error("ClaudeStreamClient is not started; call start() first");
     }
-    if (this.pendingPrompt && this.pendingPrompt.sessionId !== sessionId) {
-      // Do not interrupt an unrelated session's active prompt.
+    if (!this.pendingPrompt || this.pendingPrompt.sessionId !== sessionId) {
+      // Do not send a stale interrupt when no prompt is active or for an unrelated session.
       return;
     }
-    if (this.pendingPrompt) {
-      this.pendingPrompt.interrupted = true;
-    }
+    this.pendingPrompt.interrupted = true;
     this.cancelAllPermissions();
     await this.sendControlRequest({ subtype: "interrupt" }, CONTROL_TIMEOUT_MS);
   }
@@ -1958,8 +1973,9 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
 
     const subtype = typeof msg.subtype === "string" ? msg.subtype : "";
     if (
-      msg.is_error === true ||
-      (subtype.startsWith("error_") && subtype !== "error_interrupted")
+      !this.pendingPrompt?.interrupted &&
+      (msg.is_error === true ||
+        (subtype.startsWith("error_") && subtype !== "error_interrupted"))
     ) {
       const errorText =
         typeof msg.result === "string" && msg.result.length > 0

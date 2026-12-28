@@ -441,18 +441,18 @@ describe("DropdownPicker", () => {
 
     let plain = stripTerminalSequences(picker.render(80).join("\n"));
     assert.ok(!/↑ \d+ more/.test(plain));
-    assert.ok(plain.includes("↓ 8 more"));
+    assert.ok(plain.includes("↓ 9 more"));
 
     picker.handleInput("\x1b[6~"); // PageDown -> index 4
     assert.equal(picker.getSelected()?.id, "m-4");
     plain = stripTerminalSequences(picker.render(80).join("\n"));
-    assert.ok(plain.includes("↑ 1 more"));
+    assert.ok(plain.includes("↑ 3 more"));
     assert.ok(plain.includes("↓ 7 more"));
 
     picker.handleInput("\x1b[F"); // End -> index 11
     assert.equal(picker.getSelected()?.id, "m-11");
     plain = stripTerminalSequences(picker.render(80).join("\n"));
-    assert.ok(plain.includes("↑ 8 more"));
+    assert.ok(plain.includes("↑ 9 more"));
     assert.ok(!/↓ \d+ more/.test(plain));
 
     picker.handleInput("\x1b[5~"); // PageUp -> index 7

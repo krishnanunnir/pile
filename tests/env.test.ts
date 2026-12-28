@@ -133,7 +133,7 @@ describe("theme", () => {
       // #5f0000 (95, 0, 0) -> (1, 0, 0) -> 16 + 36 = 52
       // #870000 (135, 0, 0) -> (2, 0, 0) -> 16 + 72 = 88
       // #af5f00 (175, 95, 0) -> (3, 1, 0) -> 16 + 108 + 6 = 130
-      // #300000 (48, 0, 0) -> (1, 0, 0) -> 52 (old linear math gave 1)
+      // #300000 (48, 0, 0) -> grey ramp 233 (18, 18, 18, dist²=1548) beats cube 52 (95, 0, 0, dist²=2209)
       writeFileSync(
         join(pileHome, "themes", "cube.json"),
         JSON.stringify({
@@ -150,7 +150,7 @@ describe("theme", () => {
       assert.equal(theme.accent("hi"), "\x1b[38;5;52mhi\x1b[39m");
       assert.equal(theme.warning("hi"), "\x1b[38;5;88mhi\x1b[39m");
       assert.equal(theme.error("hi"), "\x1b[38;5;130mhi\x1b[39m");
-      assert.equal(theme.success("hi"), "\x1b[38;5;52mhi\x1b[39m");
+      assert.equal(theme.success("hi"), "\x1b[38;5;233mhi\x1b[39m");
     });
   });
 
@@ -158,21 +158,26 @@ describe("theme", () => {
     withEnv({ NO_COLOR: undefined, COLORTERM: "truecolor", TERM: "xterm-256color" }, () => {
       const minimal = loadTheme("minimal");
       assert.equal(minimal.text("hello"), "hello");
-      assert.equal(minimal.palette.dim, "#8c8c8c");
+      assert.equal(minimal.palette.dim, "#949494");
+      assert.ok(minimal.userBg && minimal.userBg("hi").includes("\x1b[48;2;"));
+      assert.ok(minimal.codeBg && minimal.codeBg("x").includes("\x1b[48;2;"));
+      // Nested color resets reopen outer color.
+      const nested = minimal.accent(`a ${minimal.error("b")} c`);
+      assert.ok(nested.includes("\x1b[38;2;122;162;247m c\x1b[39m"));
 
       const tn = loadTheme("tokyonight");
-      assert.equal(tn.palette.dim, "#7882a8");
+      assert.equal(tn.palette.dim, "#9e9e9e");
       assert.match(tn.text("hello"), /^\x1b\[38;2;/);
 
       const day = loadTheme("tokyonight-day");
-      assert.equal(day.palette.dim, "#5a628c");
-      assert.equal(day.palette.muted, "#4f5d96");
-      assert.equal(day.palette.error, "#b0184a");
-      assert.equal(day.palette.diffRemove, "#b0184a");
-      assert.equal(day.palette.accent, "#7a3fd0");
-      assert.equal(day.palette.warning, "#6b5330");
-      assert.equal(day.palette.success, "#4a6330");
-      assert.equal(day.palette.diffAdd, "#4a6330");
+      assert.equal(day.palette.dim, "#585858");
+      assert.equal(day.palette.muted, "#444e80");
+      assert.equal(day.palette.error, "#af005f");
+      assert.equal(day.palette.diffRemove, "#af005f");
+      assert.equal(day.palette.accent, "#5f00af");
+      assert.equal(day.palette.warning, "#6b4a00");
+      assert.equal(day.palette.success, "#005f00");
+      assert.equal(day.palette.diffAdd, "#005f00");
     });
   });
 

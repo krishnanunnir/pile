@@ -879,17 +879,22 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       return { text: "", toolCalls: [], finishReason: null, error: "cancelled" };
     }
     signal.addEventListener("abort", onParentAbort, { once: true });
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
-      timedOut = true;
-      reqController.abort();
-    }, this.requestTimeoutMs);
-    timeoutTimer.unref?.();
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     const clearTimeoutTimer = () => {
       if (timeoutTimer) {
         clearTimeout(timeoutTimer);
         timeoutTimer = undefined;
       }
     };
+    const resetTimeoutTimer = () => {
+      clearTimeoutTimer();
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        reqController.abort();
+      }, this.requestTimeoutMs);
+      timeoutTimer.unref?.();
+    };
+    resetTimeoutTimer();
 
     let response: Response;
     try {
@@ -897,6 +902,7 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        redirect: "manual",
         signal: reqController.signal,
       });
     } catch (err) {
@@ -943,10 +949,47 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       return { text: "", toolCalls: [], finishReason: null, error: "error" };
     }
 
-    if (!response.ok) {
+    if (response.status >= 300 && response.status < 400) {
       clearTimeoutTimer();
       signal.removeEventListener("abort", onParentAbort);
-      const errorText = await readBoundedErrorBody(response);
+      await response.body?.cancel().catch(() => {});
+      const safeMsg = `Refusing HTTP ${response.status} redirect from ${sanitizeEndpointUrl(endpoint)}`;
+      this.emitEvent({
+        type: "notice",
+        sessionId: session.state.sessionId,
+        severity: "error",
+        title: `HTTP ${response.status}`,
+        description: safeMsg,
+      });
+      this.emitEvent({
+        type: "stderr",
+        line: `[${this.providerId}] ${safeMsg}`,
+      });
+      return { text: "", toolCalls: [], finishReason: null, error: "error" };
+    }
+
+    if (!response.ok) {
+      let errorText = "";
+      try {
+        errorText = await readBoundedErrorBody(response);
+      } finally {
+        clearTimeoutTimer();
+        signal.removeEventListener("abort", onParentAbort);
+      }
+      if (timedOut) {
+        const safeMsg = `Request timed out after ${Math.round(this.requestTimeoutMs / 1000)}s reading error body at ${sanitizeEndpointUrl(endpoint)}`;
+        this.emitEvent({
+          type: "notice",
+          sessionId: session.state.sessionId,
+          severity: "error",
+          title: "Timeout",
+          description: safeMsg,
+        });
+        return { text: "", toolCalls: [], finishReason: null, error: "error" };
+      }
+      if (signal.aborted) {
+        return { text: "", toolCalls: [], finishReason: null, error: "cancelled" };
+      }
       const safeDetail = this.redactSecrets(extractErrorMessage(errorText, response.statusText), apiKey);
       this.emitEvent({
         type: "notice",
@@ -985,6 +1028,8 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     let streamError: string | null = null;
     let done = false;
     const toolCallMap = new Map<number, ParsedToolCallDelta>();
+    let nextImplicitToolIdx = 0;
+    let lastToolIdx = 0;
 
     const processEventBlock = () => {
       if (dataLines.length === 0) return;
@@ -1004,23 +1049,29 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       }
       if (!isRecord(parsed)) return;
 
-      if (isRecord(parsed.error)) {
-        const errMsg = this.redactSecrets(
-          typeof parsed.error.message === "string"
-            ? parsed.error.message
-            : JSON.stringify(parsed.error),
-          apiKey,
-        );
-        streamError = errMsg;
-        done = true;
-        this.emitEvent({
-          type: "notice",
-          sessionId: session.state.sessionId,
-          severity: "error",
-          title: "Stream error",
-          description: errMsg,
-        });
-        return;
+      if (parsed.error !== undefined && parsed.error !== null) {
+        let rawErr: string | undefined;
+        if (typeof parsed.error === "string") {
+          rawErr = parsed.error;
+        } else if (isRecord(parsed.error)) {
+          rawErr =
+            typeof parsed.error.message === "string"
+              ? parsed.error.message
+              : JSON.stringify(parsed.error);
+        }
+        if (rawErr !== undefined) {
+          const errMsg = this.redactSecrets(rawErr, apiKey);
+          streamError = errMsg;
+          done = true;
+          this.emitEvent({
+            type: "notice",
+            sessionId: session.state.sessionId,
+            severity: "error",
+            title: "Stream error",
+            description: errMsg,
+          });
+          return;
+        }
       }
 
       if (isRecord(parsed.usage)) {
@@ -1078,7 +1129,33 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       if (Array.isArray(delta.tool_calls)) {
         for (const rawTc of delta.tool_calls) {
           if (!isRecord(rawTc)) continue;
-          const idx = typeof rawTc.index === "number" ? rawTc.index : 0;
+          let idx: number;
+          if (typeof rawTc.index === "number") {
+            idx = rawTc.index;
+            if (idx >= nextImplicitToolIdx) {
+              nextImplicitToolIdx = idx + 1;
+            }
+            lastToolIdx = idx;
+          } else if (typeof rawTc.id === "string" && rawTc.id.length > 0) {
+            let existingIdx: number | undefined;
+            for (const [k, v] of toolCallMap) {
+              if (v.id === rawTc.id) {
+                existingIdx = k;
+                break;
+              }
+            }
+            if (existingIdx !== undefined) {
+              idx = existingIdx;
+            } else {
+              while (toolCallMap.has(nextImplicitToolIdx)) {
+                nextImplicitToolIdx++;
+              }
+              idx = nextImplicitToolIdx++;
+            }
+            lastToolIdx = idx;
+          } else {
+            idx = lastToolIdx;
+          }
           let entry = toolCallMap.get(idx);
           if (!entry) {
             entry = {
@@ -1125,6 +1202,7 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
         }
         const { value, done: streamDone } = await reader.read();
         if (streamDone) break;
+        resetTimeoutTimer();
         buffer += decoder.decode(value, { stream: true });
 
         let newlineIdx: number;
@@ -1167,6 +1245,21 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     }
 
     if (streamError !== null) {
+      return { text, toolCalls: [], finishReason: null, error: "error" };
+    }
+    if (!done && finishReason === null) {
+      const safeMsg = `Stream ended unexpectedly without [DONE] or finish_reason at ${sanitizeEndpointUrl(endpoint)}`;
+      this.emitEvent({
+        type: "notice",
+        sessionId: session.state.sessionId,
+        severity: "error",
+        title: "Stream error",
+        description: safeMsg,
+      });
+      this.emitEvent({
+        type: "stderr",
+        line: `[${this.providerId}] ${safeMsg}`,
+      });
       return { text, toolCalls: [], finishReason: null, error: "error" };
     }
 
@@ -1586,6 +1679,9 @@ function extractErrorMessage(body: string, fallback: string): string {
   try {
     const parsed = JSON.parse(trimmed);
     if (isRecord(parsed)) {
+      if (typeof parsed.error === "string") {
+        return parsed.error;
+      }
       if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
         return parsed.error.message;
       }

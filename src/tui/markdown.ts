@@ -417,7 +417,7 @@ function parseInline(input: string, theme: MarkdownTheme): string {
             ...theme,
             text: IDENTITY,
           });
-          out += theme.strikethrough(inner);
+          out += theme.strikethrough(textFn(inner));
           i = close + 2;
           continue;
         }
@@ -448,7 +448,7 @@ function parseInline(input: string, theme: MarkdownTheme): string {
                 ...theme,
                 text: IDENTITY,
               });
-              out += theme.bold(inner);
+              out += theme.bold(textFn(inner));
               i = close + 2;
               continue;
             }
@@ -466,7 +466,7 @@ function parseInline(input: string, theme: MarkdownTheme): string {
                 ...theme,
                 text: IDENTITY,
               });
-              out += theme.italic(inner);
+              out += theme.italic(textFn(inner));
               i = close + 1;
               continue;
             }
@@ -632,25 +632,34 @@ function renderTable(
     return rowLines;
   };
 
+  const bodyRowLines = styledBody.map((row) => renderRowLines(row));
+  const hasWrappedBodyRow = bodyRowLines.some((ls) => ls.length > 1);
+
   if (useBoxed) {
+    const sepLine = border(`├${colWidths.map((w) => "─".repeat(w + 2)).join("┼")}┤`);
     out.push(
       border(`┌${colWidths.map((w) => "─".repeat(w + 2)).join("┬")}┐`),
     );
     out.push(...renderRowLines(styledHeader));
-    out.push(
-      border(`├${colWidths.map((w) => "─".repeat(w + 2)).join("┼")}┤`),
-    );
-    for (let r = 0; r < styledBody.length; r++) {
-      out.push(...renderRowLines(styledBody[r]));
+    out.push(sepLine);
+    for (let r = 0; r < bodyRowLines.length; r++) {
+      if (hasWrappedBodyRow && r > 0) {
+        out.push(sepLine);
+      }
+      out.push(...bodyRowLines[r]);
     }
     out.push(
       border(`└${colWidths.map((w) => "─".repeat(w + 2)).join("┴")}┘`),
     );
   } else {
+    const sepLine = border(colWidths.map((w) => "─".repeat(w)).join("┼"));
     out.push(...renderRowLines(styledHeader));
-    out.push(border(colWidths.map((w) => "─".repeat(w)).join("┼")));
-    for (const row of styledBody) {
-      out.push(...renderRowLines(row));
+    out.push(sepLine);
+    for (let r = 0; r < bodyRowLines.length; r++) {
+      if (hasWrappedBodyRow && r > 0) {
+        out.push(sepLine);
+      }
+      out.push(...bodyRowLines[r]);
     }
   }
 
@@ -704,14 +713,19 @@ function renderCodeFence(
   const contCodeWidth = showWrapMarker ? Math.max(1, codeWidth - 2) : codeWidth;
   const ruleWidth = Math.max(1, Math.min(borderWidth, contentWidth));
 
-  const label = lang ? ` ${lang} ` : "";
+  const langToken = lang ? lang.split(/\s+/)[0] : "";
+  const label = langToken ? ` ${langToken} ` : "";
   const labelW = visibleWidth(label);
-  if (label && ruleWidth >= labelW + 4) {
+  if (langToken && ruleWidth >= labelW + 4) {
     const left = 2;
     const right = Math.max(1, ruleWidth - left - labelW);
-    out.push(theme.codeBlockBorder(`${"─".repeat(left)}${label}${"─".repeat(right)}`));
-  } else if (label) {
-    out.push(theme.codeBlockBorder(truncateToWidth(`─ ${lang}`, ruleWidth)));
+    out.push(
+      `${theme.codeBlockBorder("─".repeat(left))}${theme.linkUrl(label)}${theme.codeBlockBorder("─".repeat(right))}`,
+    );
+  } else if (langToken) {
+    out.push(
+      `${theme.codeBlockBorder("─ ")}${theme.linkUrl(truncateToWidth(langToken, Math.max(1, ruleWidth - 2)))}`,
+    );
   } else {
     out.push(theme.codeBlockBorder("─".repeat(ruleWidth)));
   }
@@ -793,15 +807,27 @@ function renderBlockLines(
     // 2. ATX Heading (# - ######)
     const headingMatch = HEADING_RE.exec(line);
     if (headingMatch) {
-      const level = headingMatch[1].length;
-      let rawHeading = (headingMatch[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim();
-      const inlineHeading = parseInline(rawHeading, { ...theme, text: IDENTITY });
-      const prefix = level >= 3 ? `${"#".repeat(level)} ` : "";
-      let styled = theme.heading(`${prefix}${inlineHeading}`);
-      if (level === 1 && theme.underline) {
-        styled = theme.underline(styled);
+      if (out.length > 0 && out[out.length - 1] !== "") {
+        out.push("");
       }
-      out.push(...wrapTextWithAnsi(styled, proseWidth));
+      const level = headingMatch[1].length;
+      const rawHeading = (headingMatch[2] ?? "").replace(/[ \t]+#+[ \t]*$/, "").trim();
+      const inlineHeading = parseInline(rawHeading, { ...theme, text: IDENTITY });
+      if (level === 1) {
+        const styled = theme.heading(theme.bold(inlineHeading));
+        const wrapped = wrapTextWithAnsi(styled, proseWidth);
+        out.push(...wrapped);
+        const titleW = wrapped.reduce((m, l) => Math.max(m, visibleWidth(l)), 0);
+        if (titleW > 0) {
+          out.push(theme.hr("─".repeat(Math.min(titleW, proseWidth))));
+        }
+      } else if (level === 2) {
+        const styled = theme.heading(theme.bold(inlineHeading));
+        out.push(...wrapTextWithAnsi(styled, proseWidth));
+      } else {
+        const styled = theme.bold(inlineHeading);
+        out.push(...wrapTextWithAnsi(styled, proseWidth));
+      }
       i++;
       continue;
     }
@@ -858,7 +884,47 @@ function renderBlockLines(
     const bulletMatch = BULLET_RE.exec(line);
     const orderedMatch = !bulletMatch ? ORDERED_RE.exec(line) : null;
     if (bulletMatch || orderedMatch) {
-      const indentStack: number[] = [];
+      const listStack: Array<{ indent: number; textCol: number; orderedWidth: number }> = [];
+
+      const scanOrderedWidth = (startIdx: number, targetIndent: number): number => {
+        let maxDigits = 0;
+        let k = startIdx;
+        while (k < lines.length) {
+          const l = lines[k];
+          if (l.trim() === "") {
+            k++;
+            continue;
+          }
+          const omScan = ORDERED_RE.exec(l);
+          const bmScan = !omScan ? BULLET_RE.exec(l) : null;
+          if (!omScan && !bmScan) {
+            const leadSpaces = /^ */.exec(l)![0].length;
+            if (leadSpaces > targetIndent) {
+              const f = isFenceOpen(l);
+              if (f) {
+                k++;
+                while (k < lines.length && !isFenceClose(lines[k], f.char, f.len, f.indent)) k++;
+                k++;
+                continue;
+              }
+              k++;
+              continue;
+            }
+            break;
+          }
+          const scanIndent = (omScan ? omScan[1] : bmScan![1]).length;
+          if (scanIndent < targetIndent) break;
+          if (scanIndent === targetIndent) {
+            if (omScan) {
+              maxDigits = Math.max(maxDigits, omScan[2].length);
+            } else {
+              break;
+            }
+          }
+          k++;
+        }
+        return maxDigits;
+      };
 
       while (i < lines.length) {
         const bm = BULLET_RE.exec(lines[i]);
@@ -866,20 +932,30 @@ function renderBlockLines(
         if (!bm && !om) break;
 
         const leadingSpaces = (bm ? bm[1] : om![1]).length;
-        // Maintain nesting depth stack from indentation widths
-        while (indentStack.length > 0 && leadingSpaces < indentStack[indentStack.length - 1]) {
-          indentStack.pop();
+        // Maintain nesting depth stack from indentation widths and parent text columns
+        while (listStack.length > 0 && leadingSpaces < listStack[listStack.length - 1].indent) {
+          listStack.pop();
         }
-        if (indentStack.length === 0 || leadingSpaces > indentStack[indentStack.length - 1]) {
-          indentStack.push(leadingSpaces);
+        if (listStack.length === 0 || leadingSpaces > listStack[listStack.length - 1].indent) {
+          const parentTextCol =
+            listStack.length > 0 ? listStack[listStack.length - 1].textCol : 0;
+          listStack.push({
+            indent: leadingSpaces,
+            textCol: parentTextCol,
+            orderedWidth: om ? scanOrderedWidth(i, leadingSpaces) : 0,
+          });
         }
-        const depth = Math.max(0, indentStack.length - 1);
-        const padDepth = "  ".repeat(depth);
+        const depth = Math.max(0, listStack.length - 1);
+        const frame = listStack[listStack.length - 1];
+        const parentTextCol =
+          listStack.length >= 2 ? listStack[listStack.length - 2].textCol : 0;
+        const padDepth = " ".repeat(parentTextCol);
 
         let markerRaw: string;
         let itemText = bm ? bm[3] : om![4];
 
         if (bm) {
+          frame.orderedWidth = 0;
           const task = TASK_PREFIX_RE.exec(itemText);
           if (task) {
             markerRaw = task[1].toLowerCase() === "x" ? "☑ " : "☐ ";
@@ -889,8 +965,15 @@ function renderBlockLines(
             markerRaw = `${glyph} `;
           }
         } else {
-          markerRaw = `${om![2]}${om![3]} `;
+          if (frame.orderedWidth === 0) {
+            frame.orderedWidth = scanOrderedWidth(i, leadingSpaces);
+          }
+          const numStr = om![2].padStart(Math.max(1, frame.orderedWidth), " ");
+          markerRaw = `${numStr}${om![3]} `;
         }
+
+        const fullPrefixWidth = visibleWidth(padDepth) + visibleWidth(markerRaw);
+        frame.textCol = fullPrefixWidth;
 
         // Gather continuation lines belonging to this list item
         i++;

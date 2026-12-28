@@ -15,6 +15,7 @@ export interface ProviderPreset {
   requiresApiKey?: boolean;
   supportsReasoning?: boolean;
   contextWindow?: number;
+  timeoutMs?: number;
 }
 
 export const BUILTIN_PROVIDER_PRESETS: ProviderPreset[] = [
@@ -211,6 +212,14 @@ function validateProviderPreset(raw: unknown, index: number, configPath: string)
     preset.contextWindow = Math.floor(raw.contextWindow);
   }
 
+  if (
+    typeof raw.timeoutMs === "number" &&
+    Number.isFinite(raw.timeoutMs) &&
+    raw.timeoutMs > 0
+  ) {
+    preset.timeoutMs = Math.floor(raw.timeoutMs);
+  }
+
   return preset;
 }
 
@@ -312,7 +321,9 @@ export function resolveProviderAgents(opts?: {
       parsed.hash = "";
       safeUrl = parsed.toString().replace(/\/+$/, "");
     } catch {
-      safeUrl = baseUrl.replace(/[?#].*$/, "");
+      safeUrl = baseUrl
+        .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@]+@/gi, "$1")
+        .replace(/[?#].*$/, "");
     }
 
     let available: boolean;
@@ -362,6 +373,9 @@ export function resolveProviderAgents(opts?: {
     }
     if (preset.contextWindow !== undefined && preset.contextWindow > 0) {
       agentEnv.PILE_PROVIDER_CONTEXT_WINDOW = String(preset.contextWindow);
+    }
+    if (preset.timeoutMs !== undefined && preset.timeoutMs > 0) {
+      agentEnv.PILE_PROVIDER_TIMEOUT_MS = String(preset.timeoutMs);
     }
 
     resolved.push({

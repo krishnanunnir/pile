@@ -34,6 +34,12 @@ const MAX_OUTPUT_BYTE_LIMIT = 4 * 1024 * 1024; // 4 MiB
 const MAX_READ_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 const KILL_GRACE_MS = 2000;
 
+function joinRequestPathRaw(rawPath: string, cwd: string): string {
+  if (path.isAbsolute(rawPath)) return rawPath;
+  const base = path.resolve(cwd);
+  return base.endsWith(path.sep) ? `${base}${rawPath}` : `${base}${path.sep}${rawPath}`;
+}
+
 function resolveRequestPath(rawPath: string, cwd: string): string {
   return path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
 }
@@ -94,8 +100,9 @@ export interface FsHandlers {
 export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
   return {
     async readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse> {
+      const rawTargetPath = joinRequestPathRaw(params.path, sandbox.cwd);
       const targetPath = resolveRequestPath(params.path, sandbox.cwd);
-      if (isPathDeniedRead(targetPath)) {
+      if (isPathDeniedRead(rawTargetPath) || isPathDeniedRead(targetPath)) {
         throw acp.RequestError.invalidParams(
           { path: params.path },
           `Sandbox denied reading sensitive path: ${params.path}`,
@@ -106,8 +113,8 @@ export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
       let realPath: string;
       try {
         // stat() follows symlinks without blocking on FIFOs.
-        st = await fs.promises.stat(targetPath);
-        realPath = await fs.promises.realpath(targetPath);
+        st = await fs.promises.stat(rawTargetPath);
+        realPath = await fs.promises.realpath(rawTargetPath);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === "ELOOP") {
@@ -141,22 +148,36 @@ export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
         );
       }
 
+      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
       const flags =
         process.platform === "win32"
           ? fs.constants.O_RDONLY
-          : fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+          : fs.constants.O_RDONLY | noFollow | (fs.constants.O_NONBLOCK ?? 0);
       let fh: fs.promises.FileHandle;
       try {
         fh = await fs.promises.open(realPath, flags);
       } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ELOOP") {
+          throw acp.RequestError.invalidParams(
+            { path: params.path },
+            `Sandbox denied reading through symlink: ${params.path}`,
+          );
+        }
         throw acp.RequestError.internalError(
-          { path: params.path, code: (err as NodeJS.ErrnoException)?.code },
+          { path: params.path, code },
           err instanceof Error ? err.message : String(err),
         );
       }
 
       try {
         const openStat = await fh.stat();
+        if (openStat.dev !== st.dev || openStat.ino !== st.ino) {
+          throw acp.RequestError.invalidParams(
+            { path: params.path },
+            `File changed during open: ${params.path}`,
+          );
+        }
         if (!openStat.isFile()) {
           throw acp.RequestError.invalidParams(
             { path: params.path },
@@ -179,14 +200,18 @@ export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
     },
 
     async writeTextFile(params: WriteTextFileRequest): Promise<WriteTextFileResponse> {
+      const rawTargetPath = joinRequestPathRaw(params.path, sandbox.cwd);
       const targetPath = resolveRequestPath(params.path, sandbox.cwd);
-      if (isPathDeniedRead(targetPath)) {
+      if (isPathDeniedRead(rawTargetPath) || isPathDeniedRead(targetPath)) {
         throw acp.RequestError.invalidParams(
           { path: params.path },
           `Sandbox denied writing to sensitive path: ${params.path}`,
         );
       }
-      if (!isPathAllowedWrite(targetPath, sandbox)) {
+      if (
+        !isPathAllowedWrite(rawTargetPath, sandbox) ||
+        !isPathAllowedWrite(targetPath, sandbox)
+      ) {
         throw acp.RequestError.invalidParams(
           { path: params.path },
           `Sandbox denied writing outside allowed directories: ${params.path}`,
@@ -234,6 +259,12 @@ export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
             `Sandbox denied writing through symlink: ${params.path}`,
           );
         }
+        if (code === "ENXIO") {
+          throw acp.RequestError.invalidParams(
+            { path: params.path },
+            `Cannot write to non-regular file (FIFO with no reader): ${params.path}`,
+          );
+        }
         throw acp.RequestError.internalError(
           { path: params.path, code },
           err instanceof Error ? err.message : String(err),
@@ -252,7 +283,7 @@ export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
           const postReal = await fs.promises.realpath(realTarget);
           if (
             lst.isSymbolicLink() ||
-            postReal !== realTarget ||
+            postReal.toLowerCase() !== realTarget.toLowerCase() ||
             isPathDeniedRead(postReal) ||
             !isPathAllowedWrite(postReal, sandbox)
           ) {
@@ -330,21 +361,26 @@ interface ManagedTerminal {
 }
 
 function signalProcess(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
   if (child.pid && process.platform !== "win32") {
     try {
       process.kill(-child.pid, signal);
       return;
-    } catch {
+    } catch (err) {
+      if (
+        (err as NodeJS.ErrnoException)?.code === "ESRCH" &&
+        (child.exitCode !== null || child.signalCode !== null)
+      ) {
+        return;
+      }
       // Process group may not exist; fall back to direct child signal.
     }
   }
-  try {
-    child.kill(signal);
-  } catch {
-    // Process may already have exited.
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(signal);
+    } catch {
+      // Process may already have exited.
+    }
   }
 }
 
@@ -511,25 +547,35 @@ export class TerminalManager {
 
   async output(params: TerminalOutputRequest): Promise<TerminalOutputResponse> {
     const entry = this.getTerminal(params.terminalId);
-    const stdoutBufs: Buffer[] = [];
-    const stderrBufs: Buffer[] = [];
+    const parts: string[] = [];
+    let currentStream: "stdout" | "stderr" | null = null;
+    let pendingBufs: Buffer[] = [];
+    let lastText = "";
+
+    const flush = () => {
+      if (pendingBufs.length === 0 || currentStream === null) return;
+      const text = Buffer.concat(pendingBufs).toString("utf8");
+      pendingBufs = [];
+      if (currentStream === "stderr") {
+        const sep = parts.length > 0 && !lastText.endsWith("\n") ? "\n" : "";
+        parts.push(`${sep}[stderr]\n${text}`);
+      } else {
+        parts.push(text);
+      }
+      lastText = text;
+    };
+
     for (const chunk of entry.chunks) {
-      if (chunk.stream === "stderr") stderrBufs.push(chunk.buf);
-      else stdoutBufs.push(chunk.buf);
+      if (currentStream !== null && chunk.stream !== currentStream) {
+        flush();
+      }
+      currentStream = chunk.stream;
+      pendingBufs.push(chunk.buf);
     }
-    const stdout = stdoutBufs.length > 0 ? Buffer.concat(stdoutBufs).toString("utf8") : "";
-    const stderr = stderrBufs.length > 0 ? Buffer.concat(stderrBufs).toString("utf8") : "";
-    let output: string;
-    if (stderr.length === 0) {
-      output = stdout;
-    } else if (stdout.length === 0) {
-      output = `[stderr]\n${stderr}`;
-    } else {
-      const sep = stdout.endsWith("\n") ? "" : "\n";
-      output = `${stdout}${sep}[stderr]\n${stderr}`;
-    }
+    flush();
+
     return {
-      output,
+      output: parts.join(""),
       truncated: entry.truncated,
       exitStatus: entry.exitStatus,
     };

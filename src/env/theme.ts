@@ -7,7 +7,7 @@ export const DEFAULT_PALETTES: Record<string, ThemePalette> = {
     name: "minimal",
     accent: "#7aa2f7",
     muted: "#9a9a9a",
-    dim: "#8c8c8c",
+    dim: "#949494",
     text: "#c8c8c8",
     success: "#8fbf7f",
     warning: "#c9a86a",
@@ -22,7 +22,7 @@ export const DEFAULT_PALETTES: Record<string, ThemePalette> = {
     name: "tokyonight",
     accent: "#bb9af7",
     muted: "#a9b1d6",
-    dim: "#7882a8",
+    dim: "#9e9e9e",
     text: "#c0caf5",
     success: "#9ece6a",
     warning: "#e0af68",
@@ -35,18 +35,18 @@ export const DEFAULT_PALETTES: Record<string, ThemePalette> = {
   },
   "tokyonight-day": {
     name: "tokyonight-day",
-    accent: "#7a3fd0",
-    muted: "#4f5d96",
-    dim: "#5a628c",
-    text: "#3760bf",
-    success: "#4a6330",
-    warning: "#6b5330",
-    error: "#b0184a",
-    toolBg: "#d5d6db",
-    userBg: "#d0d5e3",
+    accent: "#5f00af",
+    muted: "#444e80",
+    dim: "#585858",
+    text: "#2e50a0",
+    success: "#005f00",
+    warning: "#6b4a00",
+    error: "#af005f",
+    toolBg: "#eeeeee",
+    userBg: "#e4e4e4",
     border: "#7890dd",
-    diffAdd: "#4a6330",
-    diffRemove: "#b0184a",
+    diffAdd: "#005f00",
+    diffRemove: "#af005f",
   },
 };
 
@@ -57,6 +57,8 @@ interface RawTheme {
 }
 
 const ANSI_FG_RESET = "\x1b[39m";
+const ANSI_BG_RESET = "\x1b[49m";
+const XTERM_CUBE_LEVELS = [0, 95, 135, 175, 215, 255] as const;
 const HEX_SHORT_RE = /^#([0-9a-fA-F]{3})$/;
 const HEX_FULL_RE = /^#([0-9a-fA-F]{6})$/;
 const INT_RE = /^\d{1,3}$/;
@@ -94,15 +96,36 @@ function detectColorMode(): ColorMode {
   return "truecolor";
 }
 
-function rgbToAnsi256(r: number, g: number, b: number): number {
-  if (r === g && g === b) {
-    if (r < 8) return 16;
-    if (r > 248) return 231;
-    return Math.round(((r - 8) / 247) * 24) + 232;
+function nearestCubeIndex(v: number): number {
+  let bestIdx = 0;
+  let bestDist = Math.abs(v - XTERM_CUBE_LEVELS[0]);
+  for (let i = 1; i < XTERM_CUBE_LEVELS.length; i++) {
+    const dist = Math.abs(v - XTERM_CUBE_LEVELS[i]);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
   }
-  // Real xterm 6x6x6 cube levels: 0, 95, 135, 175, 215, 255.
-  const q = (v: number) => (v < 48 ? 0 : v < 115 ? 1 : Math.floor((v - 35) / 40));
-  return 16 + 36 * q(r) + 6 * q(g) + q(b);
+  return bestIdx;
+}
+
+function rgbToAnsi256(r: number, g: number, b: number): number {
+  const ri = nearestCubeIndex(r);
+  const gi = nearestCubeIndex(g);
+  const bi = nearestCubeIndex(b);
+  const cr = XTERM_CUBE_LEVELS[ri];
+  const cg = XTERM_CUBE_LEVELS[gi];
+  const cb = XTERM_CUBE_LEVELS[bi];
+  const cubeDist = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2;
+  const cubeIdx = 16 + 36 * ri + 6 * gi + bi;
+
+  const avg = (r + g + b) / 3;
+  const greyStep = Math.max(0, Math.min(23, Math.round((avg - 8) / 10)));
+  const gv = 8 + 10 * greyStep;
+  const greyDist = (r - gv) ** 2 + (g - gv) ** 2 + (b - gv) ** 2;
+  const greyIdx = 232 + greyStep;
+
+  return greyDist < cubeDist ? greyIdx : cubeIdx;
 }
 
 function normalizeHex(raw: string): string | undefined {
@@ -162,11 +185,52 @@ function fgCode(color: string, mode: ColorMode): string {
   return "";
 }
 
+function bgCode(color: string, mode: ColorMode): string {
+  const hex = normalizeHex(color);
+  if (hex) {
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    if (mode === "256") {
+      return `\x1b[48;5;${rgbToAnsi256(r, g, b)}m`;
+    }
+    return `\x1b[48;2;${r};${g};${b}m`;
+  }
+  if (INT_RE.test(color)) {
+    const n = Number(color);
+    if (n >= 0 && n <= 255) return `\x1b[48;5;${n}m`;
+  }
+  return "";
+}
+
 function makeColorFn(color: string, mode: ColorMode): (s: string) => string {
   if (mode === "none") return (s) => s;
   const open = fgCode(color, mode);
   if (!open) return (s) => s;
-  return (s) => (s.length === 0 ? s : `${open}${s}${ANSI_FG_RESET}`);
+  return (s) => {
+    if (s.length === 0) return s;
+    const body = s.includes(ANSI_FG_RESET) ? s.replaceAll(ANSI_FG_RESET, open) : s;
+    return `${open}${body}${ANSI_FG_RESET}`;
+  };
+}
+
+function makeBubbleFn(
+  bg: string | undefined,
+  fg: string,
+  mode: ColorMode,
+): (s: string) => string {
+  if (mode === "none" || !bg) return (s) => s;
+  const bgOpen = bgCode(bg, mode);
+  if (!bgOpen) return (s) => s;
+  const fgOpen = fgCode(fg, mode) || ANSI_FG_RESET;
+  return (s) => {
+    if (s.length === 0) return s;
+    const body =
+      fgOpen !== ANSI_FG_RESET && s.includes(ANSI_FG_RESET)
+        ? s.replaceAll(ANSI_FG_RESET, fgOpen)
+        : s;
+    return `${bgOpen}${fgOpen}${body}${ANSI_FG_RESET}${ANSI_BG_RESET}`;
+  };
 }
 
 function makeStyleFn(open: string, close: string, mode: ColorMode): (s: string) => string {
@@ -329,5 +393,7 @@ export function loadTheme(
     italic: makeStyleFn("\x1b[3m", "\x1b[23m", styleMode),
     diffAdd: makeColorFn(palette.diffAdd, colorMode),
     diffRemove: makeColorFn(palette.diffRemove, colorMode),
+    userBg: makeBubbleFn(palette.userBg, palette.text, colorMode),
+    codeBg: makeBubbleFn(palette.userBg, palette.accent, colorMode),
   };
 }

@@ -400,8 +400,8 @@ describe("Editor inline autocomplete popup", () => {
     assert.equal(editor.isShowingAutocomplete(), true);
 
     const lines = editor.render(80).map((l) => stripTerminalSequences(l));
-    // top border + 1 composer line + 6 popup items + 1 scroll info + bottom border = 10
-    assert.equal(lines.length, 10);
+    // top border + 1 composer line + divider + 6 popup items + 1 scroll info + bottom border = 11
+    assert.equal(lines.length, 11);
     assert.ok(lines.some((l) => l.includes("(1-6/8)")));
     assert.ok(lines.some((l) => l.includes("▸ /help")));
 

@@ -1,10 +1,11 @@
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
 import {
-  appendFileSync,
-  chmodSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
+  fchmodSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -12,9 +13,10 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  statSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
+  chmodSync,
 } from "node:fs";
 import path from "node:path";
 import { findPileHome } from "../env/config.js";
@@ -137,17 +139,93 @@ function ensurePrivateDir(dir: string): void {
   }
 }
 
-function writePrivateFileAtomic(filePath: string, content: string): void {
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+function assertNotSymlink(filePath: string, label: string): boolean {
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+    throw err;
+  }
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked ${label}: ${filePath}`);
+  }
+  return true;
+}
+
+function readFileNoFollow(filePath: string, label: string): string | undefined {
+  if (!assertNotSymlink(filePath, label)) return undefined;
+  let fd: number;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return undefined;
+    if (code === "ELOOP") {
+      throw new Error(`Refusing symlinked ${label}: ${filePath}`);
+    }
+    throw err;
+  }
+  try {
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function appendFileNoFollow(filePath: string, content: string, label: string): void {
+  assertNotSymlink(filePath, label);
+  let fd: number;
+  try {
+    fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | O_NOFOLLOW, 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new Error(`Refusing symlinked ${label}: ${filePath}`);
+    }
+    throw err;
+  }
+  try {
+    writeFileSync(fd, content, "utf8");
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      // Best-effort on filesystems that ignore POSIX mode bits.
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writePrivateFileAtomic(filePath: string, content: string, label = path.basename(filePath)): void {
+  assertNotSymlink(filePath, label);
   const dir = path.dirname(filePath);
   ensurePrivateDir(dir);
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-  writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+  const fd = openSync(tmpPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);
   try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    // ignore
+    writeFileSync(fd, content, "utf8");
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      // ignore
+    }
+  } finally {
+    closeSync(fd);
   }
-  renameSync(tmpPath, filePath);
+  try {
+    assertNotSymlink(filePath, label);
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 function previewText(text: string, maxLen = 100): string {
@@ -179,48 +257,163 @@ function isValidMessage(value: unknown): value is BoardMessage {
   );
 }
 
-const LOCK_RETRY_COUNT = 50;
-const LOCK_STALE_MS = 5_000;
-const CORRUPT_LINE_SEQ_RE = /"seq"\s*:\s*(\d+)/;
+const LOCK_RETRY_COUNT = 200;
+const LOCK_STALE_MS = 10_000;
+const LOCK_SLEEP_MS = 5;
+const LOCK_SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(LOCK_SLEEP_ARRAY, 0, 0, ms);
+}
+
+function parseLockToken(raw: string): { pid?: number; nonce?: string } {
+  const trimmed = raw.trim();
+  const colon = trimmed.indexOf(":");
+  if (colon === -1) return {};
+  const pidNum = Number(trimmed.slice(0, colon));
+  const nonce = trimmed.slice(colon + 1);
+  return {
+    pid: Number.isInteger(pidNum) && pidNum > 0 ? pidNum : undefined,
+    nonce: nonce || undefined,
+  };
+}
+
+function isPidDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+  }
+}
+
+function isLockStale(raw: string, ageMs: number): boolean {
+  const { pid } = parseLockToken(raw);
+  if (pid !== undefined && isPidDead(pid)) return true;
+  return ageMs > LOCK_STALE_MS;
+}
+
+function tryReclaimStaleLock(dir: string, lockPath: string): boolean {
+  if (!assertNotSymlink(lockPath, ".board.lock")) return true;
+  let ageMs: number;
+  try {
+    const lst = lstatSync(lockPath);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing symlinked .board.lock: ${lockPath}`);
+    }
+    ageMs = Date.now() - lst.mtimeMs;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+    throw err;
+  }
+
+  let currentToken: string;
+  try {
+    const read = readFileNoFollow(lockPath, ".board.lock");
+    if (read === undefined) return true;
+    currentToken = read.trim();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+    throw err;
+  }
+
+  if (!isLockStale(currentToken, ageMs)) {
+    return false;
+  }
+
+  const reclaimPath = path.join(dir, `.board.lock.reclaim.${process.pid}.${randomBytes(4).toString("hex")}`);
+  try {
+    renameSync(lockPath, reclaimPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return true;
+    return false;
+  }
+
+  try {
+    const reclaimedRaw = readFileNoFollow(reclaimPath, ".board.lock") ?? "";
+    const reclaimedToken = reclaimedRaw.trim();
+    let reclaimedAgeMs = ageMs;
+    try {
+      reclaimedAgeMs = Date.now() - lstatSync(reclaimPath).mtimeMs;
+    } catch {
+      // ignore
+    }
+
+    if (reclaimedToken === currentToken || isLockStale(reclaimedToken, reclaimedAgeMs)) {
+      unlinkSync(reclaimPath);
+      return true;
+    }
+
+    // A fresh owner raced in before renameSync; restore only if lockPath is still absent.
+    try {
+      linkSync(reclaimPath, lockPath);
+    } catch {
+      // Another lock already replaced lockPath; do not overwrite it.
+    }
+    unlinkSync(reclaimPath);
+    return false;
+  } catch {
+    try {
+      unlinkSync(reclaimPath);
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+}
 
 function withBoardLock<T>(dir: string, fn: () => T): T {
   const lockPath = path.join(dir, ".board.lock");
+  const token = `${process.pid}:${randomBytes(8).toString("hex")}`;
   let acquired = false;
+  let lastErr: unknown;
+
   for (let i = 0; i < LOCK_RETRY_COUNT; i++) {
     try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      closeSync(fd);
+      const fd = openSync(
+        lockPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        writeFileSync(fd, token, "utf8");
+      } finally {
+        closeSync(fd);
+      }
       acquired = true;
       break;
     } catch (err) {
+      lastErr = err;
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== "EEXIST") break;
-      try {
-        const age = Date.now() - statSync(lockPath).mtimeMs;
-        if (age > LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // Lock disappeared; retry immediately.
+      if (code === "ELOOP") {
+        throw new Error(`Refusing symlinked .board.lock: ${lockPath}`);
+      }
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      if (tryReclaimStaleLock(dir, lockPath)) {
         continue;
       }
-      // Brief synchronous pause without adding deps.
-      const until = Date.now() + 5;
-      while (Date.now() < until) {
-        // spin briefly (<= 5ms)
-      }
+      sleepSyncMs(LOCK_SLEEP_MS);
     }
   }
+
+  if (!acquired) {
+    const detail = lastErr instanceof Error ? `: ${lastErr.message}` : "";
+    throw new Error(`Failed to acquire swarm board lock (${lockPath}) after ${LOCK_RETRY_COUNT} attempts${detail}`);
+  }
+
   try {
     return fn();
   } finally {
-    if (acquired) {
-      try {
+    try {
+      const current = readFileNoFollow(lockPath, ".board.lock");
+      if (current !== undefined && current.trim() === token) {
         unlinkSync(lockPath);
-      } catch {
-        // ignore
       }
+    } catch {
+      // Never unlink a lock owned by another holder or swallow cleanup errors as crashes.
     }
   }
 }
@@ -230,13 +423,8 @@ function loadMessagesFromFile(filePath: string): {
   maxSeq: number;
   corruptLines: string[];
 } {
-  if (!existsSync(filePath)) return { messages: [], maxSeq: 0, corruptLines: [] };
-  let raw = "";
-  try {
-    raw = readFileSync(filePath, "utf8");
-  } catch {
-    return { messages: [], maxSeq: 0, corruptLines: [] };
-  }
+  const raw = readFileNoFollow(filePath, "board.jsonl");
+  if (raw === undefined) return { messages: [], maxSeq: 0, corruptLines: [] };
   const messages: BoardMessage[] = [];
   const corruptLines: string[] = [];
   let maxSeq = 0;
@@ -258,19 +446,18 @@ function loadMessagesFromFile(filePath: string): {
         if (parsed.seq > maxSeq) maxSeq = parsed.seq;
       } else {
         corruptLines.push(trimmed);
-        const m = CORRUPT_LINE_SEQ_RE.exec(trimmed);
-        if (m) {
-          const n = Number(m[1]);
-          if (Number.isInteger(n) && n > maxSeq) maxSeq = n;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          typeof (parsed as Record<string, unknown>).seq === "number"
+        ) {
+          const n = (parsed as Record<string, unknown>).seq as number;
+          if (Number.isInteger(n) && n > 0 && n > maxSeq) maxSeq = n;
         }
       }
     } catch {
       corruptLines.push(trimmed);
-      const m = CORRUPT_LINE_SEQ_RE.exec(trimmed);
-      if (m) {
-        const n = Number(m[1]);
-        if (Number.isInteger(n) && n > maxSeq) maxSeq = n;
-      }
     }
   }
   return { messages, maxSeq, corruptLines };
@@ -291,6 +478,8 @@ export class SwarmBoard extends EventEmitter {
     this.dir = getSwarmDir(this.swarmId, opts?.pileHome);
     this.boardPath = path.join(this.dir, "board.jsonl");
     this.metaPath = path.join(this.dir, "meta.json");
+    assertNotSymlink(this.boardPath, "board.jsonl");
+    assertNotSymlink(this.metaPath, "meta.json");
     const loaded = loadMessagesFromFile(this.boardPath);
     this.messages = loaded.messages;
     this.lastSeq = loaded.maxSeq;
@@ -312,6 +501,29 @@ export class SwarmBoard extends EventEmitter {
       lastFrom: lastMsg?.from ?? existingMeta?.lastFrom,
       lastPreview: lastMsg ? previewText(lastMsg.text) : existingMeta?.lastPreview,
     };
+
+    const metaChanged =
+      loaded.corruptLines.length > 0 ||
+      (existingMeta !== undefined &&
+        (existingMeta.messageCount !== this.meta.messageCount ||
+          existingMeta.lastSeq !== this.meta.lastSeq ||
+          existingMeta.lastFrom !== this.meta.lastFrom ||
+          existingMeta.lastPreview !== this.meta.lastPreview ||
+          existingMeta.title !== this.meta.title ||
+          existingMeta.cwd !== this.meta.cwd));
+    if (metaChanged && (existsSync(this.boardPath) || existsSync(this.metaPath))) {
+      ensurePrivateDir(this.dir);
+      withBoardLock(this.dir, () => {
+        const latestMeta = this.readMetaFile();
+        this.meta = {
+          ...this.meta,
+          title: opts?.title ?? latestMeta?.title ?? this.meta.title,
+          cwd: opts?.cwd ?? latestMeta?.cwd ?? this.meta.cwd,
+          createdAt: latestMeta?.createdAt ?? this.meta.createdAt,
+        };
+        this.persistMeta();
+      });
+    }
   }
 
   getSwarmDir(): string {
@@ -370,6 +582,22 @@ export class SwarmBoard extends EventEmitter {
         }
       }
 
+      let preSize = 0;
+      let existed = false;
+      try {
+        const lst = lstatSync(this.boardPath);
+        if (lst.isSymbolicLink()) {
+          throw new Error(`Refusing symlinked board.jsonl: ${this.boardPath}`);
+        }
+        preSize = lst.size;
+        existed = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw err;
+        }
+      }
+
+      const preLastSeq = this.lastSeq;
       const created: BoardMessage = {
         seq: ++this.lastSeq,
         ts: Date.now(),
@@ -381,16 +609,31 @@ export class SwarmBoard extends EventEmitter {
       };
 
       const line = JSON.stringify(created) + "\n";
-      appendFileSync(this.boardPath, line, { encoding: "utf8", mode: 0o600 });
       try {
-        chmodSync(this.boardPath, 0o600);
-      } catch {
-        // ignore
+        appendFileNoFollow(this.boardPath, line, "board.jsonl");
+      } catch (err) {
+        this.lastSeq = preLastSeq;
+        try {
+          if (existed) {
+            if (assertNotSymlink(this.boardPath, "board.jsonl")) {
+              truncateSync(this.boardPath, preSize);
+            }
+          } else if (assertNotSymlink(this.boardPath, "board.jsonl")) {
+            truncateSync(this.boardPath, 0);
+          }
+        } catch {
+          // Best-effort rollback; rethrow the original append error.
+        }
+        throw err;
       }
 
       this.messages.push(created);
+      const existingMeta = this.readMetaFile();
       this.meta = {
-        ...this.meta,
+        id: this.swarmId,
+        title: existingMeta?.title ?? this.meta.title,
+        cwd: existingMeta?.cwd ?? this.meta.cwd,
+        createdAt: existingMeta?.createdAt ?? this.meta.createdAt,
         updatedAt: created.ts,
         messageCount: this.messages.length,
         lastSeq: created.seq,
@@ -435,9 +678,10 @@ export class SwarmBoard extends EventEmitter {
   }
 
   private readMetaFile(): Partial<SwarmMeta> | undefined {
-    if (!existsSync(this.metaPath)) return undefined;
+    const raw = readFileNoFollow(this.metaPath, "meta.json");
+    if (raw === undefined) return undefined;
     try {
-      const parsed = JSON.parse(readFileSync(this.metaPath, "utf8")) as unknown;
+      const parsed = JSON.parse(raw) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return parsed as Partial<SwarmMeta>;
       }
@@ -451,12 +695,23 @@ export class SwarmBoard extends EventEmitter {
     try {
       ensurePrivateDir(this.dir);
       const corruptPath = path.join(this.dir, "board.corrupt.jsonl");
-      appendFileSync(corruptPath, lines.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
-      try {
-        chmodSync(corruptPath, 0o600);
-      } catch {
-        // ignore
+      const existing = new Set<string>();
+      const prior = readFileNoFollow(corruptPath, "board.corrupt.jsonl");
+      if (prior) {
+        for (const l of prior.split(/\r?\n/)) {
+          const t = l.trim();
+          if (t) existing.add(t);
+        }
       }
+      const uniqueNew: string[] = [];
+      for (const l of lines) {
+        const t = l.trim();
+        if (!t || existing.has(t)) continue;
+        existing.add(t);
+        uniqueNew.push(t);
+      }
+      if (uniqueNew.length === 0) return;
+      appendFileNoFollow(corruptPath, uniqueNew.join("\n") + "\n", "board.corrupt.jsonl");
     } catch {
       // Non-fatal; never lose live board functionality.
     }
@@ -464,7 +719,7 @@ export class SwarmBoard extends EventEmitter {
 
   private persistMeta(): void {
     try {
-      writePrivateFileAtomic(this.metaPath, JSON.stringify(this.meta, null, 2) + "\n");
+      writePrivateFileAtomic(this.metaPath, JSON.stringify(this.meta, null, 2) + "\n", "meta.json");
     } catch {
       // Non-fatal; board.jsonl remains source of truth.
     }
@@ -501,15 +756,17 @@ export function listSwarms(opts?: { pileHome?: string; limit?: number }): SwarmM
     if (!VALID_SWARM_ID_RE.test(name) || name.includes("..")) continue;
     const dir = path.join(root, name);
     try {
-      if (!statSync(dir).isDirectory()) continue;
+      const lst = lstatSync(dir);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
     } catch {
       continue;
     }
     const metaPath = path.join(dir, "meta.json");
     let meta: SwarmMeta | undefined;
-    if (existsSync(metaPath)) {
-      try {
-        const raw = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<SwarmMeta>;
+    try {
+      const metaRaw = readFileNoFollow(metaPath, "meta.json");
+      if (metaRaw !== undefined) {
+        const raw = JSON.parse(metaRaw) as Partial<SwarmMeta>;
         if (raw && typeof raw === "object" && typeof raw.id === "string") {
           meta = {
             id: name,
@@ -523,14 +780,19 @@ export function listSwarms(opts?: { pileHome?: string; limit?: number }): SwarmM
             lastPreview: typeof raw.lastPreview === "string" ? raw.lastPreview : undefined,
           };
         }
-      } catch {
-        // Fallback to scanning board.jsonl below.
       }
+    } catch {
+      // Fallback to scanning board.jsonl below (or skip if board.jsonl is also a symlink).
     }
     if (!meta) {
       const boardPath = path.join(dir, "board.jsonl");
-      if (!existsSync(boardPath)) continue;
-      const loaded = loadMessagesFromFile(boardPath);
+      let loaded: ReturnType<typeof loadMessagesFromFile>;
+      try {
+        loaded = loadMessagesFromFile(boardPath);
+      } catch {
+        continue;
+      }
+      if (loaded.messages.length === 0 && !existsSync(boardPath)) continue;
       const msgs = loaded.messages;
       const last = msgs[msgs.length - 1];
       meta = {

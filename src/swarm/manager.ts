@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { PermissionOption } from "@agentclientprotocol/sdk";
 import { createAgentDriver } from "../drivers/index.js";
@@ -194,12 +194,81 @@ function extractLastLine(text: string): string | undefined {
   return undefined;
 }
 
-function pickAutoApproveOption(options: PermissionOption[]): PermissionOption | undefined {
+export function pickAutoApproveOption(options: PermissionOption[]): PermissionOption | undefined {
   return (
     options.find((o) => o.kind === "allow_once") ??
     options.find((o) => o.kind === "allow_always") ??
     options.find((o) => o.kind !== "reject_once" && o.kind !== "reject_always")
   );
+}
+
+export function splitEscapedPipes(input: string): string[] {
+  const parts: string[] = [];
+  let buf = "";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "\\") {
+      let slashCount = 1;
+      while (i + slashCount < input.length && input[i + slashCount] === "\\") {
+        slashCount++;
+      }
+      const nextIdx = i + slashCount;
+      if (nextIdx < input.length && input[nextIdx] === "|") {
+        buf += "\\".repeat(Math.floor(slashCount / 2));
+        if (slashCount % 2 === 1) {
+          buf += "|";
+          i = nextIdx;
+          continue;
+        }
+        i = nextIdx - 1;
+        continue;
+      }
+      buf += "\\".repeat(slashCount);
+      i = nextIdx - 1;
+      continue;
+    }
+    if (ch === "|") {
+      const trimmed = buf.trim();
+      if (trimmed) parts.push(trimmed);
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+export interface ParsedSwarmSegment {
+  name?: string;
+  agentId?: string;
+  prompt: string;
+}
+
+export function parseSwarmSegments(raw: string): ParsedSwarmSegment[] {
+  const parts = splitEscapedPipes(raw);
+  const segments: ParsedSwarmSegment[] = [];
+  for (const part of parts) {
+    const namedMatch = /^@([\w.-]+)=([\w.-]+):\s*([\s\S]+)$/.exec(part);
+    if (namedMatch) {
+      const prompt = namedMatch[3].trim();
+      if (prompt) {
+        segments.push({ name: namedMatch[1], agentId: namedMatch[2], prompt });
+      }
+      continue;
+    }
+    const prefixMatch = /^@([\w.-]+):\s*([\s\S]+)$/.exec(part);
+    if (prefixMatch) {
+      const prompt = prefixMatch[2].trim();
+      if (prompt) {
+        segments.push({ agentId: prefixMatch[1], prompt });
+      }
+      continue;
+    }
+    segments.push({ prompt: part });
+  }
+  return segments;
 }
 
 function findConfigOption(
@@ -255,7 +324,13 @@ function appendLogFile(logPath: string | undefined, content: string): void {
     try {
       const size = statSync(logPath).size;
       if (size + Buffer.byteLength(content, "utf8") > MAX_LOG_BYTES) {
-        renameSync(logPath, `${logPath}.1`);
+        const rotated = `${logPath}.1`;
+        try {
+          unlinkSync(rotated);
+        } catch {
+          // Previous rotated log may not exist.
+        }
+        renameSync(logPath, rotated);
       }
     } catch {
       // File may not exist yet.
@@ -309,22 +384,33 @@ function summarizeForBoard(text: string, maxChars = 1200): string {
 
 function computeUnreadForWorker(record: InternalTaskRecord): number {
   if (!record.board || !record.task.name) return 0;
-  const readSeq = record.task.lastReadSeq ?? 0;
+  let cursor = record.task.lastReadSeq ?? 0;
   const name = record.task.name.toLowerCase();
-  return record.board
-    .read({ since: readSeq, limit: 200 })
-    .filter((m) => m.from.toLowerCase() !== name && (m.to.includes(name) || m.to.includes("all")))
-    .length;
+  const pageSize = 200;
+  let count = 0;
+  while (true) {
+    const page = record.board.read({ since: cursor, limit: pageSize });
+    if (page.length === 0) break;
+    const prevCursor = cursor;
+    for (const m of page) {
+      if (m.from.toLowerCase() !== name && (m.to.includes(name) || m.to.includes("all"))) {
+        count++;
+      }
+      if (m.seq > cursor) cursor = m.seq;
+    }
+    if (page.length < pageSize || cursor <= prevCursor) break;
+  }
+  return count;
 }
 
 export class SwarmManager extends EventEmitter {
   private readonly records = new Map<string, InternalTaskRecord>();
   private readonly nameIndex = new Map<string, string>();
+  private readonly boardUnsubscribers = new Map<string, () => void>();
   private nextId = 0;
   private closed = false;
   private activeBoard?: SwarmBoard;
   private activeSwarmId?: string;
-  private unsubscribeBoard?: () => void;
 
   onUpdate(cb: (tasks: SwarmTaskResult[]) => void): () => void {
     this.on("update", cb);
@@ -564,6 +650,7 @@ export class SwarmManager extends EventEmitter {
             });
           }
         } catch (err) {
+          record.inbox.length = 0;
           record.task.status = "failed";
           record.task.error = formatError(err);
           record.task.finishedAt = Date.now();
@@ -727,8 +814,21 @@ export class SwarmManager extends EventEmitter {
     }
   }
 
+  clearWorktreePath(idOrName: string): boolean {
+    const record = this.findRecord(idOrName);
+    if (!record) return false;
+    if (record.task.worktreePath === undefined && record.task.branch === undefined) {
+      return false;
+    }
+    record.task.worktreePath = undefined;
+    record.task.branch = undefined;
+    this.emitUpdate();
+    return true;
+  }
+
   clearFinished(): void {
     let removed = false;
+    const clearedBareNames = new Set<string>();
     for (const [id, record] of this.records) {
       if (isTerminalStatus(record.task.status)) {
         this.records.delete(id);
@@ -736,6 +836,7 @@ export class SwarmManager extends EventEmitter {
           const key = record.task.name.toLowerCase();
           if (this.nameIndex.get(key) === id) {
             this.nameIndex.delete(key);
+            clearedBareNames.add(key);
           }
           if (record.task.swarmId) {
             const scoped = this.nameKey(record.task.name, record.task.swarmId);
@@ -747,6 +848,21 @@ export class SwarmManager extends EventEmitter {
         removed = true;
       }
     }
+    if (clearedBareNames.size > 0) {
+      for (const key of clearedBareNames) {
+        let fallbackId: string | undefined;
+        for (const [id, record] of this.records) {
+          if (record.task.name?.toLowerCase() !== key) continue;
+          fallbackId = id;
+          if (this.activeSwarmId && record.task.swarmId === this.activeSwarmId) {
+            break;
+          }
+        }
+        if (fallbackId) {
+          this.nameIndex.set(key, fallbackId);
+        }
+      }
+    }
     if (removed) {
       this.emitUpdate();
     }
@@ -754,8 +870,10 @@ export class SwarmManager extends EventEmitter {
 
   async close(): Promise<void> {
     this.closed = true;
-    this.unsubscribeBoard?.();
-    this.unsubscribeBoard = undefined;
+    for (const unsub of this.boardUnsubscribers.values()) {
+      unsub();
+    }
+    this.boardUnsubscribers.clear();
     const closePromises: Promise<void>[] = [];
     let changed = false;
 
@@ -797,16 +915,16 @@ export class SwarmManager extends EventEmitter {
   }
 
   private attachBoard(board: SwarmBoard): void {
-    if (this.activeBoard === board) return;
-    this.unsubscribeBoard?.();
     this.activeBoard = board;
     this.activeSwarmId = board.swarmId;
-    this.unsubscribeBoard = board.onMessage((msg) => {
+    if (this.boardUnsubscribers.has(board.swarmId)) return;
+    const unsub = board.onMessage((msg) => {
       if (this.listenerCount("board") > 0) {
         this.emit("board", msg);
       }
       this.emitUpdate();
     });
+    this.boardUnsubscribers.set(board.swarmId, unsub);
   }
 
   private nameKey(name: string, swarmId?: string): string {
@@ -894,6 +1012,7 @@ export class SwarmManager extends EventEmitter {
 
   private markCancelled(record: InternalTaskRecord, emit = true): void {
     record.cancelRequested = true;
+    record.inbox.length = 0;
     if (!isTerminalStatus(record.task.status)) {
       record.task.status = "cancelled";
       record.task.finishedAt = Date.now();
@@ -1064,9 +1183,6 @@ export class SwarmManager extends EventEmitter {
         record.currentTurnBytes = 0;
         record.currentTurnTruncated = false;
         record.task.lastLine = `← @${next.from}: ${safeSegment(next.text).slice(0, 60)}`;
-        if (next.seq !== undefined) {
-          record.task.lastReadSeq = Math.max(record.task.lastReadSeq ?? 0, next.seq);
-        }
         this.emitUpdate();
 
         if (record.task.output.length > 0) {
@@ -1077,10 +1193,17 @@ export class SwarmManager extends EventEmitter {
         try {
           const turn = await record.driver.prompt(record.sessionId, promptText);
           record.task.stopReason = turn.stopReason;
+          if (record.permissionWarnings.length > 0) {
+            record.task.error = record.permissionWarnings.join("; ");
+          }
           if (record.cancelRequested || this.closed || turn.stopReason === "cancelled") {
+            record.inbox.length = 0;
             record.task.status = "cancelled";
             record.task.finishedAt = Date.now();
             break;
+          }
+          if (next.seq !== undefined) {
+            record.task.lastReadSeq = Math.max(record.task.lastReadSeq ?? 0, next.seq);
           }
           const reply = record.currentTurnOutput.trim();
           if (record.board) {
@@ -1098,19 +1221,31 @@ export class SwarmManager extends EventEmitter {
           record.task.lastLine = "waiting for @mention or /msg";
           this.emitUpdate();
         } catch (err) {
+          record.inbox.length = 0;
           if (record.cancelRequested || this.closed) {
             record.task.status = "cancelled";
+            if (record.permissionWarnings.length > 0) {
+              record.task.error = record.permissionWarnings.join("; ");
+            }
           } else {
             record.task.status = "failed";
-            record.task.error = formatError(err);
+            const msg = formatError(err);
+            record.task.error =
+              record.permissionWarnings.length > 0
+                ? `${msg} (${record.permissionWarnings.join("; ")})`
+                : msg;
             if (record.board) {
-              const posted = record.board.post({
-                from: record.task.name ?? record.task.id,
-                kind: "error",
-                hop: next.hop,
-                text: record.task.error,
-              });
-              record.task.lastPostSeq = posted.seq;
+              try {
+                const posted = record.board.post({
+                  from: record.task.name ?? record.task.id,
+                  kind: "error",
+                  hop: next.hop,
+                  text: record.task.error,
+                });
+                record.task.lastPostSeq = posted.seq;
+              } catch {
+                // Non-fatal; never emit an unhandled rejection when disk is full or lock fails.
+              }
             }
           }
           record.task.finishedAt = Date.now();
@@ -1311,6 +1446,7 @@ export class SwarmManager extends EventEmitter {
       }
 
       if (record.cancelRequested || this.closed || turn.stopReason === "cancelled") {
+        record.inbox.length = 0;
         record.task.status = "cancelled";
         record.task.finishedAt = Date.now();
       } else {
@@ -1345,6 +1481,7 @@ export class SwarmManager extends EventEmitter {
         }
       }
     } catch (err) {
+      record.inbox.length = 0;
       if (record.cancelRequested) {
         record.task.status = "cancelled";
         if (record.permissionWarnings.length > 0) {

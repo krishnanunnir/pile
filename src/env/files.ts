@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fuzzyFilter } from "../tui/ansi.js";
 
 const MAX_FILES = 20_000;
@@ -58,10 +59,26 @@ export function parseNullDelimitedBuffer(buf: Buffer, truncated = false): string
   return parseNullDelimitedWithMeta(buf, truncated).paths;
 }
 
-function runGitLsFiles(cwd: string, timeoutMs: number): Promise<ScanResult | null> {
+function isInsideGitRepo(cwd: string): boolean {
+  if (process.env.GIT_DIR?.trim()) return true;
+  let current = resolve(cwd);
+  while (true) {
+    if (existsSync(join(current, ".git"))) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+type GitLsFilesResult =
+  | { kind: "ok"; paths: string[]; truncated: boolean }
+  | { kind: "not-git" }
+  | { kind: "error" };
+
+function runGitLsFiles(cwd: string, timeoutMs: number): Promise<GitLsFilesResult> {
   return new Promise((done) => {
     let settled = false;
-    const finish = (result: ScanResult | null) => {
+    const finish = (result: GitLsFilesResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -71,6 +88,89 @@ function runGitLsFiles(cwd: string, timeoutMs: number): Promise<ScanResult | nul
     let proc;
     try {
       proc = spawn("git", ["ls-files", "-co", "--exclude-standard", "-z"], {
+        cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      finish({ kind: "not-git" });
+      return;
+    }
+
+    const killProc = () => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Process may already have exited.
+      }
+    };
+
+    const timer = setTimeout(() => {
+      killProc();
+      finish({ kind: isInsideGitRepo(cwd) ? "error" : "not-git" });
+    }, timeoutMs);
+    timer.unref?.();
+
+    const chunks: Buffer[] = [];
+    let stderrText = "";
+    let totalBytes = 0;
+    let truncated = false;
+    let killedForCap = false;
+
+    proc.stdout.on("data", (chunk: Buffer) => {
+      if (truncated) return;
+      if (totalBytes + chunk.length > MAX_GIT_BYTES) {
+        const remaining = MAX_GIT_BYTES - totalBytes;
+        if (remaining > 0) {
+          chunks.push(chunk.subarray(0, remaining));
+          totalBytes += remaining;
+        }
+        truncated = true;
+        killedForCap = true;
+        killProc();
+        return;
+      }
+      chunks.push(chunk);
+      totalBytes += chunk.length;
+    });
+
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrText.length < 1024) {
+        stderrText += chunk.toString("utf8");
+      }
+    });
+
+    proc.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") {
+        finish({ kind: "not-git" });
+      } else {
+        finish({ kind: isInsideGitRepo(cwd) ? "error" : "not-git" });
+      }
+    });
+    proc.on("close", (code) => {
+      if (code !== 0 && !killedForCap) {
+        const notGit = /not a git repository/i.test(stderrText) || !isInsideGitRepo(cwd);
+        finish({ kind: notGit ? "not-git" : "error" });
+        return;
+      }
+      const res = parseNullDelimitedWithMeta(Buffer.concat(chunks), truncated);
+      finish({ kind: "ok", paths: res.paths, truncated: res.truncated });
+    });
+  });
+}
+
+function runGitDeletedFiles(cwd: string, timeoutMs: number): Promise<Set<string> | null> {
+  return new Promise((done) => {
+    let settled = false;
+    const finish = (result: Set<string> | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done(result);
+    };
+
+    let proc;
+    try {
+      proc = spawn("git", ["ls-files", "-d", "-z"], {
         cwd,
         stdio: ["ignore", "pipe", "ignore"],
       });
@@ -95,20 +195,11 @@ function runGitLsFiles(cwd: string, timeoutMs: number): Promise<ScanResult | nul
 
     const chunks: Buffer[] = [];
     let totalBytes = 0;
-    let truncated = false;
-    let killedForCap = false;
 
     proc.stdout.on("data", (chunk: Buffer) => {
-      if (truncated) return;
       if (totalBytes + chunk.length > MAX_GIT_BYTES) {
-        const remaining = MAX_GIT_BYTES - totalBytes;
-        if (remaining > 0) {
-          chunks.push(chunk.subarray(0, remaining));
-          totalBytes += remaining;
-        }
-        truncated = true;
-        killedForCap = true;
         killProc();
+        finish(null);
         return;
       }
       chunks.push(chunk);
@@ -117,11 +208,12 @@ function runGitLsFiles(cwd: string, timeoutMs: number): Promise<ScanResult | nul
 
     proc.on("error", () => finish(null));
     proc.on("close", (code) => {
-      if (code !== 0 && !killedForCap) {
+      if (code !== 0) {
         finish(null);
         return;
       }
-      finish(parseNullDelimitedWithMeta(Buffer.concat(chunks), truncated));
+      const parsed = parseNullDelimitedBuffer(Buffer.concat(chunks), false);
+      finish(new Set(parsed));
     });
   });
 }
@@ -179,6 +271,7 @@ async function walkFallback(root: string, deadline: number): Promise<ScanResult>
 export class FileIndex {
   readonly cwd: string;
   private entries: IndexedFile[] = [];
+  private refreshGeneration = 0;
   truncated = false;
 
   constructor(cwd: string) {
@@ -190,15 +283,28 @@ export class FileIndex {
   }
 
   async refresh(): Promise<void> {
+    const gen = ++this.refreshGeneration;
     const gitResult = await runGitLsFiles(this.cwd, REFRESH_TIMEOUT_MS);
+    if (gen !== this.refreshGeneration) return;
+
     let paths: string[];
     let truncated: boolean;
-    if (gitResult) {
-      paths = gitResult.paths;
+    if (gitResult.kind === "ok") {
+      const deleted = await runGitDeletedFiles(this.cwd, REFRESH_TIMEOUT_MS);
+      if (gen !== this.refreshGeneration) return;
+      paths =
+        deleted && deleted.size > 0
+          ? gitResult.paths.filter((p) => !deleted.has(p))
+          : gitResult.paths;
       truncated = gitResult.truncated;
+    } else if (gitResult.kind === "error") {
+      // Inside a git repo and git failed or timed out: preserve previous entries
+      // rather than replacing them with an un-ignored fallback walk.
+      return;
     } else {
-      // Give fallback walk its own fresh deadline so a git timeout never starves it.
+      // Give fallback walk its own fresh deadline so a git probe never starves it.
       const walkResult = await walkFallback(this.cwd, Date.now() + REFRESH_TIMEOUT_MS);
+      if (gen !== this.refreshGeneration) return;
       paths = walkResult.paths;
       truncated = walkResult.truncated;
     }

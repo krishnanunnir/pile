@@ -205,6 +205,8 @@ export interface ThemeFns {
   italic: (s: string) => string;
   diffAdd: (s: string) => string;
   diffRemove: (s: string) => string;
+  userBg?: (s: string) => string;
+  codeBg?: (s: string) => string;
 }
 
 // ── CLI Options ─────────────────────────────────────────────────────────────

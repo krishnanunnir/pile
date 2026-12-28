@@ -11,7 +11,6 @@ import type {
   InitializeResponse,
   LoadSessionRequest,
   NewSessionRequest,
-  PermissionOption,
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionConfigOption,
@@ -29,12 +28,14 @@ import type {
   ToolCallLocation,
   ToolCallState,
 } from "../types.js";
+import { pickAutoApproveOption } from "../swarm/manager.js";
 import { createFsHandlers, TerminalManager, type FsHandlers } from "./handlers.js";
 import { resolveSpawnCommand } from "./registry.js";
 
 const CLIENT_NAME = "pile";
 const CLIENT_VERSION = "0.1.0";
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_INACTIVE_SESSIONS = 8;
 const CLOSE_SIGTERM_TIMEOUT_MS = 1500;
 const CLOSE_SIGKILL_TIMEOUT_MS = 500;
@@ -69,30 +70,27 @@ function isTerminalToolStatus(status: string): boolean {
   return status === "completed" || status === "failed";
 }
 
-function pickAutoApproveOption(options: PermissionOption[]): PermissionOption | undefined {
-  return (
-    options.find((o) => o.kind === "allow_once") ??
-    options.find((o) => o.kind === "allow_always") ??
-    options[0]
-  );
-}
-
 function signalChildProcess(
   child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals,
 ): void {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
   if (child.pid && process.platform !== "win32") {
     try {
       process.kill(-child.pid, signal);
       return;
-    } catch {
+    } catch (err) {
+      if (
+        (err as NodeJS.ErrnoException)?.code === "ESRCH" &&
+        (child.exitCode !== null || child.signalCode !== null)
+      ) {
+        return;
+      }
       // Process group may not exist; fall back to direct child kill.
     }
   }
-  child.kill(signal);
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill(signal);
+  }
 }
 
 /**
@@ -119,6 +117,7 @@ export class AcpClient extends EventEmitter {
   private stderrRemainder = "";
   private stderrLines: string[] = [];
   private closePromise: Promise<void> | null = null;
+  private terminalCleanupPromise: Promise<void> | null = null;
 
   constructor(
     agent: ResolvedAgent,
@@ -132,7 +131,7 @@ export class AcpClient extends EventEmitter {
     this.extraEnv = opts?.extraEnv;
     this.initTimeoutMs =
       opts?.initTimeoutMs !== undefined && Number.isFinite(opts.initTimeoutMs) && opts.initTimeoutMs > 0
-        ? opts.initTimeoutMs
+        ? Math.min(Math.floor(opts.initTimeoutMs), MAX_TIMEOUT_MS)
         : DEFAULT_INIT_TIMEOUT_MS;
     this.fsHandlers = createFsHandlers(sandbox);
     this.terminals = new TerminalManager(sandbox.cwd, sandbox);
@@ -274,6 +273,7 @@ export class AcpClient extends EventEmitter {
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
+      ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     this.child = child;
 
@@ -340,8 +340,17 @@ export class AcpClient extends EventEmitter {
             : `Agent process exited with code ${code} before initialize completed`;
         rejectStart(new Error(detail));
       }
+      if (process.platform !== "win32" && child.pid) {
+        try {
+          signalChildProcess(child, "SIGTERM");
+        } catch {
+          // Best-effort cleanup of surviving grandchildren.
+        }
+      }
       this.cancelAllPermissions();
-      this.terminals.cleanup();
+      this.terminalCleanupPromise = this.terminals
+        .cleanupAndWait(CLOSE_SIGTERM_TIMEOUT_MS)
+        .catch(() => {});
       this.closeConnection();
       this.emitEvent({ type: "exit", code, signal });
     });
@@ -868,6 +877,9 @@ export class AcpClient extends EventEmitter {
 
     this.closePromise = (async () => {
       this.cancelAllPermissions();
+      if (this.terminalCleanupPromise) {
+        await this.terminalCleanupPromise;
+      }
       await this.terminals.cleanupAndWait(CLOSE_SIGTERM_TIMEOUT_MS);
       this.closeConnection();
 
@@ -884,6 +896,13 @@ export class AcpClient extends EventEmitter {
       }
 
       if (child.exitCode !== null || child.signalCode !== null) {
+        if (process.platform !== "win32" && child.pid) {
+          try {
+            signalChildProcess(child, "SIGTERM");
+          } catch {
+            // Best-effort cleanup of surviving grandchildren.
+          }
+        }
         return;
       }
 

@@ -1140,6 +1140,13 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       if (!initSettled) {
         rejectStart(new Error(`${detail} before initialize completed`));
       }
+      if (process.platform !== "win32" && child.pid) {
+        try {
+          signalChildProcess(child, "SIGTERM");
+        } catch {
+          // Best-effort cleanup of surviving grandchildren.
+        }
+      }
       this.cancelAllPermissions();
       this.rejectAllPending(this.formatErrorWithStderr(new Error(detail)));
       if (this.child === child) {
@@ -1371,12 +1378,6 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       case "plan": {
         if (typeof item.text === "string" && item.text.length > 0) {
           this.emitEvent({ type: "agent_chunk", sessionId, text: item.text });
-          session.plan.push({
-            content: item.text,
-            priority: "medium",
-            status: mapPlanStatus(item.status),
-          });
-          this.emitEvent({ type: "plan", sessionId, entries: [...session.plan] });
         }
         break;
       }
@@ -2083,33 +2084,35 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           if (typeof c.diff === "string" && c.diff.length > 0) {
             const cleanedDiff = c.diff.replace(/\r?\n\r?\nMoved to:[^\r\n]*\r?\n?$/, "");
             const targetPath = movePath ?? filePath ?? "file";
-            const parsed = parseSimpleUnifiedDiff(cleanedDiff);
             if (rawKind === "add") {
               diffBlocks.push({
                 type: "diff",
                 path: targetPath,
                 oldText: null,
-                newText: parsed ? parsed.newText : cleanedDiff,
+                newText: cleanedDiff,
               });
             } else if (rawKind === "delete") {
               diffBlocks.push({
                 type: "diff",
                 path: targetPath,
-                oldText: parsed ? parsed.oldText : cleanedDiff,
+                oldText: cleanedDiff,
                 newText: "",
               });
-            } else if (parsed) {
-              diffBlocks.push({
-                type: "diff",
-                path: targetPath,
-                oldText: parsed.oldText,
-                newText: parsed.newText,
-              });
-              if (movePath && filePath && movePath !== filePath) {
-                diffBlocks.push(textContent(`diff -- ${header}`));
-              }
             } else {
-              diffBlocks.push(textContent(`diff -- ${header}\n${cleanedDiff}`));
+              const parsed = parseSimpleUnifiedDiff(cleanedDiff);
+              if (parsed) {
+                diffBlocks.push({
+                  type: "diff",
+                  path: targetPath,
+                  oldText: parsed.oldText,
+                  newText: parsed.newText,
+                });
+                if (movePath && filePath && movePath !== filePath) {
+                  diffBlocks.push(textContent(`diff -- ${header}`));
+                }
+              } else {
+                diffBlocks.push(textContent(`diff -- ${header}\n${cleanedDiff}`));
+              }
             }
           } else if (movePath || rawKind === "delete" || rawKind === "add") {
             diffBlocks.push(textContent(`diff -- ${header}`));

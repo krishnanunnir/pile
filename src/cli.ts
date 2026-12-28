@@ -6,6 +6,12 @@ import { fileURLToPath } from "node:url";
 
 import type { AcpEvent, AgentDriver, CliOptions, ResolvedAgent, SessionState } from "./types.js";
 
+process.stdout.on("error", (err) => {
+  if ((err as NodeJS.ErrnoException).code === "EPIPE") {
+    process.exit(0);
+  }
+});
+
 function getVersion(): string {
   try {
     const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -447,27 +453,83 @@ async function createConnectedSession(
   }
 }
 
-function splitSwarmPipes(input: string): string[] {
-  const parts: string[] = [];
-  let buf = "";
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === "\\" && input[i + 1] === "|") {
-      buf += "|";
-      i++;
-      continue;
-    }
-    if (ch === "|") {
-      const trimmed = buf.trim();
-      if (trimmed) parts.push(trimmed);
-      buf = "";
-      continue;
-    }
-    buf += ch;
+function requireNonFlagValue(argv: string[], index: number, flag: string): string {
+  const val = argv[index];
+  if (index >= argv.length || val === undefined || val === "" || val.startsWith("-")) {
+    throw new Error(`Missing value for ${flag}`);
   }
-  const tail = buf.trim();
-  if (tail) parts.push(tail);
-  return parts;
+  return val;
+}
+
+function extractSwarmSubcommand(
+  rawArgv: string[],
+): { swarmArgv: string[] } | { error: string } | null {
+  const forwarded: string[] = [];
+  const swarmSupportedBool = new Set(["-y", "--yes", "--auto-approve", "--yolo", "--no-sandbox"]);
+  const swarmSupportedValue = new Set(["-a", "--agent", "-C", "--cwd"]);
+  const singleValueFlags = new Set(["-m", "--model", "--mode", "--theme", "--config-dir", "-p", "--prompt", "--print", "-r", "--resume"]);
+  const unsupportedBeforeSwarm: string[] = [];
+
+  for (let i = 0; i < rawArgv.length; i++) {
+    const rawArg = rawArgv[i];
+    if (rawArg === "--") return null;
+
+    let arg = rawArg;
+    let inlineValue: string | undefined;
+    if (rawArg.startsWith("--")) {
+      const eqIdx = rawArg.indexOf("=");
+      if (eqIdx !== -1) {
+        arg = rawArg.slice(0, eqIdx);
+        inlineValue = rawArg.slice(eqIdx + 1);
+      }
+    }
+
+    if (swarmSupportedBool.has(arg)) {
+      if (inlineValue !== undefined) return null;
+      forwarded.push(arg);
+      continue;
+    }
+
+    if (swarmSupportedValue.has(arg)) {
+      if (inlineValue !== undefined) {
+        if (inlineValue === "") return null;
+        forwarded.push(arg, inlineValue);
+      } else {
+        const next = rawArgv[i + 1];
+        if (next === undefined || next === "" || next.startsWith("-")) return null;
+        forwarded.push(arg, next);
+        i++;
+      }
+      continue;
+    }
+
+    if (singleValueFlags.has(arg)) {
+      unsupportedBeforeSwarm.push(arg);
+      if (inlineValue === undefined) {
+        if (i + 1 >= rawArgv.length) return null;
+        i++;
+      }
+      continue;
+    }
+
+    if (rawArg.startsWith("-")) {
+      unsupportedBeforeSwarm.push(arg);
+      continue;
+    }
+
+    if (rawArg === "swarm") {
+      if (unsupportedBeforeSwarm.length > 0) {
+        return {
+          error: `Flag '${unsupportedBeforeSwarm[0]}' cannot be combined with 'pile swarm'. Pass swarm options after 'swarm'.`,
+        };
+      }
+      return { swarmArgv: [...forwarded, ...rawArgv.slice(i + 1)] };
+    }
+
+    return null;
+  }
+
+  return null;
 }
 
 async function runSwarmCli(argv: string[]): Promise<number> {
@@ -509,9 +571,9 @@ async function runSwarmCli(argv: string[]): Promise<number> {
     } else if (arg === "--no-sandbox") {
       noSandbox = true;
     } else if (arg === "-a" || arg === "--agent") {
-      agentOverride = requireValue(argv, ++i, arg);
+      agentOverride = requireNonFlagValue(argv, ++i, arg);
     } else if (arg === "-C" || arg === "--cwd") {
-      cwd = path.resolve(requireValue(argv, ++i, arg));
+      cwd = path.resolve(requireNonFlagValue(argv, ++i, arg));
     } else if (arg.startsWith("-")) {
       process.stderr.write(`Unknown swarm flag: ${arg}\n`);
       return 1;
@@ -563,8 +625,9 @@ async function runSwarmCli(argv: string[]): Promise<number> {
   }
 
   const rawPrompt = positional.join(" ").trim();
-  const parts = splitSwarmPipes(rawPrompt);
-  if (parts.length === 0) {
+  const { SwarmManager, parseSwarmSegments } = await import("./swarm/manager.js");
+  const segments = parseSwarmSegments(rawPrompt);
+  if (segments.length === 0) {
     process.stderr.write("Usage: pile swarm [--worktree] [--keep] [--yes] \"<task1> | <task2>\"\n");
     return 1;
   }
@@ -576,7 +639,6 @@ async function runSwarmCli(argv: string[]): Promise<number> {
   }
 
   const { findAgent, pickDefaultAgent, resolveAgents } = await import("./acp/registry.js");
-  const { SwarmManager } = await import("./swarm/manager.js");
   const agents = resolveAgents();
   const settings = loadSettings(pileHome);
   const defaultAgent = agentOverride
@@ -586,23 +648,17 @@ async function runSwarmCli(argv: string[]): Promise<number> {
       : pickDefaultAgent(agents);
 
   const specs = [];
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    let workerName = `worker-${i + 1}`;
-    let agent = defaultAgent;
-    let taskPrompt = part;
-    const namedMatch = /^@([\w.-]+)=([\w.-]+):\s*([\s\S]+)$/.exec(part);
-    const prefixMatch = !namedMatch ? /^@([\w.-]+):\s*([\s\S]+)$/.exec(part) : null;
-    if (namedMatch) {
-      workerName = namedMatch[1];
-      agent = findAgent(namedMatch[2], agents);
-      taskPrompt = namedMatch[3].trim();
-    } else if (prefixMatch) {
-      agent = findAgent(prefixMatch[1], agents);
-      taskPrompt = prefixMatch[2].trim();
-    }
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const workerName = seg.name ?? `worker-${i + 1}`;
+    const agent = seg.agentId ? findAgent(seg.agentId, agents) : defaultAgent;
+    const taskPrompt = seg.prompt;
     if (!agent) {
-      process.stderr.write(`Unknown agent for swarm task ${i + 1}.\n`);
+      const requested = seg.agentId ?? agentOverride ?? settings.defaultAgent;
+      const detail = requested ? ` '${requested}'` : "";
+      process.stderr.write(
+        `Unknown agent${detail} for swarm task ${i + 1}. Run 'pile --list-agents' to see discovered ACP agents.\n`,
+      );
       return 1;
     }
     if (!agent.available) {
@@ -641,8 +697,10 @@ async function runSwarmCli(argv: string[]): Promise<number> {
   };
   const onSigint = () => onSignal(130);
   const onSigterm = () => onSignal(143);
+  const onSighup = () => onSignal(129);
   process.on("SIGINT", onSigint);
   process.on("SIGTERM", onSigterm);
+  process.on("SIGHUP", onSighup);
 
   const offBoard = manager.onBoardMessage((msg) => {
     const target = msg.to.length > 0 ? ` -> ${msg.to.map((t) => `@${t}`).join(" ")}` : "";
@@ -685,6 +743,7 @@ async function runSwarmCli(argv: string[]): Promise<number> {
   } finally {
     process.off("SIGINT", onSigint);
     process.off("SIGTERM", onSigterm);
+    process.off("SIGHUP", onSighup);
     offBoard();
     await manager.close().catch(() => {});
   }
@@ -692,9 +751,15 @@ async function runSwarmCli(argv: string[]): Promise<number> {
 
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
-  if (rawArgv[0] === "swarm") {
+  const swarmDispatch = extractSwarmSubcommand(rawArgv);
+  if (swarmDispatch) {
+    if ("error" in swarmDispatch) {
+      process.stderr.write(`${swarmDispatch.error}\n`);
+      process.exitCode = 1;
+      return;
+    }
     try {
-      process.exitCode = await runSwarmCli(rawArgv.slice(1));
+      process.exitCode = await runSwarmCli(swarmDispatch.swarmArgv);
     } catch (err) {
       process.stderr.write(`${(err as Error).message}\n`);
       process.exitCode = 1;
@@ -848,6 +913,25 @@ async function main(): Promise<void> {
     }, HEADLESS_CONNECT_TIMEOUT_MS);
     timer.unref?.();
     let pendingHeadlessClient: AgentDriver | undefined;
+    let connectInterrupted = false;
+    let connectSignalCode: number | undefined;
+    const onConnectSignal = (code: number) => {
+      if (connectInterrupted) {
+        process.exit(code);
+      }
+      connectInterrupted = true;
+      connectSignalCode = code;
+      connectTimeout.abort();
+      void (pendingHeadlessClient?.close().catch(() => {}) ?? Promise.resolve()).finally(() => {
+        process.exit(code);
+      });
+    };
+    const onConnectSigint = () => onConnectSignal(130);
+    const onConnectSigterm = () => onConnectSignal(143);
+    const onConnectSighup = () => onConnectSignal(129);
+    process.on("SIGINT", onConnectSigint);
+    process.on("SIGTERM", onConnectSigterm);
+    process.on("SIGHUP", onConnectSighup);
     process.stderr.write(`connecting to ${selected.id}…\n`);
     try {
       connected = await Promise.race([
@@ -869,11 +953,18 @@ async function main(): Promise<void> {
       ]);
     } catch (err) {
       await pendingHeadlessClient?.close().catch(() => {});
+      if (connectInterrupted) {
+        process.exitCode = connectSignalCode ?? 130;
+        return;
+      }
       process.stderr.write(`Failed to start agent '${selected.id}': ${(err as Error).message}\n`);
       process.exitCode = 1;
       return;
     } finally {
       clearTimeout(timer);
+      process.off("SIGINT", onConnectSigint);
+      process.off("SIGTERM", onConnectSigterm);
+      process.off("SIGHUP", onConnectSighup);
     }
 
     const prefix = connected.needsPromptPrefix ? sysAppend : undefined;

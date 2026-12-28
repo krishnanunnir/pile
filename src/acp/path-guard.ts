@@ -7,7 +7,7 @@ const MAX_SYMLINK_DEPTH = 16;
 const IS_CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 
 const ALLOWED_ENV_BASENAMES = new Set([".env.example", ".env.sample"]);
-const DENIED_CREDENTIAL_BASENAMES = new Set([".npmrc", ".pypirc", ".netrc"]);
+const DENIED_CREDENTIAL_BASENAMES = new Set([".npmrc", ".pypirc", ".netrc", "_netrc"]);
 
 const realpathNative =
   typeof fs.realpathSync.native === "function" ? fs.realpathSync.native : fs.realpathSync;
@@ -22,9 +22,14 @@ export interface RealPathResult {
   ok: boolean;
 }
 
+function splitPathSegments(raw: string): string[] {
+  return raw.split(/[\\/]+/).filter((s) => s.length > 0 && s !== ".");
+}
+
 /**
  * Resolve a path as far as existing ancestors allow so symlink escapes (including
- * dangling symlinks whose target does not yet exist) are caught reliably.
+ * dangling symlinks whose target does not yet exist and `..` segments following an
+ * intermediate symlink) are caught reliably.
  * Returns `{ ok: false }` on symlink loops (`ELOOP`) or depth exhaustion so callers
  * can fail closed.
  */
@@ -37,47 +42,64 @@ export function resolveRealPathBestEffort(
   if (depth > MAX_SYMLINK_DEPTH) {
     return { path: abs, ok: false };
   }
+
+  // Walk segments step-by-step before collapsing `..` so `symlink/../secret`
+  // expands `symlink` first instead of letting `path.resolve` collapse it lexically.
+  const parsedRoot = path.parse(targetPath).root;
+  let current = parsedRoot || process.cwd();
+  const queue = splitPathSegments(parsedRoot ? targetPath.slice(parsedRoot.length) : targetPath);
+  let remainingDepth = MAX_SYMLINK_DEPTH - depth;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+    const candidate = current.endsWith(path.sep) ? current + seg : current + path.sep + seg;
+    try {
+      const st = fs.lstatSync(candidate);
+      if (st.isSymbolicLink()) {
+        if (remainingDepth <= 0) {
+          return { path: abs, ok: false };
+        }
+        const linkKey = normalizeForCompare(candidate);
+        if (seen.has(linkKey)) {
+          return { path: abs, ok: false };
+        }
+        seen.add(linkKey);
+        remainingDepth--;
+        const linkTarget = fs.readlinkSync(candidate);
+        const linkRoot = path.parse(linkTarget).root;
+        const linkSegs = splitPathSegments(
+          linkRoot ? linkTarget.slice(linkRoot.length) : linkTarget,
+        );
+        if (linkRoot) {
+          current = linkRoot;
+        }
+        queue.unshift(...linkSegs);
+        continue;
+      }
+      current = candidate;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ELOOP") {
+        return { path: abs, ok: false };
+      }
+      // Remaining segments do not exist yet; join lexically onto the resolved prefix.
+      return {
+        path: path.resolve(current, seg, ...queue),
+        ok: true,
+      };
+    }
+  }
+
   try {
-    return { path: realpathNative(abs), ok: true };
+    return { path: realpathNative(current), ok: true };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ELOOP") {
       return { path: abs, ok: false };
     }
-    // Walk upward until an existing entry (possibly a dangling symlink) is found.
-    const tail: string[] = [];
-    let current = abs;
-    while (true) {
-      try {
-        const st = fs.lstatSync(current);
-        if (st.isSymbolicLink()) {
-          const linkKey = normalizeForCompare(current);
-          if (seen.has(linkKey)) {
-            return { path: abs, ok: false };
-          }
-          seen.add(linkKey);
-          const linkTarget = fs.readlinkSync(current);
-          const resolvedLink = path.resolve(path.dirname(current), linkTarget);
-          const next = tail.length > 0 ? path.join(resolvedLink, ...tail) : resolvedLink;
-          return resolveRealPathBestEffort(next, depth + 1, seen);
-        }
-        const realCurrent = realpathNative(current);
-        return {
-          path: tail.length > 0 ? path.join(realCurrent, ...tail) : realCurrent,
-          ok: true,
-        };
-      } catch (innerErr) {
-        if ((innerErr as NodeJS.ErrnoException)?.code === "ELOOP") {
-          return { path: abs, ok: false };
-        }
-        // Keep walking upward.
-      }
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return { path: abs, ok: true };
-      }
-      tail.unshift(path.basename(current));
-      current = parent;
-    }
+    return { path: current, ok: true };
   }
 }
 
@@ -142,7 +164,7 @@ function isSinglePathDeniedRead(candidate: string, deniedDirs: string[]): boolea
  */
 export function isPathDeniedRead(absPath: string): boolean {
   const normalized = path.resolve(absPath);
-  const resolved = resolveRealPathBestEffort(normalized);
+  const resolved = resolveRealPathBestEffort(absPath);
   if (!resolved.ok) {
     return true;
   }
@@ -158,15 +180,14 @@ export function isPathDeniedRead(absPath: string): boolean {
  * Always rejects paths denied by `isPathDeniedRead` (including unresolvable symlink chains).
  */
 export function isPathAllowedWrite(absPath: string, opts: SandboxOptions): boolean {
-  const normalized = path.resolve(absPath);
-  if (isPathDeniedRead(normalized)) {
+  if (isPathDeniedRead(absPath)) {
     return false;
   }
   if (!opts.enabled) {
     return true;
   }
 
-  const resolved = resolveRealPathBestEffort(normalized);
+  const resolved = resolveRealPathBestEffort(absPath);
   if (!resolved.ok) {
     return false;
   }

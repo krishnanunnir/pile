@@ -54,7 +54,7 @@ const PASTE_COLLAPSE_LINES = 4;
 const PASTE_COLLAPSE_CHARS = 400;
 const TAB_DISPLAY_WIDTH = 4;
 const TAB_DISPLAY = " ".repeat(TAB_DISPLAY_WIDTH);
-const PROMPT_TEXT = "› ";
+const PROMPT_TEXT = "❯ ";
 const CONTINUATION_TEXT = "  ";
 const DEFAULT_AUTOCOMPLETE_MAX_VISIBLE = 6;
 const MAX_HISTORY = 200;
@@ -1054,6 +1054,25 @@ export class Editor implements Component {
       return;
     }
 
+    // For / completions on Enter, accept only exact or prefix matches so fuzzy
+    // false-positives (e.g. /qt -> /quit, /nw -> /new) never execute the wrong command.
+    if (fromEnter && prefix.startsWith("/")) {
+      const query = prefix.toLowerCase();
+      const rawQuery = prefix.slice(1).toLowerCase();
+      if (rawQuery.length > 0) {
+        const isExactOrPrefix = (candidate: string): boolean => {
+          const c = candidate.toLowerCase();
+          const stripped = c.startsWith("/") ? c.slice(1) : c;
+          return c.startsWith(query) || stripped.startsWith(rawQuery);
+        };
+        if (!isExactOrPrefix(item.label) && !isExactOrPrefix(item.value)) {
+          this.dismissAutocomplete();
+          this.submit();
+          return;
+        }
+      }
+    }
+
     // For @ completions on Enter, accept only if item value/label contains the query substring;
     // otherwise dismiss the popup and submit so fuzzy false-positives never hijack Enter.
     // Tab always accepts full fuzzy matches.
@@ -1493,7 +1512,10 @@ export class Editor implements Component {
     const out: string[] = [];
 
     const padX = safeWidth >= 6 ? Math.min(this.paddingX, Math.floor((safeWidth - 4) / 2)) : 0;
+    const boxed = padX >= 2;
     const padStr = " ".repeat(padX);
+    const leftFrame = boxed ? `${theme.borderColor("│")}${" ".repeat(padX - 1)}` : padStr;
+    const rightFrame = boxed ? `${" ".repeat(padX - 1)}${theme.borderColor("│")}` : "";
     const innerWidth = Math.max(1, safeWidth - padX * 2);
     const showPrompt = innerWidth >= 3;
     const prefixWidth = showPrompt ? 2 : 0;
@@ -1505,21 +1527,36 @@ export class Editor implements Component {
         ? theme.prompt(PROMPT_TEXT)
         : PROMPT_TEXT
       : "";
+    const promptActualWidth = visibleWidth(promptStyled);
     const indentStyled = showPrompt ? CONTINUATION_TEXT : "";
 
-    const border = theme.borderColor("─".repeat(safeWidth));
-    out.push(this.fitLine(border, safeWidth));
+    const wrapRow = (content: string): string => {
+      if (!boxed) {
+        return this.fitLine(`${padStr}${content}`, safeWidth);
+      }
+      const fitted =
+        visibleWidth(content) > innerWidth
+          ? truncateToWidth(content, innerWidth, "…")
+          : content;
+      const trail = " ".repeat(Math.max(0, innerWidth - visibleWidth(fitted)));
+      return this.fitLine(`${leftFrame}${fitted}${trail}${rightFrame}`, safeWidth);
+    };
+
+    const topBorder = boxed
+      ? theme.borderColor(`╭${"─".repeat(Math.max(0, safeWidth - 2))}╮`)
+      : theme.borderColor("─".repeat(safeWidth));
+    out.push(this.fitLine(topBorder, safeWidth));
 
     const isEmpty = this.lines.length === 1 && this.lines[0].length === 0;
     if (isEmpty && this.placeholder) {
       this.scrollOffset = 0;
       const stylePlaceholder = theme.placeholder ?? theme.borderColor;
-      const availableForPlaceholder = Math.max(0, contentWidth - 1);
+      const availableForPlaceholder = Math.max(0, innerWidth - promptActualWidth - 1);
       const placeholderText =
         availableForPlaceholder > 0
           ? stylePlaceholder(truncateToWidth(this.placeholder, availableForPlaceholder, "…"))
           : "";
-      out.push(this.fitLine(`${padStr}${promptStyled}\x1b[7m \x1b[27m${placeholderText}`, safeWidth));
+      out.push(wrapRow(`${promptStyled}\x1b[7m \x1b[27m${placeholderText}`));
     } else {
       const { rows: allVisualRows, cursorVisualIdx } = this.buildVisualRows(contentWidth);
       const termRows = this.tui?.terminal?.rows ?? 24;
@@ -1559,10 +1596,7 @@ export class Editor implements Component {
 
       if (winStart > 0) {
         out.push(
-          this.fitLine(
-            `${padStr}${indentStyled}${theme.selectList.scrollInfo(`↑ ${winStart} more`)}`,
-            safeWidth,
-          ),
+          wrapRow(`${indentStyled}${theme.selectList.scrollInfo(`↑ ${winStart} more`)}`),
         );
       }
 
@@ -1573,47 +1607,59 @@ export class Editor implements Component {
           vi === cursorVisualIdx
             ? renderRowWithCursor(row.text, row.startCol, this.cursorCol)
             : expandTabsForDisplay(row.text);
-        out.push(this.fitLine(`${padStr}${prefix}${body}`, safeWidth));
+        out.push(wrapRow(`${prefix}${body}`));
       }
 
       const below = allVisualRows.length - winEnd;
       if (below > 0) {
         out.push(
-          this.fitLine(
-            `${padStr}${indentStyled}${theme.selectList.scrollInfo(`↓ ${below} more`)}`,
-            safeWidth,
-          ),
+          wrapRow(`${indentStyled}${theme.selectList.scrollInfo(`↓ ${below} more`)}`),
         );
       }
     }
 
     // Inline autocomplete popup directly below composer content
     if (this.isShowingAutocomplete()) {
-      const popupLines = this.renderAutocomplete(theme, safeWidth, padStr, prefixWidth);
+      const divider = boxed
+        ? theme.borderColor(`├${"─".repeat(Math.max(0, safeWidth - 2))}┤`)
+        : theme.borderColor("─".repeat(safeWidth));
+      out.push(this.fitLine(divider, safeWidth));
+      const popupLines = this.renderAutocomplete(theme, innerWidth, prefixWidth);
       for (const line of popupLines) {
-        out.push(this.fitLine(line, safeWidth));
+        out.push(wrapRow(line));
       }
     }
 
     if (this.hasStash() && safeWidth >= 14) {
       const hint = " stashed ";
       const hintW = visibleWidth(hint);
-      const fill = Math.max(0, safeWidth - hintW - 1);
-      const bottomBorder =
-        theme.borderColor("─".repeat(fill)) +
-        theme.selectList.scrollInfo(hint) +
-        theme.borderColor("─");
-      out.push(this.fitLine(bottomBorder, safeWidth));
+      if (boxed) {
+        const fill = Math.max(0, safeWidth - 2 - hintW - 1);
+        const bottomBorder =
+          theme.borderColor(`╰${"─".repeat(fill)}`) +
+          theme.selectList.scrollInfo(hint) +
+          theme.borderColor("─╯");
+        out.push(this.fitLine(bottomBorder, safeWidth));
+      } else {
+        const fill = Math.max(0, safeWidth - hintW - 1);
+        const bottomBorder =
+          theme.borderColor("─".repeat(fill)) +
+          theme.selectList.scrollInfo(hint) +
+          theme.borderColor("─");
+        out.push(this.fitLine(bottomBorder, safeWidth));
+      }
     } else {
-      out.push(this.fitLine(border, safeWidth));
+      const bottomBorder = boxed
+        ? theme.borderColor(`╰${"─".repeat(Math.max(0, safeWidth - 2))}╯`)
+        : theme.borderColor("─".repeat(safeWidth));
+      out.push(this.fitLine(bottomBorder, safeWidth));
     }
     return out;
   }
 
   private renderAutocomplete(
     theme: EditorTheme,
-    width: number,
-    padStr: string,
+    usable: number,
     prefixWidth: number,
   ): string[] {
     const items = this.autocompleteItems;
@@ -1627,13 +1673,12 @@ export class Editor implements Component {
     }
     const end = Math.min(total, start + maxVis);
 
-    const padX = padStr.length;
-    const usable = Math.max(1, width - padX * 2);
     const leftIndent = prefixWidth > 0 && usable > 4 ? " ".repeat(Math.max(0, prefixWidth - 2)) : "";
     const rowWidth = Math.max(1, usable - visibleWidth(leftIndent));
 
+    const labelCap = Math.max(8, Math.floor(rowWidth * 0.45));
     const maxLabelWidth = Math.min(
-      Math.max(8, Math.floor(rowWidth * 0.45)),
+      labelCap,
       items.slice(start, end).reduce((m, it) => Math.max(m, visibleWidth(it.label)), 0),
     );
 
@@ -1644,7 +1689,10 @@ export class Editor implements Component {
       const marker = selected ? theme.selectList.selectedPrefix("▸ ") : "  ";
       const markerW = 2;
 
-      const labelRaw = truncateToWidth(item.label, Math.max(1, rowWidth - markerW), "…");
+      const labelMax = item.description
+        ? Math.max(1, Math.min(maxLabelWidth, labelCap, rowWidth - markerW))
+        : Math.max(1, rowWidth - markerW);
+      const labelRaw = truncateToWidth(item.label, labelMax, "…");
       const labelW = visibleWidth(labelRaw);
       const labelStyled = selected ? theme.selectList.selectedText(labelRaw) : labelRaw;
 
@@ -1658,13 +1706,14 @@ export class Editor implements Component {
         }
       }
 
-      lines.push(`${padStr}${leftIndent}${marker}${labelStyled}${descPart}`);
+      lines.push(`${leftIndent}${marker}${labelStyled}${descPart}`);
     }
 
     if (total > maxVis) {
-      const info = `(${start + 1}-${end}/${total})`;
+      const arrows = `${start > 0 ? "↑ " : ""}${end < total ? "↓ " : ""}`;
+      const info = `${arrows}(${start + 1}-${end}/${total})`;
       const infoStyled = theme.selectList.scrollInfo(`  ${info}`);
-      lines.push(`${padStr}${leftIndent}${infoStyled}`);
+      lines.push(`${leftIndent}${infoStyled}`);
     }
 
     return lines;

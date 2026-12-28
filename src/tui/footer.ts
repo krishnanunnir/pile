@@ -271,15 +271,24 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
       ? { ...info, elapsedMs: Math.max(0, Date.now() - info.busyStartedAt) }
       : info;
   const cue = formatStatusCue(effectiveInfo, theme);
-  const folder = theme.muted(formatFolder(effectiveInfo.cwd));
-  const branch = effectiveInfo.branch
-    ? theme.muted(effectiveInfo.branch) + (effectiveInfo.dirty ? theme.warning("*") : "")
+  const maxFolderWidth = width <= 50 ? 14 : 22;
+  const maxBranchWidth = width <= 50 ? 12 : 20;
+  const folder = theme.text(truncateToWidth(formatFolder(effectiveInfo.cwd), maxFolderWidth, "…"));
+  const rawBranch = effectiveInfo.branch
+    ? truncateToWidth(effectiveInfo.branch, maxBranchWidth, "…")
     : undefined;
-  const agentModel = effectiveInfo.model
-    ? theme.dim(`${effectiveInfo.agentId}/${effectiveInfo.model}`)
-    : effectiveInfo.agentId
-      ? theme.dim(effectiveInfo.agentId)
-      : undefined;
+  const branch = rawBranch
+    ? theme.muted(rawBranch) + (effectiveInfo.dirty ? theme.warning("*") : "")
+    : undefined;
+  const agentModelText = effectiveInfo.model
+    ? effectiveInfo.agentId &&
+      effectiveInfo.model.toLowerCase().startsWith(effectiveInfo.agentId.toLowerCase())
+      ? effectiveInfo.model
+      : effectiveInfo.agentId
+        ? `${effectiveInfo.agentId}/${effectiveInfo.model}`
+        : effectiveInfo.model
+    : effectiveInfo.agentId || undefined;
+  const agentModel = agentModelText ? theme.dim(agentModelText) : undefined;
   const agentOnly = effectiveInfo.agentId ? theme.dim(effectiveInfo.agentId) : undefined;
   const thinking = effectiveInfo.thinking ? theme.dim(effectiveInfo.thinking) : undefined;
   const ctxPct = computeContextPct(effectiveInfo);
@@ -319,27 +328,34 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
 
   // Keep `cue` in every non-minimal candidate; drop `thinking` first;
   // shorten `agent/model` to `agentId`; when ctx >= 75%, keep ctx ahead of branch & model.
+  // Pair `agentOnly` + `ctx` + `cost` ahead of no-cost `agentModel` on medium-narrow widths.
   const candidates: Array<Array<string | undefined>> = ctxHigh
     ? [
         [cue, folder, branch, agentModel, thinking, ctx, cost],
         [cue, folder, branch, agentModel, ctx, cost],
+        [cue, folder, branch, agentOnly, ctx, cost],
+        [cue, folder, agentOnly, ctx, cost],
         [cue, folder, branch, agentModel, ctx],
         [cue, folder, branch, agentOnly, ctx],
         [cue, folder, agentOnly, ctx],
         [cue, folder, ctx],
         [cue, folder, branch],
         [cue, folder],
+        [cue],
         [folder],
       ]
     : [
         [cue, folder, branch, agentModel, thinking, ctx, cost],
         [cue, folder, branch, agentModel, ctx, cost],
+        [cue, folder, branch, agentOnly, ctx, cost],
+        [cue, folder, agentOnly, ctx, cost],
         [cue, folder, branch, agentModel, ctx],
         [cue, folder, branch, agentOnly, ctx],
         [cue, folder, branch, agentOnly],
         [cue, folder, agentOnly],
         [cue, folder, branch],
         [cue, folder],
+        [cue],
         [folder],
       ];
 

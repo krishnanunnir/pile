@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { findPileHome } from "../env/config.js";
@@ -124,6 +124,62 @@ export async function createWorktree(opts: {
   };
 }
 
+function isMaxBufferError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: string; message?: string };
+  return (
+    e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
+    (typeof e.message === "string" && e.message.toLowerCase().includes("maxbuffer"))
+  );
+}
+
+interface PorcelainWorktreeEntry {
+  path: string;
+  head?: string;
+  branch?: string;
+}
+
+async function listGitWorktreesPorcelain(repoRoot: string): Promise<PorcelainWorktreeEntry[]> {
+  const { stdout } = await runGit(repoRoot, ["worktree", "list", "--porcelain"]);
+  const entries: PorcelainWorktreeEntry[] = [];
+  let current: PorcelainWorktreeEntry | undefined;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (current) {
+        entries.push(current);
+        current = undefined;
+      }
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      if (current) entries.push(current);
+      current = { path: path.resolve(line.slice("worktree ".length).trim()) };
+    } else if (current && line.startsWith("HEAD ")) {
+      current.head = line.slice("HEAD ".length).trim();
+    } else if (current && line.startsWith("branch ")) {
+      const ref = line.slice("branch ".length).trim();
+      current.branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+    }
+  }
+  if (current) entries.push(current);
+  return entries;
+}
+
+function normalizeWorktreePathForCompare(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    try {
+      return path.join(realpathSync(parent), path.basename(resolved));
+    } catch {
+      return resolved;
+    }
+  }
+}
+
 export async function getWorktreeStatus(wtPath: string): Promise<WorktreeStatus> {
   const resolved = path.resolve(wtPath);
   if (!existsSync(resolved)) {
@@ -147,50 +203,75 @@ export async function getWorktreeStatus(wtPath: string): Promise<WorktreeStatus>
   }
 
   let changedFiles: string[] = [];
-  let untrackedCount = 0;
+  const untrackedFiles: string[] = [];
   try {
     const res = await runGit(resolved, ["status", "--porcelain"]);
     for (const line of res.stdout.split(/\r?\n/)) {
       if (!line.trim()) continue;
-      if (line.startsWith("??")) untrackedCount++;
       const filePart = line.slice(3).trim();
-      if (filePart) changedFiles.push(filePart);
+      if (filePart) {
+        changedFiles.push(filePart);
+        if (line.startsWith("??")) untrackedFiles.push(filePart);
+      }
     }
   } catch {
     changedFiles = [];
   }
+  const untrackedCount = untrackedFiles.length;
 
   let diffStat = "";
   let diffPreview = "";
+  const statParts: string[] = [];
+  let statTooLarge = false;
   try {
-    const statParts: string[] = [];
     const stagedStat = await runGit(resolved, ["diff", "--cached", "--stat"]);
     if (stagedStat.stdout.trim()) statParts.push(`[staged]\n${stagedStat.stdout.trimEnd()}`);
-    const unstagedStat = await runGit(resolved, ["diff", "--stat"]);
-    if (unstagedStat.stdout.trim()) statParts.push(unstagedStat.stdout.trimEnd());
-    diffStat = statParts.join("\n");
-  } catch {
-    diffStat = "";
+  } catch (err) {
+    if (isMaxBufferError(err)) statTooLarge = true;
   }
   try {
-    const diffParts: string[] = [];
-    const stagedRes = await runGit(resolved, ["diff", "--cached"]);
-    if (stagedRes.stdout.trim()) diffParts.push(stagedRes.stdout.trimEnd());
-    const unstagedRes = await runGit(resolved, ["diff"]);
-    if (unstagedRes.stdout.trim()) diffParts.push(unstagedRes.stdout.trimEnd());
-    const combinedDiff = diffParts.join("\n");
-    const rawLines = combinedDiff ? combinedDiff.split(/\r?\n/) : [];
-    if (rawLines.length > MAX_DIFF_PREVIEW_LINES) {
-      diffPreview = [
-        ...rawLines.slice(0, MAX_DIFF_PREVIEW_LINES),
-        `… (+${rawLines.length - MAX_DIFF_PREVIEW_LINES} more diff lines)`,
-      ].join("\n");
-    } else {
-      diffPreview = combinedDiff;
-    }
-  } catch {
-    diffPreview = "";
+    const unstagedStat = await runGit(resolved, ["diff", "--stat"]);
+    if (unstagedStat.stdout.trim()) statParts.push(unstagedStat.stdout.trimEnd());
+  } catch (err) {
+    if (isMaxBufferError(err)) statTooLarge = true;
   }
+  if (statTooLarge) {
+    statParts.push("(diff too large to preview)");
+  }
+  if (untrackedFiles.length > 0) {
+    statParts.push(`[untracked]\n${untrackedFiles.map((f) => ` ${f}`).join("\n")}`);
+  }
+  diffStat = statParts.join("\n");
+
+  const diffParts: string[] = [];
+  let diffTooLarge = false;
+  for (const args of [
+    ["diff", "--cached"],
+    ["diff"],
+  ]) {
+    try {
+      const res = await runGit(resolved, args);
+      if (res.stdout.trim()) diffParts.push(res.stdout.trimEnd());
+    } catch (err) {
+      if (isMaxBufferError(err)) diffTooLarge = true;
+    }
+  }
+  const combinedDiff = diffParts.join("\n");
+  const rawLines = combinedDiff ? combinedDiff.split(/\r?\n/) : [];
+  const previewLines =
+    rawLines.length > MAX_DIFF_PREVIEW_LINES
+      ? [
+          ...rawLines.slice(0, MAX_DIFF_PREVIEW_LINES),
+          `… (+${rawLines.length - MAX_DIFF_PREVIEW_LINES} more diff lines)`,
+        ]
+      : rawLines;
+  if (diffTooLarge) {
+    previewLines.push("(diff too large to preview)");
+  }
+  if (untrackedFiles.length > 0) {
+    previewLines.push(...untrackedFiles.map((f) => `?? ${f} (untracked)`));
+  }
+  diffPreview = previewLines.join("\n");
 
   const dirty = changedFiles.length > 0;
   let summary = "clean";
@@ -223,6 +304,7 @@ export async function removeWorktree(opts: {
 
   let verifiedBranch: string | undefined;
   let pruned = true;
+  let pruneReason: string | undefined;
   if (existsSync(wtPath)) {
     const status = await getWorktreeStatus(wtPath);
     verifiedBranch = status.branch;
@@ -233,16 +315,70 @@ export async function removeWorktree(opts: {
       };
     }
 
+    if (verifiedBranch === "HEAD" && !opts.force) {
+      let containingBranches: string[] = [];
+      try {
+        const contains = await runGit(wtPath, ["branch", "--contains", "HEAD"]);
+        containingBranches = contains.stdout
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^\*?\s+/, "").trim())
+          .filter((line) => line.length > 0 && !line.startsWith("("));
+      } catch {
+        containingBranches = [];
+      }
+      if (containingBranches.length === 0) {
+        return {
+          removed: false,
+          reason: "worktree is on a detached HEAD commit not contained in any branch; pass force to discard",
+        };
+      }
+    }
+
     const args = opts.force
       ? ["worktree", "remove", "--force", wtPath]
       : ["worktree", "remove", wtPath];
     await runGit(repoRoot, args);
   } else {
-    // Clean up stale administrative entry immediately if directory was already deleted.
+    // Verify worktree ownership via porcelain list before pruning or deleting any branch.
+    const targetNorm = normalizeWorktreePathForCompare(wtPath);
+    let entries: PorcelainWorktreeEntry[] = [];
     try {
-      await runGit(repoRoot, ["worktree", "prune", "--expire", "now"]);
+      entries = await listGitWorktreesPorcelain(repoRoot);
     } catch {
       pruned = false;
+      pruneReason = "failed to inspect git worktree list";
+    }
+
+    if (pruned) {
+      const matched = entries.find((e) => normalizeWorktreePathForCompare(e.path) === targetNorm);
+      if (matched) {
+        verifiedBranch = matched.branch;
+        // Prefer targeted removal of only this missing worktree entry.
+        const removeArgs = opts.force
+          ? ["worktree", "remove", "--force", matched.path]
+          : ["worktree", "remove", matched.path];
+        try {
+          await runGit(repoRoot, removeArgs);
+        } catch {
+          const otherMissing = entries.some(
+            (e) =>
+              normalizeWorktreePathForCompare(e.path) !== targetNorm &&
+              !existsSync(e.path),
+          );
+          if (otherMissing) {
+            pruned = false;
+            pruneReason =
+              "failed to remove missing worktree entry without pruning other missing worktrees";
+          } else {
+            try {
+              await runGit(repoRoot, ["worktree", "prune", "--expire", "now"]);
+            } catch {
+              pruned = false;
+              pruneReason = "failed to prune missing worktree entry";
+            }
+          }
+        }
+      }
     }
   }
 
@@ -257,11 +393,11 @@ export async function removeWorktree(opts: {
   }
 
   let branchDeleted = false;
-  const branchMatches =
+  const branchVerified =
     opts.branch !== undefined &&
     opts.branch.startsWith("pile/swarm-") &&
-    (verifiedBranch === undefined || verifiedBranch === opts.branch);
-  if (branchMatches && pruned) {
+    verifiedBranch === opts.branch;
+  if (branchVerified && pruned) {
     try {
       await runGit(repoRoot, ["branch", opts.force ? "-D" : "-d", opts.branch!]);
       branchDeleted = true;
@@ -270,7 +406,11 @@ export async function removeWorktree(opts: {
     }
   }
 
-  return { removed: pruned, ...(pruned ? {} : { reason: "failed to prune missing worktree entry" }), branchDeleted };
+  return {
+    removed: pruned,
+    ...(pruned ? {} : { reason: pruneReason ?? "failed to prune missing worktree entry" }),
+    branchDeleted,
+  };
 }
 
 export async function listWorktrees(

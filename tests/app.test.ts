@@ -1013,14 +1013,14 @@ describe("PileApp: /registry command & branding", () => {
       });
 
       try {
-        // Header is strictly 1 summary line + 1 divider rule.
+        // Header is strictly 1 summary line + 1 blank spacer (no stacked divider rule).
         const headerComp = (app as unknown as { header: { render(w: number): string[] } }).header;
         const headerLines = headerComp.render(140).map((l) => stripTerminalSequences(l));
         assert.equal(headerLines.length, 2);
         assert.ok(headerLines[0].includes("◆ pile"));
         assert.ok(headerLines[0].includes("3 skills"));
         assert.ok(!headerLines[0].includes("alpha"));
-        assert.ok(headerLines[1].startsWith("─"));
+        assert.equal(headerLines[1], "");
 
         // Zero-skills header omits skills count.
         const noSkillsApp = new PileApp({

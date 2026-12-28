@@ -1242,9 +1242,11 @@ describe("ACP registry", () => {
 
       const winCmd = resolveSpawnCommand("C:\\tools\\agent.cmd", ["--acp"], "win32");
       assert.equal(winCmd.shell, false);
+      assert.equal(winCmd.windowsVerbatimArguments, true);
       assert.deepEqual(winCmd.args, ["/d", "/s", "/c", '"C:\\tools\\agent.cmd --acp"']);
       const winInject = resolveSpawnCommand("C:\\tools\\agent.cmd", ["a&whoami"], "win32");
-      assert.equal(winInject.args[3], '"C:\\tools\\agent.cmd a^&whoami"');
+      assert.equal(winInject.windowsVerbatimArguments, true);
+      assert.equal(winInject.args[3], '"C:\\tools\\agent.cmd "a&whoami""');
 
       const posix = resolveSpawnCommand("/usr/bin/agent", ["--acp"], "darwin");
       assert.equal(posix.shell, false);
