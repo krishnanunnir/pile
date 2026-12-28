@@ -654,11 +654,12 @@ export function renderToolLine(
   // Inline diff preview for diff content (compact preview when collapsed, fuller when expanded)
   if (diffItems.length > 0) {
     const maxDiffLines = expanded ? 32 : 8;
+    const targetNoLine = target.replace(/:\d+$/, "");
     for (const diff of diffItems) {
       const diffPath = cleanSingleLine(diff.path);
       const matchesTarget =
         diffItems.length === 1 &&
-        (diffPath === target || shortenPath(diff.path) === target);
+        (diffPath === targetNoLine || shortenPath(diff.path) === targetNoLine);
       if ((expanded && !matchesTarget) || diffItems.length > 1) {
         lines.push(clampLine(theme.dim(`  ${expanded ? diffPath : shortenPath(diff.path)}`), width));
       }

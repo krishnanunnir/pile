@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { appendFileSync, chmodSync, mkdirSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import type { PermissionOption } from "@agentclientprotocol/sdk";
 import { createAgentDriver } from "../drivers/index.js";
@@ -27,6 +27,7 @@ import {
 } from "./worktree.js";
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
+const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const TRUNCATION_NOTICE = "\n[output truncated at 256 KiB]";
 const TRUNCATION_NOTICE_BYTES = Buffer.byteLength(TRUNCATION_NOTICE, "utf8");
 const LAST_LINE_TAIL_LIMIT = 4096;
@@ -77,6 +78,7 @@ export interface SwarmTaskResult {
   usage?: UsageState;
   lastLine?: string;
   worktreePath?: string;
+  repoRoot?: string;
   branch?: string;
   logPath?: string;
   sessionId?: string;
@@ -140,6 +142,8 @@ interface InternalTaskRecord {
   outputTruncated: boolean;
   tailBuffer: string;
   currentTurnOutput: string;
+  currentTurnBytes: number;
+  currentTurnTruncated: boolean;
   seenToolIds: Set<string>;
   permissionWarnings: string[];
   inbox: QueuedMessage[];
@@ -248,6 +252,14 @@ function appendLogFile(logPath: string | undefined, content: string): void {
   if (!logPath || !content) return;
   try {
     mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    try {
+      const size = statSync(logPath).size;
+      if (size + Buffer.byteLength(content, "utf8") > MAX_LOG_BYTES) {
+        renameSync(logPath, `${logPath}.1`);
+      }
+    } catch {
+      // File may not exist yet.
+    }
     appendFileSync(logPath, content, { encoding: "utf8", mode: 0o600 });
     try {
       chmodSync(logPath, 0o600);
@@ -295,6 +307,16 @@ function summarizeForBoard(text: string, maxChars = 1200): string {
   return `${trimmed.slice(0, maxChars - 1)}…`;
 }
 
+function computeUnreadForWorker(record: InternalTaskRecord): number {
+  if (!record.board || !record.task.name) return 0;
+  const readSeq = record.task.lastReadSeq ?? 0;
+  const name = record.task.name.toLowerCase();
+  return record.board
+    .read({ since: readSeq, limit: 200 })
+    .filter((m) => m.from.toLowerCase() !== name && (m.to.includes(name) || m.to.includes("all")))
+    .length;
+}
+
 export class SwarmManager extends EventEmitter {
   private readonly records = new Map<string, InternalTaskRecord>();
   private readonly nameIndex = new Map<string, string>();
@@ -328,12 +350,10 @@ export class SwarmManager extends EventEmitter {
 
   listTasks(): SwarmTaskResult[] {
     const out: SwarmTaskResult[] = [];
-    const lastSeq = this.activeBoard?.getLastSeq() ?? 0;
     for (const record of this.records.values()) {
       const cloned = cloneTask(record.task);
-      if (record.board && lastSeq > 0) {
-        const readSeq = record.task.lastReadSeq ?? 0;
-        cloned.unreadCount = Math.max(0, lastSeq - readSeq);
+      if (record.board) {
+        cloned.unreadCount = computeUnreadForWorker(record);
       }
       out.push(cloned);
     }
@@ -349,9 +369,27 @@ export class SwarmManager extends EventEmitter {
     if (!record) return undefined;
     const cloned = cloneTask(record.task);
     if (record.board) {
-      cloned.unreadCount = Math.max(0, record.board.getLastSeq() - (record.task.lastReadSeq ?? 0));
+      cloned.unreadCount = computeUnreadForWorker(record);
     }
     return cloned;
+  }
+
+  /**
+   * Wait for any in-flight routed `@mention` inbox turns to settle (used by headless CLI).
+   */
+  async waitForRouting(timeoutMs = 30_000): Promise<void> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (Date.now() < deadline) {
+      let busy = false;
+      for (const record of this.records.values()) {
+        if (record.draining || record.inbox.length > 0 || record.task.status === "running") {
+          busy = true;
+          break;
+        }
+      }
+      if (!busy) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
   }
 
   getWorker(idOrName: string): SwarmTaskResult | undefined {
@@ -421,15 +459,6 @@ export class SwarmManager extends EventEmitter {
       this.attachBoard(board);
     }
 
-    const usesWorktree = Boolean(opts.worktree || specs.some((s) => s.worktree));
-    let sharedRepoRoot: string | undefined;
-    if (usesWorktree) {
-      sharedRepoRoot = await getRepoRoot(specs[0]?.cwd ?? opts.sandbox.cwd);
-      if (!sharedRepoRoot) {
-        throw new Error("--worktree requires running inside a git repository");
-      }
-    }
-
     // Assign unique sanitized roster names for all workers in this swarm.
     const usedNames = new Set<string>();
     const assignedNames = specs.map((spec, idx) => {
@@ -457,7 +486,6 @@ export class SwarmManager extends EventEmitter {
           board,
           swarmId,
           logPath,
-          repoRoot: sharedRepoRoot,
           maxHops,
         },
       );
@@ -501,22 +529,32 @@ export class SwarmManager extends EventEmitter {
             this.markCancelled(record);
             results[index] = cloneTask(record.task);
           } else {
-            // Prepare isolated git worktree when requested.
+            // Prepare isolated git worktree per worker when requested (isolates failures & mixed repos).
             const wantWt = Boolean(spec.worktree ?? opts.worktree);
-            if (wantWt && sharedRepoRoot) {
+            if (wantWt) {
+              const workerRepoRoot = await getRepoRoot(spec.cwd);
+              if (!workerRepoRoot) {
+                throw new Error(`--worktree requires a git repository (cwd: ${spec.cwd})`);
+              }
               try {
                 const wt = await createWorktree({
-                  repoRoot: sharedRepoRoot,
+                  repoRoot: workerRepoRoot,
                   swarmId: swarmId!,
                   workerName: record.task.name!,
                   pileHome: opts.pileHome,
                 });
                 record.effectiveCwd = wt.path;
                 record.task.worktreePath = wt.path;
+                record.task.repoRoot = workerRepoRoot;
                 record.task.branch = wt.branch;
-                record.repoRoot = sharedRepoRoot;
+                record.repoRoot = workerRepoRoot;
               } catch (err) {
                 throw new Error(`Failed to create worktree for ${record.task.name}: ${formatError(err)}`);
+              }
+              if (record.cancelRequested || this.closed) {
+                this.markCancelled(record);
+                results[index] = cloneTask(record.task);
+                continue;
               }
             }
 
@@ -699,6 +737,12 @@ export class SwarmManager extends EventEmitter {
           if (this.nameIndex.get(key) === id) {
             this.nameIndex.delete(key);
           }
+          if (record.task.swarmId) {
+            const scoped = this.nameKey(record.task.name, record.task.swarmId);
+            if (this.nameIndex.get(scoped) === id) {
+              this.nameIndex.delete(scoped);
+            }
+          }
         }
         removed = true;
       }
@@ -765,10 +809,23 @@ export class SwarmManager extends EventEmitter {
     });
   }
 
-  private findRecord(idOrName: string): InternalTaskRecord | undefined {
+  private nameKey(name: string, swarmId?: string): string {
+    const clean = name.trim().replace(/^@+/, "").toLowerCase();
+    return swarmId ? `${swarmId}::${clean}` : clean;
+  }
+
+  private findRecord(idOrName: string, scopeSwarmId?: string): InternalTaskRecord | undefined {
     const direct = this.records.get(idOrName);
     if (direct) return direct;
     const clean = idOrName.trim().replace(/^@+/, "").toLowerCase();
+    if (scopeSwarmId) {
+      const scopedId = this.nameIndex.get(this.nameKey(clean, scopeSwarmId));
+      return scopedId ? this.records.get(scopedId) : undefined;
+    }
+    if (this.activeSwarmId) {
+      const activeId = this.nameIndex.get(this.nameKey(clean, this.activeSwarmId));
+      if (activeId) return this.records.get(activeId);
+    }
     const mappedId = this.nameIndex.get(clean);
     return mappedId ? this.records.get(mappedId) : undefined;
   }
@@ -812,6 +869,8 @@ export class SwarmManager extends EventEmitter {
       outputTruncated: false,
       tailBuffer: "",
       currentTurnOutput: "",
+      currentTurnBytes: 0,
+      currentTurnTruncated: false,
       seenToolIds: new Set<string>(),
       permissionWarnings: [],
       inbox: [],
@@ -819,6 +878,9 @@ export class SwarmManager extends EventEmitter {
     };
     this.records.set(id, record);
     if (name) {
+      if (extra.swarmId) {
+        this.nameIndex.set(this.nameKey(name, extra.swarmId), id);
+      }
       this.nameIndex.set(name.toLowerCase(), id);
     }
     return record;
@@ -900,8 +962,18 @@ export class SwarmManager extends EventEmitter {
   private appendOutput(record: InternalTaskRecord, chunk: string, recordTurn = true): void {
     if (!chunk) return;
 
-    if (recordTurn) {
-      record.currentTurnOutput += chunk;
+    if (recordTurn && !record.currentTurnTruncated) {
+      const turnBudget = MAX_OUTPUT_BYTES - record.currentTurnBytes;
+      const turnChunkBytes = Buffer.byteLength(chunk, "utf8");
+      if (turnChunkBytes <= turnBudget) {
+        record.currentTurnOutput += chunk;
+        record.currentTurnBytes += turnChunkBytes;
+      } else {
+        const truncated = truncateUtf8ToBytes(chunk, Math.max(0, turnBudget));
+        record.currentTurnOutput += truncated.value;
+        record.currentTurnBytes += truncated.bytes;
+        record.currentTurnTruncated = true;
+      }
     }
     appendLogFile(record.task.logPath, chunk);
 
@@ -942,18 +1014,21 @@ export class SwarmManager extends EventEmitter {
     if (currentHop >= record.maxHops) return;
 
     const targets = new Set<string>();
+    const senderSwarmId = record.task.swarmId;
     for (const token of mentions) {
       if (token === "all") {
         for (const peer of this.records.values()) {
           if (peer === record) continue;
+          if (peer.board !== record.board || peer.task.swarmId !== senderSwarmId) continue;
           if (!peer.keepAlive || isTerminalStatus(peer.task.status) || peer.cancelRequested) continue;
           targets.add(peer.task.id);
         }
         continue;
       }
       if (token === senderName) continue;
-      const peer = this.findRecord(token);
+      const peer = this.findRecord(token, senderSwarmId);
       if (!peer || peer === record) continue;
+      if (peer.board !== record.board || peer.task.swarmId !== senderSwarmId) continue;
       if (!peer.keepAlive || isTerminalStatus(peer.task.status) || peer.cancelRequested) continue;
       targets.add(peer.task.id);
     }
@@ -986,6 +1061,8 @@ export class SwarmManager extends EventEmitter {
         const next = record.inbox.shift()!;
         record.task.status = "running";
         record.currentTurnOutput = "";
+        record.currentTurnBytes = 0;
+        record.currentTurnTruncated = false;
         record.task.lastLine = `← @${next.from}: ${safeSegment(next.text).slice(0, 60)}`;
         if (next.seq !== undefined) {
           record.task.lastReadSeq = Math.max(record.task.lastReadSeq ?? 0, next.seq);
@@ -1080,6 +1157,8 @@ export class SwarmManager extends EventEmitter {
     record.task.status = "running";
     record.task.startedAt = Date.now();
     record.currentTurnOutput = "";
+    record.currentTurnBytes = 0;
+    record.currentTurnTruncated = false;
     this.emitUpdate();
 
     const factory = opts.driverFactory ?? createAgentDriver;
@@ -1446,7 +1525,15 @@ export function renderSwarmBar(
           : theme.muted(shownTitle);
       row = `${glyph} ${titleStyled}${suffix}`;
     } else {
-      row = `${glyph} ${theme.muted(title)} ${theme.dim(elapsed)}`;
+      const elapsedPart = ` ${theme.dim(elapsed)}`;
+      const fallbackBudget = Math.max(
+        0,
+        maxWidth - visibleWidth(glyph) - 1 - visibleWidth(elapsedPart),
+      );
+      const shortTitle = fallbackBudget >= 1 ? truncateToWidth(title, fallbackBudget) : "";
+      row = shortTitle
+        ? `${glyph} ${theme.muted(shortTitle)}${elapsedPart}`
+        : `${glyph}${elapsedPart}`;
     }
 
     lines.push(truncateToWidth(row, maxWidth));

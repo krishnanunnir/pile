@@ -1308,9 +1308,13 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     }
   }
 
-  async cancel(_sessionId: string): Promise<void> {
+  async cancel(sessionId: string): Promise<void> {
     if (!this.child) {
       throw new Error("ClaudeStreamClient is not started; call start() first");
+    }
+    if (this.pendingPrompt && this.pendingPrompt.sessionId !== sessionId) {
+      // Do not interrupt an unrelated session's active prompt.
+      return;
     }
     if (this.pendingPrompt) {
       this.pendingPrompt.interrupted = true;

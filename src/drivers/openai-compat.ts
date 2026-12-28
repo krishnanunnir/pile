@@ -412,9 +412,10 @@ function buildConfigOptions(
   models: string[],
   defaultModel: string,
   thoughtLevel: string,
+  supportsReasoning = true,
 ): SessionConfigOption[] {
   const uniqueModels = Array.from(new Set([model, ...models]));
-  return [
+  const options: SessionConfigOption[] = [
     {
       id: "model",
       name: "Model",
@@ -433,7 +434,9 @@ function buildConfigOptions(
         };
       }),
     },
-    {
+  ];
+  if (supportsReasoning) {
+    options.push({
       id: "thought_level",
       name: "Reasoning effort",
       category: "thought_level",
@@ -443,8 +446,9 @@ function buildConfigOptions(
         value: level,
         name: formatThoughtLabel(level),
       })),
-    },
-  ];
+    });
+  }
+  return options;
 }
 
 /**
@@ -464,6 +468,8 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
   private readonly defaultModel: string;
   private readonly defaultModels: string[];
   private readonly contextWindow: number;
+  private readonly supportsReasoning: boolean;
+  private readonly requestTimeoutMs: number;
 
   private readonly sessions = new Map<string, SessionRuntime>();
   private readonly capabilities: AgentCapabilities = {
@@ -494,6 +500,12 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       : Number.NaN;
     this.contextWindow =
       Number.isFinite(parsedCtx) && parsedCtx > 0 ? parsedCtx : DEFAULT_CONTEXT_WINDOW;
+    this.supportsReasoning = env.PILE_PROVIDER_SUPPORTS_REASONING !== "false";
+    const parsedTimeout = env.PILE_PROVIDER_TIMEOUT_MS
+      ? Number.parseInt(env.PILE_PROVIDER_TIMEOUT_MS, 10)
+      : Number.NaN;
+    this.requestTimeoutMs =
+      Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 120_000;
   }
 
   emitEvent(ev: AcpEvent): void {
@@ -547,7 +559,13 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     const model = this.defaultModel;
     const models = [...this.defaultModels];
     const thoughtLevel = "none";
-    const configOptions = buildConfigOptions(model, models, this.defaultModel, thoughtLevel);
+    const configOptions = buildConfigOptions(
+      model,
+      models,
+      this.defaultModel,
+      thoughtLevel,
+      this.supportsReasoning,
+    );
 
     const state: SessionState = {
       sessionId,
@@ -643,6 +661,7 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       session.models,
       this.defaultModel,
       session.thoughtLevel,
+      this.supportsReasoning,
     );
     session.state.configOptions = updated;
     this.emitEvent({ type: "config_options", sessionId, options: updated });
@@ -849,9 +868,28 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
       stream: true,
       stream_options: { include_usage: true },
     };
-    if (session.thoughtLevel && session.thoughtLevel !== "none") {
+    if (this.supportsReasoning && session.thoughtLevel && session.thoughtLevel !== "none") {
       body.reasoning_effort = session.thoughtLevel;
     }
+
+    const reqController = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => reqController.abort(signal.reason);
+    if (signal.aborted) {
+      return { text: "", toolCalls: [], finishReason: null, error: "cancelled" };
+    }
+    signal.addEventListener("abort", onParentAbort, { once: true });
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      timedOut = true;
+      reqController.abort();
+    }, this.requestTimeoutMs);
+    timeoutTimer.unref?.();
+    const clearTimeoutTimer = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+    };
 
     let response: Response;
     try {
@@ -859,9 +897,22 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal,
+        signal: reqController.signal,
       });
     } catch (err) {
+      clearTimeoutTimer();
+      signal.removeEventListener("abort", onParentAbort);
+      if (timedOut) {
+        const safeMsg = `Request timed out after ${Math.round(this.requestTimeoutMs / 1000)}s at ${sanitizeEndpointUrl(endpoint)}`;
+        this.emitEvent({
+          type: "notice",
+          sessionId: session.state.sessionId,
+          severity: "error",
+          title: "Timeout",
+          description: safeMsg,
+        });
+        return { text: "", toolCalls: [], finishReason: null, error: "error" };
+      }
       if (signal.aborted || isAbortError(err)) {
         return { text: "", toolCalls: [], finishReason: null, error: "cancelled" };
       }
@@ -893,6 +944,8 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     }
 
     if (!response.ok) {
+      clearTimeoutTimer();
+      signal.removeEventListener("abort", onParentAbort);
       const errorText = await readBoundedErrorBody(response);
       const safeDetail = this.redactSecrets(extractErrorMessage(errorText, response.statusText), apiKey);
       this.emitEvent({
@@ -910,6 +963,8 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
     }
 
     if (!response.body) {
+      clearTimeoutTimer();
+      signal.removeEventListener("abort", onParentAbort);
       const msg = "Empty response body from provider.";
       this.emitEvent({
         type: "notice",
@@ -1090,11 +1145,24 @@ export class OpenAiCompatClient extends EventEmitter implements AgentDriver {
         processEventBlock();
       }
     } catch (err) {
+      if (timedOut) {
+        const safeMsg = `Stream timed out after ${Math.round(this.requestTimeoutMs / 1000)}s at ${sanitizeEndpointUrl(endpoint)}`;
+        this.emitEvent({
+          type: "notice",
+          sessionId: session.state.sessionId,
+          severity: "error",
+          title: "Timeout",
+          description: safeMsg,
+        });
+        return { text, toolCalls: [], finishReason: null, error: "error" };
+      }
       if (signal.aborted || isAbortError(err)) {
         return { text, toolCalls: [], finishReason: null, error: "cancelled" };
       }
       throw err;
     } finally {
+      clearTimeoutTimer();
+      signal.removeEventListener("abort", onParentAbort);
       reader.releaseLock();
     }
 

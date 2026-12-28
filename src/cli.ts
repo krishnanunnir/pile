@@ -623,6 +623,27 @@ async function runSwarmCli(argv: string[]): Promise<number> {
 
   const compat = loadPileContext({ cwd });
   const manager = new SwarmManager();
+  let interrupted = false;
+  let signalCode: number | undefined;
+  const onSignal = (code: number) => {
+    if (interrupted) {
+      process.exit(code);
+    }
+    interrupted = true;
+    signalCode = code;
+    void manager
+      .cancelAll()
+      .then(() => manager.close())
+      .catch(() => {})
+      .finally(() => {
+        process.exit(code);
+      });
+  };
+  const onSigint = () => onSignal(130);
+  const onSigterm = () => onSignal(143);
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+
   const offBoard = manager.onBoardMessage((msg) => {
     const target = msg.to.length > 0 ? ` -> ${msg.to.map((t) => `@${t}`).join(" ")}` : "";
     const firstLine = msg.text.split(/\r?\n/)[0] ?? "";
@@ -637,27 +658,33 @@ async function runSwarmCli(argv: string[]): Promise<number> {
       worktree,
       keepAlive,
     });
+    if (keepAlive && !interrupted) {
+      await manager.waitForRouting(30_000);
+    }
     const swarmId = manager.getActiveSwarmId();
     if (swarmId) {
       process.stdout.write(`swarm ${swarmId} (${results.length} workers)\n`);
     }
     let allOk = true;
     for (const r of results) {
-      const ok = (r.status === "completed" || r.status === "waiting") && !r.error;
+      const latest = manager.getWorker(r.id) ?? r;
+      const ok = (latest.status === "completed" || latest.status === "waiting") && !latest.error;
       if (!ok) allOk = false;
-      const wt = r.branch ? ` [${r.branch}]` : "";
+      const wt = latest.branch ? ` [${latest.branch}]` : "";
       process.stdout.write(
-        `${ok ? "✓" : "✗"} @${r.name ?? r.id} (${r.agentId})${wt} [${r.status}]${r.error ? `: ${r.error}` : ""}\n`,
+        `${ok ? "✓" : "✗"} @${latest.name ?? latest.id} (${latest.agentId})${wt} [${latest.status}]${latest.error ? `: ${latest.error}` : ""}\n`,
       );
-      if (r.output.trim()) {
-        process.stdout.write(r.output.trim() + "\n");
+      if (latest.output.trim()) {
+        process.stdout.write(latest.output.trim() + "\n");
       }
     }
-    return allOk ? 0 : 1;
+    return signalCode ?? (allOk ? 0 : 1);
   } catch (err) {
     process.stderr.write(`Swarm failed: ${(err as Error).message}\n`);
-    return 1;
+    return signalCode ?? 1;
   } finally {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
     offBoard();
     await manager.close().catch(() => {});
   }

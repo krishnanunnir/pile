@@ -285,6 +285,8 @@ interface EditorSnapshot {
 interface UndoSnapshot extends EditorSnapshot {
   cursorLine: number;
   cursorCol: number;
+  stashedText: string | null;
+  stashedPasteSpans: PasteSpan[] | null;
 }
 
 function cloneSpans(spans: PasteSpan[]): PasteSpan[] {
@@ -823,12 +825,15 @@ export class Editor implements Component {
       cursorLine: this.cursorLine,
       cursorCol: this.cursorCol,
       pasteSpans: cloneSpans(this.pasteSpans),
+      stashedText: this.stashedText,
+      stashedPasteSpans: this.stashedPasteSpans ? cloneSpans(this.stashedPasteSpans) : null,
     };
     const top = this.undoStack[this.undoStack.length - 1];
     if (
       top &&
       top.cursorLine === snap.cursorLine &&
       top.cursorCol === snap.cursorCol &&
+      top.stashedText === snap.stashedText &&
       top.lines.length === snap.lines.length &&
       top.lines.every((l, i) => l === snap.lines[i])
     ) {
@@ -850,6 +855,8 @@ export class Editor implements Component {
       Math.min((this.lines[this.cursorLine] ?? "").length, snap.cursorCol),
     );
     this.pasteSpans = snap.pasteSpans;
+    this.stashedText = snap.stashedText;
+    this.stashedPasteSpans = snap.stashedPasteSpans ? cloneSpans(snap.stashedPasteSpans) : null;
     this.preferredCol = null;
     this.updateAutocomplete();
     this.onChange?.(this.getText());

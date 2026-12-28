@@ -542,8 +542,9 @@ class PileAutocompleteProvider implements AutocompleteProvider {
     const line = lines[cursorLine] ?? "";
     const before = line.slice(0, cursorCol);
 
-    // Slash command completion at start of first line
-    if (cursorLine === 0 && /^\/[^\s]*$/.test(before)) {
+    // Slash command completion at start of first line (only at end of token so /mo|del never corrupts)
+    const after = line.slice(cursorCol);
+    if (cursorLine === 0 && /^\/[^\s]*$/.test(before) && (after.length === 0 || /^\s/.test(after))) {
       const query = before.slice(1);
       const matches = matchSlashCommands(query, this.getSession().availableCommands);
       if (matches.length === 0) return null;
@@ -935,6 +936,9 @@ export class PileApp {
           break;
         }
       }
+    }
+    if (visibleWidth(summary) > width) {
+      summary = truncateToWidth(summary, width, "…");
     }
 
     const rule = this.theme.border("─".repeat(Math.max(0, width)));
@@ -1726,10 +1730,10 @@ export class PileApp {
         void this.stop();
         return { consume: true };
       }
-      if (this.swarm.hasRunning() && now - this.lastCtrlCAt > DOUBLE_CTRL_C_MS) {
+      if (this.swarm.hasLive() && now - this.lastCtrlCAt > DOUBLE_CTRL_C_MS) {
         this.lastCtrlCAt = now;
         void this.swarm.cancelAll().catch(() => {});
-        this.appendNotice("cancelled subagents — press Ctrl+C again to quit", "warning");
+        this.appendNotice("stopped swarm workers — press Ctrl+C again to quit", "warning");
         return { consume: true };
       }
       if (this.editor.getText().length > 0) {
@@ -2472,6 +2476,15 @@ export class PileApp {
         },
       });
     } catch (err) {
+      if (
+        this.stopped ||
+        this.connectGeneration !== myGen ||
+        this.session.sessionId !== prevSessionId ||
+        this.activeDropdown !== prevDropdown ||
+        this.editor.getText() !== prevEditorText
+      ) {
+        return;
+      }
       this.appendNotice(
         `sessions failed: ${err instanceof Error ? err.message : String(err)}`,
         "error",
@@ -2745,9 +2758,9 @@ export class PileApp {
     try {
       const status = await getWorktreeStatus(task.worktreePath);
       const bodyParts = [
-        `${this.theme.dim("path")}    ${status.path}`,
-        `${this.theme.dim("branch")}  ${status.branch ?? task.branch ?? "(detached)"}`,
-        `${this.theme.dim("state")}   ${status.dirty ? this.theme.warning(status.summary) : this.theme.success("clean")}`,
+        `${this.theme.dim("path")}    ${sanitizeTerminalText(status.path, { multiline: false })}`,
+        `${this.theme.dim("branch")}  ${sanitizeTerminalText(status.branch ?? task.branch ?? "(detached)", { multiline: false })}`,
+        `${this.theme.dim("state")}   ${status.dirty ? this.theme.warning(sanitizeTerminalText(status.summary, { multiline: false })) : this.theme.success("clean")}`,
       ];
       if (status.diffStat) {
         bodyParts.push("", this.theme.muted(sanitizeTerminalText(status.diffStat, { multiline: true })));
@@ -2779,7 +2792,7 @@ export class PileApp {
   private async removeWorkerWorktree(task: SwarmTaskResult): Promise<void> {
     if (!task.worktreePath) return;
     try {
-      const repoRoot = (await getRepoRoot(this.session.cwd)) ?? this.session.cwd;
+      const repoRoot = task.repoRoot ?? (await getRepoRoot(this.session.cwd)) ?? this.session.cwd;
       const result = await removeWorktree({
         repoRoot,
         path: task.worktreePath,

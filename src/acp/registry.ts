@@ -247,6 +247,13 @@ function hasPathSeparator(command: string): boolean {
   return command.includes("/") || command.includes("\\");
 }
 
+function quoteCmdArg(arg: string): string {
+  // Double quotes + escape cmd.exe metacharacters inside a `/d /s /c "..."` string.
+  const escaped = arg
+    .replace(/([()%!^"<>&|])/g, "^$1");
+  return /\s|^$/.test(arg) ? `"${escaped}"` : escaped;
+}
+
 /**
  * Resolve a spawn invocation safely without `shell: true`.
  * On Windows, `.cmd`/`.bat` shims are invoked through `cmd.exe /d /s /c`.
@@ -257,9 +264,10 @@ export function resolveSpawnCommand(
   platform: NodeJS.Platform = process.platform,
 ): { command: string; args: string[]; shell: false } {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    const cmdLine = [quoteCmdArg(command), ...args.map(quoteCmdArg)].join(" ");
     return {
       command: process.env.ComSpec || "cmd.exe",
-      args: ["/d", "/s", "/c", command, ...args],
+      args: ["/d", "/s", "/c", `"${cmdLine}"`],
       shell: false,
     };
   }

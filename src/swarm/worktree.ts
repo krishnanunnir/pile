@@ -163,21 +163,30 @@ export async function getWorktreeStatus(wtPath: string): Promise<WorktreeStatus>
   let diffStat = "";
   let diffPreview = "";
   try {
-    const statRes = await runGit(resolved, ["diff", "--stat"]);
-    diffStat = statRes.stdout.trimEnd();
+    const statParts: string[] = [];
+    const stagedStat = await runGit(resolved, ["diff", "--cached", "--stat"]);
+    if (stagedStat.stdout.trim()) statParts.push(`[staged]\n${stagedStat.stdout.trimEnd()}`);
+    const unstagedStat = await runGit(resolved, ["diff", "--stat"]);
+    if (unstagedStat.stdout.trim()) statParts.push(unstagedStat.stdout.trimEnd());
+    diffStat = statParts.join("\n");
   } catch {
     diffStat = "";
   }
   try {
-    const diffRes = await runGit(resolved, ["diff"]);
-    const rawLines = diffRes.stdout.split(/\r?\n/);
+    const diffParts: string[] = [];
+    const stagedRes = await runGit(resolved, ["diff", "--cached"]);
+    if (stagedRes.stdout.trim()) diffParts.push(stagedRes.stdout.trimEnd());
+    const unstagedRes = await runGit(resolved, ["diff"]);
+    if (unstagedRes.stdout.trim()) diffParts.push(unstagedRes.stdout.trimEnd());
+    const combinedDiff = diffParts.join("\n");
+    const rawLines = combinedDiff ? combinedDiff.split(/\r?\n/) : [];
     if (rawLines.length > MAX_DIFF_PREVIEW_LINES) {
       diffPreview = [
         ...rawLines.slice(0, MAX_DIFF_PREVIEW_LINES),
         `… (+${rawLines.length - MAX_DIFF_PREVIEW_LINES} more diff lines)`,
       ].join("\n");
     } else {
-      diffPreview = diffRes.stdout.trimEnd();
+      diffPreview = combinedDiff;
     }
   } catch {
     diffPreview = "";
@@ -212,8 +221,11 @@ export async function removeWorktree(opts: {
   const repoRoot = path.resolve(opts.repoRoot);
   const wtPath = path.resolve(opts.path);
 
+  let verifiedBranch: string | undefined;
+  let pruned = true;
   if (existsSync(wtPath)) {
     const status = await getWorktreeStatus(wtPath);
+    verifiedBranch = status.branch;
     if (status.dirty && !opts.force) {
       return {
         removed: false,
@@ -226,11 +238,11 @@ export async function removeWorktree(opts: {
       : ["worktree", "remove", wtPath];
     await runGit(repoRoot, args);
   } else {
-    // Clean up stale administrative entry if directory was already deleted.
+    // Clean up stale administrative entry immediately if directory was already deleted.
     try {
-      await runGit(repoRoot, ["worktree", "prune"]);
+      await runGit(repoRoot, ["worktree", "prune", "--expire", "now"]);
     } catch {
-      // ignore
+      pruned = false;
     }
   }
 
@@ -245,16 +257,20 @@ export async function removeWorktree(opts: {
   }
 
   let branchDeleted = false;
-  if (opts.branch && opts.branch.startsWith("pile/swarm-")) {
+  const branchMatches =
+    opts.branch !== undefined &&
+    opts.branch.startsWith("pile/swarm-") &&
+    (verifiedBranch === undefined || verifiedBranch === opts.branch);
+  if (branchMatches && pruned) {
     try {
-      await runGit(repoRoot, ["branch", opts.force ? "-D" : "-d", opts.branch]);
+      await runGit(repoRoot, ["branch", opts.force ? "-D" : "-d", opts.branch!]);
       branchDeleted = true;
     } catch {
       branchDeleted = false;
     }
   }
 
-  return { removed: true, branchDeleted };
+  return { removed: pruned, ...(pruned ? {} : { reason: "failed to prune missing worktree entry" }), branchDeleted };
 }
 
 export async function listWorktrees(

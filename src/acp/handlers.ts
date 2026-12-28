@@ -247,6 +247,21 @@ export function createFsHandlers(sandbox: SandboxOptions): FsHandlers {
             `Cannot write to non-regular file: ${params.path}`,
           );
         }
+        if (process.platform === "win32") {
+          const lst = await fs.promises.lstat(realTarget);
+          const postReal = await fs.promises.realpath(realTarget);
+          if (
+            lst.isSymbolicLink() ||
+            postReal !== realTarget ||
+            isPathDeniedRead(postReal) ||
+            !isPathAllowedWrite(postReal, sandbox)
+          ) {
+            throw acp.RequestError.invalidParams(
+              { path: params.path },
+              `Sandbox denied writing through redirected path: ${params.path}`,
+            );
+          }
+        }
         // Final parent realpath check while holding the open handle.
         const verifyParent = await fs.promises.realpath(parentDir);
         const verifyTarget = path.join(verifyParent, path.basename(targetPath));

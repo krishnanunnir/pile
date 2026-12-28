@@ -3,12 +3,17 @@ import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -91,6 +96,17 @@ export function getSwarmDir(swarmId: string, pileHome?: string): string {
   if (path.dirname(resolved) !== root) {
     throw new Error(`Invalid swarm ID path: ${swarmId}`);
   }
+  if (existsSync(resolved)) {
+    const lst = lstatSync(resolved);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing symlinked swarm directory: ${swarmId}`);
+    }
+    const realRoot = realpathSync(root);
+    const realResolved = realpathSync(resolved);
+    if (path.dirname(realResolved) !== realRoot) {
+      throw new Error(`Swarm directory escapes swarms root: ${swarmId}`);
+    }
+  }
   return resolved;
 }
 
@@ -163,15 +179,67 @@ function isValidMessage(value: unknown): value is BoardMessage {
   );
 }
 
-function loadMessagesFromFile(filePath: string): BoardMessage[] {
-  if (!existsSync(filePath)) return [];
+const LOCK_RETRY_COUNT = 50;
+const LOCK_STALE_MS = 5_000;
+const CORRUPT_LINE_SEQ_RE = /"seq"\s*:\s*(\d+)/;
+
+function withBoardLock<T>(dir: string, fn: () => T): T {
+  const lockPath = path.join(dir, ".board.lock");
+  let acquired = false;
+  for (let i = 0; i < LOCK_RETRY_COUNT; i++) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      closeSync(fd);
+      acquired = true;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") break;
+      try {
+        const age = Date.now() - statSync(lockPath).mtimeMs;
+        if (age > LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock disappeared; retry immediately.
+        continue;
+      }
+      // Brief synchronous pause without adding deps.
+      const until = Date.now() + 5;
+      while (Date.now() < until) {
+        // spin briefly (<= 5ms)
+      }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function loadMessagesFromFile(filePath: string): {
+  messages: BoardMessage[];
+  maxSeq: number;
+  corruptLines: string[];
+} {
+  if (!existsSync(filePath)) return { messages: [], maxSeq: 0, corruptLines: [] };
   let raw = "";
   try {
     raw = readFileSync(filePath, "utf8");
   } catch {
-    return [];
+    return { messages: [], maxSeq: 0, corruptLines: [] };
   }
   const messages: BoardMessage[] = [];
+  const corruptLines: string[] = [];
+  let maxSeq = 0;
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -187,12 +255,25 @@ function loadMessagesFromFile(filePath: string): BoardMessage[] {
           text: parsed.text,
           ...(typeof parsed.hop === "number" && Number.isFinite(parsed.hop) ? { hop: parsed.hop } : {}),
         });
+        if (parsed.seq > maxSeq) maxSeq = parsed.seq;
+      } else {
+        corruptLines.push(trimmed);
+        const m = CORRUPT_LINE_SEQ_RE.exec(trimmed);
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isInteger(n) && n > maxSeq) maxSeq = n;
+        }
       }
     } catch {
-      // Skip malformed/partial trailing JSONL lines safely.
+      corruptLines.push(trimmed);
+      const m = CORRUPT_LINE_SEQ_RE.exec(trimmed);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isInteger(n) && n > maxSeq) maxSeq = n;
+      }
     }
   }
-  return messages;
+  return { messages, maxSeq, corruptLines };
 }
 
 export class SwarmBoard extends EventEmitter {
@@ -210,8 +291,12 @@ export class SwarmBoard extends EventEmitter {
     this.dir = getSwarmDir(this.swarmId, opts?.pileHome);
     this.boardPath = path.join(this.dir, "board.jsonl");
     this.metaPath = path.join(this.dir, "meta.json");
-    this.messages = loadMessagesFromFile(this.boardPath);
-    this.lastSeq = this.messages.reduce((max, m) => Math.max(max, m.seq), 0);
+    const loaded = loadMessagesFromFile(this.boardPath);
+    this.messages = loaded.messages;
+    this.lastSeq = loaded.maxSeq;
+    if (loaded.corruptLines.length > 0) {
+      this.preserveCorruptLines(loaded.corruptLines);
+    }
 
     const existingMeta = this.readMetaFile();
     const now = Date.now();
@@ -273,34 +358,48 @@ export class SwarmBoard extends EventEmitter {
       mentions.add(parsed);
     }
 
-    const msg: BoardMessage = {
-      seq: ++this.lastSeq,
-      ts: Date.now(),
-      from,
-      to: Array.from(mentions),
-      kind: input.kind,
-      text,
-      ...(input.hop !== undefined && Number.isFinite(input.hop) ? { hop: Math.max(0, Math.floor(input.hop)) } : {}),
-    };
+    const msg = withBoardLock(this.dir, () => {
+      // Refresh from disk inside lock so cross-process posts never collide on seq.
+      const disk = loadMessagesFromFile(this.boardPath);
+      if (disk.maxSeq > this.lastSeq || disk.messages.length !== this.messages.length) {
+        this.messages.length = 0;
+        this.messages.push(...disk.messages);
+        this.lastSeq = Math.max(this.lastSeq, disk.maxSeq);
+        if (disk.corruptLines.length > 0) {
+          this.preserveCorruptLines(disk.corruptLines);
+        }
+      }
 
-    const line = JSON.stringify(msg) + "\n";
-    appendFileSync(this.boardPath, line, { encoding: "utf8", mode: 0o600 });
-    try {
-      chmodSync(this.boardPath, 0o600);
-    } catch {
-      // ignore
-    }
+      const created: BoardMessage = {
+        seq: ++this.lastSeq,
+        ts: Date.now(),
+        from,
+        to: Array.from(mentions),
+        kind: input.kind,
+        text,
+        ...(input.hop !== undefined && Number.isFinite(input.hop) ? { hop: Math.max(0, Math.floor(input.hop)) } : {}),
+      };
 
-    this.messages.push(msg);
-    this.meta = {
-      ...this.meta,
-      updatedAt: msg.ts,
-      messageCount: this.messages.length,
-      lastSeq: msg.seq,
-      lastFrom: msg.from,
-      lastPreview: previewText(msg.text),
-    };
-    this.persistMeta();
+      const line = JSON.stringify(created) + "\n";
+      appendFileSync(this.boardPath, line, { encoding: "utf8", mode: 0o600 });
+      try {
+        chmodSync(this.boardPath, 0o600);
+      } catch {
+        // ignore
+      }
+
+      this.messages.push(created);
+      this.meta = {
+        ...this.meta,
+        updatedAt: created.ts,
+        messageCount: this.messages.length,
+        lastSeq: created.seq,
+        lastFrom: created.from,
+        lastPreview: previewText(created.text),
+      };
+      this.persistMeta();
+      return created;
+    });
 
     this.emit("message", msg);
     return { ...msg, to: [...msg.to] };
@@ -346,6 +445,21 @@ export class SwarmBoard extends EventEmitter {
       // ignore corrupt meta.json
     }
     return undefined;
+  }
+
+  private preserveCorruptLines(lines: string[]): void {
+    try {
+      ensurePrivateDir(this.dir);
+      const corruptPath = path.join(this.dir, "board.corrupt.jsonl");
+      appendFileSync(corruptPath, lines.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
+      try {
+        chmodSync(corruptPath, 0o600);
+      } catch {
+        // ignore
+      }
+    } catch {
+      // Non-fatal; never lose live board functionality.
+    }
   }
 
   private persistMeta(): void {
@@ -416,14 +530,15 @@ export function listSwarms(opts?: { pileHome?: string; limit?: number }): SwarmM
     if (!meta) {
       const boardPath = path.join(dir, "board.jsonl");
       if (!existsSync(boardPath)) continue;
-      const msgs = loadMessagesFromFile(boardPath);
+      const loaded = loadMessagesFromFile(boardPath);
+      const msgs = loaded.messages;
       const last = msgs[msgs.length - 1];
       meta = {
         id: name,
         createdAt: msgs[0]?.ts ?? 0,
         updatedAt: last?.ts ?? 0,
         messageCount: msgs.length,
-        lastSeq: last?.seq ?? 0,
+        lastSeq: loaded.maxSeq,
         lastFrom: last?.from,
         lastPreview: last ? previewText(last.text) : undefined,
       };

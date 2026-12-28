@@ -302,6 +302,19 @@ export function resolveProviderAgents(opts?: {
     const requiresApiKey = preset.requiresApiKey ?? true;
     const keySet = hasEnvKey(env, preset.apiKeyEnv);
 
+    const baseUrl = normalizeBaseUrl(preset.baseUrl);
+    let safeUrl = baseUrl;
+    try {
+      const parsed = new URL(baseUrl);
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = "";
+      parsed.hash = "";
+      safeUrl = parsed.toString().replace(/\/+$/, "");
+    } catch {
+      safeUrl = baseUrl.replace(/[?#].*$/, "");
+    }
+
     let available: boolean;
     let launchHint: string;
 
@@ -309,26 +322,25 @@ export function resolveProviderAgents(opts?: {
       if (isCustom) {
         available = true;
         launchHint = keySet
-          ? `http: ${preset.baseUrl} (${preset.apiKeyEnv} set)`
-          : `http: ${preset.baseUrl} (no API key required)`;
+          ? `http: ${safeUrl} (${preset.apiKeyEnv} set)`
+          : `http: ${safeUrl} (no API key required)`;
       } else {
         // Keep built-in local servers off the default available list unless configured
         // in ~/.pile/providers.json so offline localhost ports don't clutter selection.
         available = false;
-        launchHint = `local HTTP endpoint (${preset.baseUrl}); configure in ~/.pile/providers.json to enable`;
+        launchHint = `local HTTP endpoint (${safeUrl}); configure in ~/.pile/providers.json to enable`;
       }
     } else if (keySet) {
       available = true;
-      launchHint = `http: ${preset.baseUrl} (${preset.apiKeyEnv} set)`;
+      launchHint = `http: ${safeUrl} (${preset.apiKeyEnv} set)`;
     } else if (preset.apiKeyEnv) {
       available = false;
-      launchHint = `set ${preset.apiKeyEnv} to enable (${preset.baseUrl})`;
+      launchHint = `set ${preset.apiKeyEnv} to enable (${safeUrl})`;
     } else {
       available = false;
       launchHint = `set apiKeyEnv or requiresApiKey: false in ~/.pile/providers.json`;
     }
 
-    const baseUrl = normalizeBaseUrl(preset.baseUrl);
     const models = preset.models
       ? Array.from(new Set([preset.defaultModel, ...preset.models]))
       : [preset.defaultModel];
