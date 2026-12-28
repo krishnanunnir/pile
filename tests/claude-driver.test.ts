@@ -685,9 +685,8 @@ process.exit(42);
     { skip: process.env.PILE_LIVE_TESTS !== "1" },
     async () => {
       const dir = makeTempDir();
-      const claudeBin = fs.existsSync("/Users/krishnanunnir/.local/bin/claude")
-        ? "/Users/krishnanunnir/.local/bin/claude"
-        : "claude";
+      const localClaude = path.join(os.homedir(), ".local", "bin", "claude");
+      const claudeBin = fs.existsSync(localClaude) ? localClaude : "claude";
       const client = new ClaudeStreamClient(
         {
           id: "claude-acp",
