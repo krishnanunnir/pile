@@ -155,8 +155,16 @@ class MockAcpClient extends EventEmitter {
     return [];
   }
 
-  async setMode(): Promise<void> {}
-  async setConfigOption(): Promise<[]> {
+  async start(): Promise<{ protocolVersion: number; agentCapabilities: AgentCapabilities }> {
+    return { protocolVersion: 1, agentCapabilities: this.capabilities ?? {} };
+  }
+
+  async setMode(_sessionId?: string, _modeId?: string): Promise<void> {}
+  async setConfigOption(
+    _sessionId?: string,
+    _configId?: string,
+    _value?: string | boolean,
+  ): Promise<SessionState["configOptions"]> {
     return [];
   }
   async setTitle(): Promise<void> {}
@@ -861,13 +869,20 @@ describe("PileApp: /registry command & branding", () => {
 
         const handleSubmit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
         await handleSubmit("/registry");
+        const dropdownView = renderedText(app, 240);
+        assert.ok(dropdownView.includes("Registry"));
+        assert.ok(dropdownView.includes("Refresh official registry"));
+        assert.ok(dropdownView.includes("Show status"));
+        assert.ok(dropdownView.includes("Switch agent"));
+
+        await handleSubmit("/registry status");
         const statusView = renderedText(app, 240);
         assert.ok(statusView.includes(regFile), `expected ${regFile} in:\n${statusView}`);
         assert.ok(statusView.includes("2 total · 1 available"));
         assert.ok(statusView.includes("/registry refresh"));
 
         await handleSubmit("/registry invalid-arg");
-        assert.ok(renderedText(app).includes("usage: /registry [refresh]"));
+        assert.ok(renderedText(app).includes("usage: /registry [refresh|status]"));
       } finally {
         await app.stop();
       }
@@ -1013,14 +1028,13 @@ describe("PileApp: /registry command & branding", () => {
 
         const handleSubmit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
 
-        // /skills renders inline instead of one per line, and supports filtering.
+        // /skills opens searchable dropdown when no filter arg is given, and supports inline filtering.
         await handleSubmit("/skills");
-        const skillsLine = rawTranscript(app)
-          .split("\n")
-          .map((l) => stripTerminalSequences(l))
-          .find((l) => l.includes("skills (3):"));
-        assert.ok(skillsLine, "expected inline skills summary");
-        assert.ok(skillsLine.includes("alpha · beta [project] · gamma [extra]"));
+        const skillsDropdown = renderedText(app, 140);
+        assert.ok(skillsDropdown.includes("Skills"), "expected Skills dropdown");
+        assert.ok(skillsDropdown.includes("alpha"));
+        assert.ok(skillsDropdown.includes("beta"));
+        assert.ok(skillsDropdown.includes("gamma"));
 
         await handleSubmit("/skills beta");
         assert.ok(renderedText(app).includes("beta (project) — Beta skill"));
@@ -1032,10 +1046,12 @@ describe("PileApp: /registry command & branding", () => {
         assert.ok(transcriptPlain.includes("available: ▸ mock-agent (local)"));
         assert.ok(transcriptPlain.includes("unavailable (2): unavail-one · unavail-two"));
 
-        // /theme renders inline with active marker.
+        // /theme opens Theme dropdown with active marker.
         await handleSubmit("/theme");
-        assert.ok(renderedText(app).includes("themes ("));
-        assert.ok(renderedText(app).includes("▸ minimal · "));
+        const themeDropdown = renderedText(app, 140);
+        assert.ok(themeDropdown.includes("Theme"));
+        assert.ok(themeDropdown.includes("minimal"));
+        assert.ok(themeDropdown.includes("●"));
       } finally {
         await app.stop();
       }
@@ -1266,6 +1282,486 @@ describe("PileApp: audit #58 regression fixes & UX polish", () => {
       const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
       await submit("/clear");
       assert.ok(renderedText(app, 100).includes("Ask anything · / commands · @ files · Ctrl+O details"));
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PileApp: Phase 2 dropdown pickers, swarm, and Pi-parity features", () => {
+  it("opens /model (and Ctrl+M), /mode, /effort, /agent, /config, /sessions, and /registry dropdowns", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-p2-dd-"));
+    try {
+      const configCalls: Array<{ id: string; value: string | boolean }> = [];
+      const modeCalls: string[] = [];
+      const client = new MockAcpClient();
+      client.setConfigOption = async (_sid: string, configId: string, value: string | boolean) => {
+        configCalls.push({ id: configId, value });
+        return session.configOptions.map((opt) =>
+          opt.id === configId ? { ...opt, currentValue: value } : opt,
+        ) as SessionState["configOptions"];
+      };
+      client.setMode = async (_sid: string, modeId: string) => {
+        modeCalls.push(modeId);
+      };
+      client.listSessionsImpl = async (cwd) => [
+        {
+          sessionId: "abcdef123456",
+          cwd: cwd ?? tmp,
+          title: "Auth refactor",
+          updatedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+        },
+      ];
+
+      const session = makeSession("s1", tmp, "claude-acp");
+      session.availableModes = [
+        { id: "ask", name: "Ask", description: "Confirm edits" },
+        { id: "auto", name: "Auto", description: "Run automatically" },
+      ];
+      session.currentModeId = "ask";
+      session.configOptions = [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "claude-sonnet",
+          options: [
+            { value: "claude-sonnet", name: "Claude Sonnet" },
+            { value: "claude-opus", name: "Claude Opus" },
+          ],
+        },
+        {
+          id: "effort",
+          name: "Effort",
+          category: "thought_level",
+          type: "select",
+          currentValue: "medium",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        },
+        {
+          id: "fast_mode",
+          name: "Fast mode",
+          type: "boolean",
+          currentValue: false,
+        } as unknown as SessionState["configOptions"][number],
+      ];
+
+      const agents: ResolvedAgent[] = [
+        {
+          id: "claude-acp",
+          name: "Claude Code",
+          command: "claude",
+          args: [],
+          source: "local",
+          protocol: "claude-stream-json",
+          available: true,
+          launchHint: "native",
+        },
+        {
+          id: "openrouter",
+          name: "OpenRouter",
+          command: "",
+          args: [],
+          source: "provider",
+          protocol: "openai-compat",
+          available: true,
+          launchHint: "http",
+        },
+        {
+          id: "missing-agent",
+          name: "Missing Agent",
+          command: "missing",
+          args: [],
+          source: "registry",
+          protocol: "acp",
+          available: false,
+          launchHint: "not installed",
+        },
+      ];
+
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session,
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: agents,
+        terminal: term,
+      });
+      void app.start();
+
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      const send = (seq: string) => term.onInput?.(seq);
+
+      // Plain '\r' (Enter) must NOT trigger Ctrl+M model picker!
+      send("\r");
+      await flushAsync(20);
+      assert.ok(!renderedText(app).includes("Filter models…"));
+
+      // Kitty Ctrl+M opens model picker; down + enter selects second model.
+      send("\x1b[109;5u");
+      await flushAsync(20);
+      const modelView = renderedText(app);
+      assert.ok(modelView.includes("Model"));
+      assert.ok(modelView.includes("Claude Sonnet"));
+      assert.ok(modelView.includes("Claude Opus"));
+      send("\x1b[B");
+      send("\r");
+      await flushAsync(20);
+      assert.deepEqual(configCalls[0], { id: "model", value: "claude-opus" });
+
+      // /mode dropdown & Shift+Tab cycling
+      await submit("/mode");
+      assert.ok(renderedText(app).includes("Mode"));
+      send("\x1b"); // Esc closes without quitting
+      await flushAsync(20);
+      assert.equal((app as unknown as { stopped: boolean }).stopped, false);
+      send("\x1b[Z"); // Shift+Tab cycles mode
+      await flushAsync(20);
+      assert.equal(modeCalls[0], "auto");
+
+      // /effort dropdown
+      await submit("/effort");
+      assert.ok(renderedText(app).includes("Effort / Thinking"));
+      send("\x1b[B"); // medium -> high
+      send("\r");
+      await flushAsync(20);
+      assert.deepEqual(configCalls[1], { id: "effort", value: "high" });
+
+      // /agent grouped dropdown
+      await submit("/agent");
+      const agentView = renderedText(app, 120);
+      assert.ok(agentView.includes("Native"));
+      assert.ok(agentView.includes("Providers"));
+      assert.ok(agentView.includes("Unavailable"));
+      assert.ok(agentView.includes("claude-stream-json"));
+      send("\x03"); // Ctrl+C closes dropdown without stopping app
+      await flushAsync(20);
+      assert.equal((app as unknown as { stopped: boolean }).stopped, false);
+
+      // /config toggles boolean immediately
+      await submit("/config");
+      const cfgView = renderedText(app, 120);
+      assert.ok(cfgView.includes("Fast mode"));
+      send("\x1b[B");
+      send("\x1b[B"); // highlight Fast mode
+      send("\r");
+      await flushAsync(20);
+      assert.deepEqual(configCalls[2], { id: "fast_mode", value: true });
+
+      // /sessions dropdown shows relative time + short ID
+      await submit("/sessions");
+      await flushAsync(20);
+      const sessView = renderedText(app, 120);
+      assert.ok(sessView.includes("Auth refactor"));
+      assert.ok(sessView.includes("5m ago"));
+      assert.ok(sessView.includes("abcdef12"));
+      send("\x1b");
+
+      // Ctrl+P Command Palette + fuzzy search for Swarm
+      send("\x10");
+      await flushAsync(20);
+      const paletteView = renderedText(app, 120);
+      assert.ok(paletteView.includes("Command Palette"));
+      assert.ok(paletteView.includes("Quick Actions"));
+      assert.ok(paletteView.includes("Model"));
+      send("s");
+      send("w");
+      send("a");
+      send("r");
+      send("m");
+      await flushAsync(20);
+      assert.ok(renderedText(app, 120).includes("Swarm"));
+      send("\x1b");
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("previews themes live on /theme highlight and rolls back on Esc", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-theme-live-"));
+    try {
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: new MockAcpClient() as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: term,
+      });
+      void app.start();
+
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("/theme");
+      assert.equal((app as unknown as { theme: ThemeFns }).theme.name, "minimal");
+
+      // Arrow down previews next theme live
+      term.onInput?.("\x1b[B");
+      await flushAsync(20);
+      const previewed = (app as unknown as { theme: ThemeFns }).theme.name;
+      assert.notEqual(previewed, "minimal");
+
+      // Esc restores original theme cleanly
+      term.onInput?.("\x1b");
+      await flushAsync(20);
+      assert.equal((app as unknown as { theme: ThemeFns }).theme.name, "minimal");
+
+      // Open again, arrow down, Enter commits the theme
+      await submit("/theme");
+      term.onInput?.("\x1b[B");
+      await flushAsync(20);
+      const committed = (app as unknown as { theme: ThemeFns }).theme.name;
+      term.onInput?.("\r");
+      await flushAsync(20);
+      assert.equal((app as unknown as { theme: ThemeFns }).theme.name, committed);
+      assert.ok(renderedText(app).includes(`theme set to ${committed}`));
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("lets permission modal take priority over an open dropdown", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-perm-dd-"));
+    try {
+      const client = new MockAcpClient();
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: term,
+      });
+      void app.start();
+
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("/theme");
+      assert.ok(renderedText(app).includes("Theme"));
+
+      const resolved: Array<string | null> = [];
+      client.emitEvent({
+        type: "permission_request",
+        request: makePermission("p-pri", "s1", "Urgent permission", resolved),
+      });
+      assert.ok(renderedText(app).includes("Urgent permission"));
+
+      // Pressing 'y' resolves permission instead of typing into dropdown search.
+      term.onInput?.("y");
+      assert.deepEqual(resolved, ["allow-p-pri"]);
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("runs /subagent and /swarm in parallel via SwarmManager and renders swarm bar + /subagents dropdown", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-swarm-"));
+    try {
+      const agents: ResolvedAgent[] = [
+        {
+          id: "alpha",
+          name: "Alpha",
+          command: "alpha",
+          args: [],
+          source: "local",
+          available: true,
+          launchHint: "local",
+        },
+        {
+          id: "beta",
+          name: "Beta",
+          command: "beta",
+          args: [],
+          source: "local",
+          available: true,
+          launchHint: "local",
+        },
+      ];
+
+      const mockDriverFactory = async (agent: ResolvedAgent) => {
+        const sub = new MockAcpClient();
+        sub.promptImpl = async (sid, text) => {
+          sub.emitEvent({ type: "agent_chunk", sessionId: sid, text: `[${agent.id}] done: ${text}` });
+          return { stopReason: "end_turn" };
+        };
+        return sub as unknown as AcpClient;
+      };
+
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: new MockAcpClient() as unknown as AcpClient,
+        session: makeSession("s1", tmp, "alpha"),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: agents,
+        swarmDriverFactory: mockDriverFactory,
+        terminal: term,
+      });
+      void app.start();
+
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("/swarm @alpha: review auth | @beta: write tests");
+      await flushAsync(80);
+
+      const view = renderedText(app, 120);
+      assert.ok(view.includes("◆ swarm"), `expected swarm bar in:\n${view}`);
+      assert.ok(view.includes("swarm finished (2/2 completed)"), `expected swarm summary in:\n${view}`);
+
+      await submit("/subagent beta summarize docs");
+      await flushAsync(80);
+      assert.ok(renderedText(app, 120).includes("subagent Beta [completed]"));
+
+      await submit("/subagents");
+      const subView = renderedText(app, 120);
+      assert.ok(subView.includes("Subagents & Swarm"));
+      assert.ok(subView.includes("Clear finished tasks"));
+      term.onInput?.("\x1b");
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports !<cmd> shell escape, persistent history, /copy, /export, /status, /default, /compact, and /fork", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-parity-"));
+    try {
+      const pileHome = path.join(tmp, ".pile");
+      fs.mkdirSync(pileHome, { recursive: true });
+      fs.writeFileSync(path.join(pileHome, "history.json"), JSON.stringify(["prior prompt"]));
+
+      const oscChunks: string[] = [];
+      const fakeOut = {
+        isTTY: true,
+        write: (chunk: string) => {
+          oscChunks.push(chunk);
+          return true;
+        },
+      } as unknown as NodeJS.WriteStream;
+
+      const client = new MockAcpClient();
+      const session = makeSession("sess-1234", tmp, "claude-acp");
+      session.usage = { used: 25_000, size: 100_000, costAmount: 0.1234, costCurrency: "USD" };
+      session.availableCommands = [{ name: "compact", description: "Compact context" }];
+      session.configOptions = [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "claude-sonnet",
+          options: [{ value: "claude-sonnet", name: "Claude Sonnet" }],
+        },
+      ];
+
+      const compat: PileContext = {
+        ...makeCompat(tmp, ""),
+        pileHome,
+        skills: [{ name: "s1", description: "d1", path: "/s1", source: "pile" }],
+        agents: [{ name: "reviewer", description: "Code reviewer", path: "/a/rev.md", body: "" }],
+      };
+
+      const term = new StubTerminal();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session,
+        compat,
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [
+          {
+            id: "claude-acp",
+            name: "Claude Code",
+            command: "claude",
+            args: [],
+            source: "local",
+            protocol: "claude-stream-json",
+            available: true,
+            launchHint: "native",
+          },
+        ],
+        outputStream: fakeOut,
+        terminal: term,
+      });
+      void app.start();
+
+      // Persistent history loaded on start()
+      const editorHistory = (app as unknown as { editor: { history: string[] } }).editor.history;
+      assert.deepEqual(editorHistory, ["prior prompt"]);
+
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+
+      // !<cmd> shell escape does not call the LLM
+      await submit("!echo PILE_SHELL_OK");
+      assert.equal(client.prompts.length, 0);
+      const shellView = renderedText(app, 120);
+      assert.ok(shellView.includes("PILE_SHELL_OK"));
+      assert.ok(shellView.includes("exit 0"));
+
+      // Turn + /copy
+      await submit("hello");
+      client.emitEvent({ type: "agent_chunk", sessionId: "sess-1234", text: "assistant reply text" });
+      await submit("/copy");
+      const copyView = renderedText(app, 120);
+      assert.ok(copyView.includes("copied last assistant message"));
+
+      // /export
+      await submit("/export out/session.md");
+      const exportPath = path.join(tmp, "out", "session.md");
+      assert.ok(fs.existsSync(exportPath));
+      const md = fs.readFileSync(exportPath, "utf8");
+      assert.ok(md.includes("assistant reply text"));
+      assert.ok(md.includes("hello"));
+
+      // /status card
+      await submit("/status");
+      const statusView = renderedText(app, 120);
+      assert.ok(statusView.includes("Session Status"));
+      assert.ok(statusView.includes("native claude"));
+      assert.ok(statusView.includes("claude-sonnet"));
+      assert.ok(statusView.includes("25%"));
+      assert.ok(statusView.includes("sess-1234"));
+      assert.ok(statusView.includes("sandbox"));
+
+      // /default persists to settings.json
+      await submit("/default all");
+      const saved = JSON.parse(fs.readFileSync(path.join(pileHome, "settings.json"), "utf8")) as Record<
+        string,
+        string
+      >;
+      assert.equal(saved.defaultAgent, "claude-acp");
+      assert.equal(saved.defaultModel, "claude-sonnet");
+      assert.equal(saved.theme, "minimal");
+
+      // /compact forwarded when advertised, /fork shows clear notice when unsupported
+      await submit("/compact");
+      assert.equal(client.prompts[client.prompts.length - 1]?.text, "/compact");
+      await submit("/fork");
+      assert.ok(renderedText(app, 120).includes("does not advertise /fork"));
+
+      // Submitted prompts were appended to history.json
+      const persisted = JSON.parse(fs.readFileSync(path.join(pileHome, "history.json"), "utf8")) as string[];
+      assert.ok(persisted.includes("prior prompt"));
+      assert.ok(persisted.includes("hello"));
+      assert.ok(persisted.includes("!echo PILE_SHELL_OK"));
 
       await app.stop();
     } finally {

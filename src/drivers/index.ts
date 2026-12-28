@@ -23,6 +23,10 @@ export async function createAgentDriver(
       const { ClaudeStreamClient } = await import("./claude.js");
       return new ClaudeStreamClient(agent, sandbox, opts);
     }
+    case "openai-compat": {
+      const { OpenAiCompatClient } = await import("./openai-compat.js");
+      return new OpenAiCompatClient(agent, sandbox, opts);
+    }
     case undefined:
     case "acp": {
       const { AcpClient } = await import("../acp/client.js");

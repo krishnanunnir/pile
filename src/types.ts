@@ -14,9 +14,9 @@ import type {
 
 // ── Registry & Agents ───────────────────────────────────────────────────────
 
-export type AgentSource = "registry" | "local" | "custom";
+export type AgentSource = "registry" | "local" | "custom" | "provider";
 
-export type AgentProtocol = "acp" | "codex-app-server" | "claude-stream-json";
+export type AgentProtocol = "acp" | "codex-app-server" | "claude-stream-json" | "openai-compat";
 
 export interface AgentDistribution {
   binary?: Record<string, { archive?: string; cmd?: string; args?: string[]; env?: Record<string, string> }>;

@@ -1,4 +1,14 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { AgentProfile, PileContext, SkillEntry } from "../types.js";
@@ -16,6 +26,7 @@ function expandHome(p: string): string {
 
 export interface PileSettings {
   defaultAgent?: string;
+  defaultModel?: string;
   theme?: string;
 }
 
@@ -32,18 +43,66 @@ export function findExtraConfigDir(override?: string): string | undefined {
 }
 
 export function loadSettings(pileHome = findPileHome()): PileSettings {
-  const raw = readJsonIfExists<{ defaultAgent?: unknown; theme?: unknown }>(
-    join(pileHome, "settings.json"),
-  );
+  const raw = readJsonIfExists<{
+    defaultAgent?: unknown;
+    defaultModel?: unknown;
+    theme?: unknown;
+  }>(join(pileHome, "settings.json"));
   if (!raw || typeof raw !== "object") return {};
   const settings: PileSettings = {};
   if (typeof raw.defaultAgent === "string" && raw.defaultAgent.trim()) {
     settings.defaultAgent = raw.defaultAgent.trim();
   }
+  if (typeof raw.defaultModel === "string" && raw.defaultModel.trim()) {
+    settings.defaultModel = raw.defaultModel.trim();
+  }
   if (typeof raw.theme === "string" && raw.theme.trim()) {
     settings.theme = raw.theme.trim();
   }
   return settings;
+}
+
+export function saveSettings(
+  patch: Partial<PileSettings>,
+  pileHome = findPileHome(),
+): string {
+  const targetPath = join(pileHome, "settings.json");
+  const existingRaw = readJsonIfExists<Record<string, unknown>>(targetPath);
+  const merged: Record<string, unknown> =
+    existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)
+      ? { ...existingRaw }
+      : {};
+
+  for (const key of ["defaultAgent", "defaultModel", "theme"] as const) {
+    if (!(key in patch)) continue;
+    const value = patch[key];
+    if (typeof value === "string" && value.trim()) {
+      merged[key] = value.trim();
+    } else if (value === undefined || (typeof value === "string" && !value.trim())) {
+      delete merged[key];
+    }
+  }
+
+  mkdirSync(pileHome, { recursive: true, mode: 0o700 });
+  const tmpPath = join(
+    pileHome,
+    `.settings.json.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
+  const serialized = `${JSON.stringify(merged, null, 2)}\n`;
+  try {
+    writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failures.
+    }
+    throw err;
+  }
+
+  return targetPath;
 }
 
 function readTextIfExists(filePath: string, maxBytes = MAX_READ_BYTES): string | undefined {

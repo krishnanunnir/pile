@@ -405,9 +405,17 @@ describe("ACP registry", () => {
       assert.equal(byId.get("broken-custom")?.available, false);
       assert.equal(byId.get("broken-custom")?.source, "custom");
 
-      // Sort order: available local -> available custom -> available registry -> unavailable
+      // Sort order: available local -> available provider -> available custom -> available registry -> unavailable
       const orderGroups = resolved.map((a) =>
-        !a.available ? 3 : a.source === "local" ? 0 : a.source === "custom" ? 1 : 2,
+        !a.available
+          ? 4
+          : a.source === "local"
+            ? 0
+            : a.source === "provider"
+              ? 1
+              : a.source === "custom"
+                ? 2
+                : 3,
       );
       const sortedGroups = [...orderGroups].sort((a, b) => a - b);
       assert.deepEqual(orderGroups, sortedGroups);
@@ -755,7 +763,7 @@ describe("ACP registry", () => {
         customConfigPath: path.join(tmpSub, "agents.json"),
         envPath: `~/${baseName}`,
       });
-      assert.equal(resolved.length, 0);
+      assert.equal(resolved.filter((a) => a.source !== "provider").length, 0);
       assert.equal(withCustom.find((a) => a.id === "tilde-agent")?.available, true);
       assert.equal(withCustom.find((a) => a.id === "tilde-agent")?.command, binPath);
     } finally {
@@ -995,6 +1003,123 @@ describe("ACP registry", () => {
         },
       );
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges provider agents, sorts local -> provider -> custom -> registry -> unavailable, and resolves provider aliases", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    const pileHome = path.join(dir, "pile-home");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(pileHome, { recursive: true });
+
+    const prevPileHome = process.env.PILE_HOME;
+    const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+    const prevDeepSeekKey = process.env.DEEPSEEK_API_KEY;
+    const prevOpenAiKey = process.env.OPENAI_API_KEY;
+    const prevGroqKey = process.env.GROQ_API_KEY;
+    process.env.PILE_HOME = pileHome;
+    process.env.OPENROUTER_API_KEY = "test-openrouter-placeholder";
+    delete process.env.DEEPSEEK_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+
+    try {
+      writeExecutable(binDir, "vibe-acp");
+      writeExecutable(binDir, "npx");
+      const customBin = writeExecutable(binDir, "my-custom");
+
+      const registryPath = path.join(dir, "registry.json");
+      const customPath = path.join(dir, "agents.json");
+      writeJson(registryPath, {
+        agents: [
+          {
+            id: "mistral-vibe",
+            name: "Mistral Vibe",
+          },
+          {
+            id: "codex-acp",
+            name: "Codex",
+            distribution: { npx: { package: "@agentclientprotocol/codex-acp" } },
+          },
+        ],
+      });
+      writeJson(customPath, [
+        { id: "my-custom", name: "My Custom", command: customBin },
+      ]);
+      writeJson(path.join(pileHome, "providers.json"), [
+        {
+          id: "my-local-llm",
+          name: "My Local LLM",
+          baseUrl: "http://127.0.0.1:8080/v1",
+          defaultModel: "local-coder",
+          requiresApiKey: false,
+        },
+      ]);
+
+      const resolved = resolveAgents({
+        registryPath,
+        customConfigPath: customPath,
+        envPath: binDir,
+      });
+
+      const byId = new Map(resolved.map((a) => [a.id, a]));
+      assert.equal(byId.get("openrouter")?.source, "provider");
+      assert.equal(byId.get("openrouter")?.protocol, "openai-compat");
+      assert.equal(byId.get("openrouter")?.available, true);
+      assert.equal(byId.get("deepseek")?.source, "provider");
+      assert.equal(byId.get("deepseek")?.available, false);
+      assert.equal(byId.get("my-local-llm")?.source, "provider");
+      assert.equal(byId.get("my-local-llm")?.available, true);
+
+      const tier = (a: ResolvedAgent) =>
+        !a.available
+          ? 4
+          : a.source === "local"
+            ? 0
+            : a.source === "provider"
+              ? 1
+              : a.source === "custom"
+                ? 2
+                : 3;
+      const tiers = resolved.map(tier);
+      assert.deepEqual(tiers, [...tiers].sort((a, b) => a - b));
+
+      // Verify explicit ordering: local (mistral-vibe) < provider (openrouter) < custom (my-custom) < registry (codex-acp) < unavailable (deepseek)
+      const idx = (id: string) => resolved.findIndex((a) => a.id === id);
+      assert.ok(idx("mistral-vibe") < idx("openrouter"));
+      assert.ok(idx("openrouter") < idx("my-custom"));
+      assert.ok(idx("my-custom") < idx("codex-acp"));
+      assert.ok(idx("codex-acp") < idx("deepseek"));
+
+      // Provider aliases resolve cleanly
+      for (const alias of [
+        "openrouter",
+        "deepseek",
+        "openai",
+        "groq",
+        "ollama",
+        "lmstudio",
+        "xai",
+        "together",
+        "mistral-api",
+      ]) {
+        assert.equal(findAgent(alias, resolved)?.id, alias);
+      }
+      assert.equal(findAgent("lm-studio", resolved)?.id, "lmstudio");
+      assert.equal(findAgent("grok", resolved)?.id, "xai");
+    } finally {
+      if (prevPileHome === undefined) delete process.env.PILE_HOME;
+      else process.env.PILE_HOME = prevPileHome;
+      if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+      if (prevDeepSeekKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+      else process.env.DEEPSEEK_API_KEY = prevDeepSeekKey;
+      if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAiKey;
+      if (prevGroqKey === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = prevGroqKey;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

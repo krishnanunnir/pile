@@ -7,6 +7,7 @@ import type {
   RegistryAgent,
   ResolvedAgent,
 } from "../types.js";
+import { resolveProviderAgents } from "../drivers/providers.js";
 
 export const ACP_REGISTRY_URL =
   "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
@@ -46,6 +47,17 @@ const AGENT_ALIASES: Record<string, string> = {
   pi: "pi-acp",
   antigravity: "antigravity-acp",
   agy: "antigravity-acp",
+  openrouter: "openrouter",
+  deepseek: "deepseek",
+  openai: "openai",
+  groq: "groq",
+  ollama: "ollama",
+  lmstudio: "lmstudio",
+  "lm-studio": "lmstudio",
+  xai: "xai",
+  grok: "xai",
+  together: "together",
+  "mistral-api": "mistral-api",
 };
 
 const DEFAULT_PRIORITY_ORDER = [
@@ -629,10 +641,11 @@ function resolveCustomAgent(
 }
 
 function sortTier(agent: ResolvedAgent): number {
-  if (!agent.available) return 3;
+  if (!agent.available) return 4;
   if (agent.source === "local") return 0;
-  if (agent.source === "custom") return 1;
-  return 2;
+  if (agent.source === "provider") return 1;
+  if (agent.source === "custom") return 2;
+  return 3;
 }
 
 export function resolveAgents(opts?: {
@@ -675,7 +688,12 @@ export function resolveAgents(opts?: {
     }
   }
 
-  // Merge custom agents, giving them precedence over same-id registry entries.
+  // Merge OpenAI-compatible HTTP provider agents (env keys + ~/.pile/providers.json).
+  for (const provider of resolveProviderAgents()) {
+    resolvedMap.set(provider.id, provider);
+  }
+
+  // Merge custom agents, giving them precedence over same-id registry/provider entries.
   const customEntries = loadCustomAgents(opts?.customConfigPath);
   for (const custom of customEntries) {
     resolvedMap.set(

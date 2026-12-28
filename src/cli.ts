@@ -153,6 +153,7 @@ async function applyInitialOptions(
   client: AgentDriver,
   session: SessionState,
   opts: CliOptions,
+  defaultModel?: string,
 ): Promise<void> {
   if (opts.mode) {
     try {
@@ -162,7 +163,9 @@ async function applyInitialOptions(
     }
   }
 
-  if (opts.model) {
+  const desiredModel = opts.model ?? defaultModel;
+  const isExplicitModel = opts.model !== undefined;
+  if (desiredModel) {
     const modelOpt = session.configOptions.find((o) => {
       const id = o.id.toLowerCase();
       const cat = ("category" in o && typeof o.category === "string" ? o.category : "").toLowerCase();
@@ -170,11 +173,11 @@ async function applyInitialOptions(
     });
     if (modelOpt) {
       try {
-        await client.setConfigOption(session.sessionId, modelOpt.id, opts.model);
+        await client.setConfigOption(session.sessionId, modelOpt.id, desiredModel);
       } catch (err) {
-        process.stderr.write(`Warning: failed to set model '${opts.model}': ${(err as Error).message}\n`);
+        process.stderr.write(`Warning: failed to set model '${desiredModel}': ${(err as Error).message}\n`);
       }
-    } else {
+    } else if (isExplicitModel) {
       process.stderr.write(`Warning: agent does not expose a selectable 'model' config option.\n`);
     }
   }
@@ -305,6 +308,7 @@ async function createConnectedSession(
   agent: ResolvedAgent,
   opts: CliOptions,
   systemPromptAppend: string | undefined,
+  defaultModel?: string,
 ): Promise<{ client: AgentDriver; session: SessionState; needsPromptPrefix: boolean }> {
   const { createAgentDriver } = await import("./drivers/index.js");
   const client = await createAgentDriver(
@@ -345,7 +349,7 @@ async function createConnectedSession(
       });
     }
 
-    await applyInitialOptions(client, session, opts);
+    await applyInitialOptions(client, session, opts, defaultModel);
     return { client, session, needsPromptPrefix };
   } catch (err) {
     await client.close().catch(() => {});
@@ -471,7 +475,7 @@ async function main(): Promise<void> {
 
   let connected: { client: AgentDriver; session: SessionState; needsPromptPrefix: boolean };
   try {
-    connected = await createConnectedSession(selected, opts, sysAppend);
+    connected = await createConnectedSession(selected, opts, sysAppend, settings.defaultModel);
   } catch (err) {
     process.stderr.write(`Failed to start agent '${selected.id}': ${(err as Error).message}\n`);
     process.exitCode = 1;
@@ -507,6 +511,7 @@ async function main(): Promise<void> {
     availableAgents: agents,
     needsPromptPrefix: connected.needsPromptPrefix,
     systemPromptAppend: opts.noSystemPrompt ? "" : sysAppend,
+    sandboxEnabled: !opts.noSandbox,
     onSwitchAgent: async (nextAgent) => {
       const next = await createConnectedSession(
         nextAgent,

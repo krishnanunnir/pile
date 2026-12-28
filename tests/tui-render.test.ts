@@ -603,6 +603,8 @@ describe("commands: parseSlashCommand & matchSlashCommands", () => {
       "registry",
       "model",
       "mode",
+      "effort",
+      "thinking",
       "config",
       "sessions",
       "resume",
@@ -610,6 +612,17 @@ describe("commands: parseSlashCommand & matchSlashCommands", () => {
       "rename",
       "theme",
       "skills",
+      "profiles",
+      "subagent",
+      "swarm",
+      "subagents",
+      "copy",
+      "export",
+      "status",
+      "usage",
+      "default",
+      "compact",
+      "fork",
       "tools",
       "expand",
       "collapse",
@@ -631,7 +644,10 @@ describe("commands: parseSlashCommand & matchSlashCommands", () => {
     assert.equal(plan?.hint, "<goal>");
 
     const prefixed = matchSlashCommands("/ex", extra);
-    assert.equal(prefixed[0]?.name, "expand");
+    assert.ok(prefixed[0]?.name.startsWith("ex"));
+    assert.ok(prefixed.some((c) => c.name === "export"));
+    assert.ok(prefixed.some((c) => c.name === "expand"));
+    assert.equal(matchSlashCommands("/expa", extra)[0]?.name, "expand");
 
     const agentMatched = matchSlashCommands("plan", extra);
     assert.ok(agentMatched.some((c) => c.name === "create_plan"));

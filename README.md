@@ -7,6 +7,7 @@ Pile is not tied to any single coding agent:
 - **Codex**: native `codex app-server --listen stdio://` when `codex` is installed locally (falls back to `npx @agentclientprotocol/codex-acp` when absent).
 - **Claude Code**: native `claude` bidirectional `stream-json` stdio (`-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`) when `claude` is installed locally (falls back to `npx @agentclientprotocol/claude-agent-acp` when absent).
 - **Everything else** (`mistral-vibe`, `antigravity-acp`, `gemini`, `opencode`, `cursor`, `goose`, `pi-acp`, custom): ACP v1 over stdio NDJSON.
+- **Direct HTTP providers**: OpenAI-compatible APIs (OpenRouter, DeepSeek, OpenAI, Groq, Ollama, LM Studio, xAI, Together, Mistral API, or custom endpoints via `~/.pile/providers.json`).
 
 ## Runtime Footprint
 
@@ -28,7 +29,10 @@ Pile is not tied to any single coding agent:
   - Collapsible thinking indicator (`◌ Thinking… 2.1s` while streaming → `◇ Thought · 1.4s` on finish, `Ctrl+O` to expand).
   - One-line footer with busy/idle cue (`● ready` / `⠋ busy`), folder, git branch + dirty dot, agent/model, thinking level, context % (amber ≥75%, red ≥90%), and cost.
   - In-memory `@` fuzzy file picker (`git ls-files` + fallback walk).
-  - Slash command autocomplete (`/help`, `/agent`, `/agents`, `/registry`, `/model`, `/mode`, `/config`, `/sessions`, `/resume`, `/new`, `/rename`, `/theme`, `/skills`, `/tools`, `/expand`, `/collapse`, `/clear`, `/quit`) with `requiresArg` completion so arg-requiring commands never prematurely submit.
+  - Slash command autocomplete (`/help`, `/agent`, `/agents`, `/registry`, `/model`, `/mode`, `/effort`, `/thinking`, `/config`, `/sessions`, `/resume`, `/new`, `/rename`, `/theme`, `/skills`, `/profiles`, `/subagent`, `/swarm`, `/subagents`, `/copy`, `/export`, `/status`, `/usage`, `/default`, `/compact`, `/fork`, `/tools`, `/expand`, `/collapse`, `/clear`, `/quit`) with `requiresArg` completion so arg-requiring commands never prematurely submit.
+  - **Interactive dropdown pickers** docked above the footer: run `/model` (or `Ctrl+M`), `/mode`, `/effort`, `/agent`, `/theme` (with live preview and `Esc` rollback), `/config`, `/sessions` / `/resume`, `/skills`, `/profiles`, `/registry`, or `/subagents` without args — plus **`Ctrl+P`** command palette and **`Shift+Tab`** mode cycling.
+  - **Subagent & Swarm orchestration**: `/subagent [agent] <task>` spawns an isolated subagent; `/swarm <task1> | <task2>` runs parallel tasks (optional `@agent:` prefix per task) with bounded concurrency, live swarm status bar above the composer, and `/subagents` to inspect output, insert results, cancel, or clear finished tasks. Background subagents deny permission requests by default unless `--yes` / `--auto-approve` / `--yolo` is passed.
+  - **Shell escape & Pi-parity utilities**: `!<cmd>` runs shell commands directly without calling the LLM (`Ctrl+C` aborts), persistent prompt history in `~/.pile/history.json`, `/copy` (native clipboard or OSC 52), `/export [path]` (Markdown transcript), `/status` / `/usage` card, `/default [agent|model|theme]` to update `~/.pile/settings.json`, and `/compact` / `/fork` forwarding when supported by the agent.
   - Rounded permission prompt card (`╭─ Permission [1/N] ──╮`, keys `↑`/`↓`, `1`-`9`, `y`/`n`/`a`, `Esc`).
   - Tab title state machine (spinner / `❓` / deterministic emoji, reset on exit) and OSC 777 notification for turns ≥ 60 s.
 - **Headless Mode**: `pile -p "summarize src/"` or piped stdin streams straight to stdout. Permission requests are cancelled with a warning on stderr unless `-y` / `--auto-approve` is passed.
@@ -41,7 +45,9 @@ Override the home directory with `PILE_HOME=/path/to/dir`.
 | --- | --- |
 | `~/.pile/registry.json` | Cached ACP agent registry (updated with `pile --refresh-registry` or `/registry refresh`) |
 | `~/.pile/agents.json` | Custom agent definitions (overrides same-id registry entries) |
-| `~/.pile/settings.json` | `{ "defaultAgent": "...", "theme": "..." }` |
+| `~/.pile/providers.json` | Direct OpenAI-compatible HTTP provider definitions and API key env vars |
+| `~/.pile/settings.json` | `{ "defaultAgent": "...", "defaultModel": "...", "theme": "..." }` |
+| `~/.pile/history.json` | Persistent composer prompt history |
 | `~/.pile/AGENTS.md` | Global instructions appended to the session system prompt |
 | `~/.pile/TOOLS.md` | Global tool notes appended to the session system prompt |
 | `~/.pile/APPEND_SYSTEM.md` | Extra system prompt text |
