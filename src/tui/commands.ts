@@ -1,4 +1,4 @@
-import { fuzzyFilter } from "@earendil-works/pi-tui";
+import { fuzzyFilter } from "./ansi.js";
 import type { AvailableCommand } from "../types.js";
 
 export interface SlashCommandDef {
@@ -27,6 +27,13 @@ export const BUILTIN_COMMANDS: SlashCommandDef[] = [
   { name: "clear", description: "Clear the transcript view" },
   { name: "quit", description: "Exit pile" },
 ];
+
+/**
+ * Returns `true` when a slash command requires an argument (hint present and not bracketed as optional).
+ */
+export function commandRequiresArg(cmd: SlashCommandDef): boolean {
+  return Boolean(cmd.hint && !cmd.hint.trim().startsWith("["));
+}
 
 const SLASH_COMMAND_RE = /^\/([a-zA-Z][\w:-]*)(?:\s+([\s\S]*))?$/;
 

@@ -6,7 +6,8 @@ Pile is not tied to any single coding agent. It drives any ACP v1 server directl
 
 ## Runtime Footprint
 
-- **Runtime dependencies**: **~17 MB** (direct: `5.8 MB` `@agentclientprotocol/sdk` + `3.0 MB` `@earendil-works/pi-tui`, used purely as an MIT terminal UI library; transitive: `8.1 MB` `zod` + `~556 KB` `marked`/others; `43 MB` total incl. `typescript` devDep).
+- **Runtime dependencies**: **~13.9 MB** — **zero Pi packages** (direct: `5.8 MB` `@agentclientprotocol/sdk`; transitive: `8.1 MB` `zod`; `39 MB` total `node_modules` incl. `typescript` and `@types/node` devDeps).
+- **Terminal engine**: Custom zero-dependency `src/tui/{ansi,keys,engine,markdown,editor}.ts` (DEC 2026 synchronized output, Kitty flag 1 keyboard protocol, bracketed paste collapsing, `Intl.Segmenter` grapheme display width, incremental streaming Markdown).
 - **Cold start**: **~26–94 ms** for `--version` (`~34–151 ms` for `--list-agents`).
 
 ## Features
@@ -17,12 +18,15 @@ Pile is not tied to any single coding agent. It drives any ACP v1 server directl
 - **Sandboxed Client Capabilities**: Local `fs/readTextFile`, `fs/writeTextFile`, and `terminal/*` handlers with read deny-list (`~/.ssh`, `~/.aws`, `~/.gnupg`, `.env*`, `*.pem`, `*.key`) and write scoping to `cwd` + `/tmp`. Disable with `--no-sandbox`.
 - **Standalone `~/.pile/` Configuration**: Reads instructions, tools, themes, skills, agent profiles, settings, and keybindings from `~/.pile/` (overridable with `PILE_HOME`) and project `<cwd>/.pile/`. Does not silently read other tools' directories unless explicitly opted in via `--config-dir <dir>` or `PILE_EXTRA_CONFIG_DIR`.
 - **Terminal UX**:
-  - Compact tool lines (`▸ verb · target · status · time`) with `Ctrl+O` expand/collapse and inline diffs.
-  - One-line footer with folder, git branch + dirty dot, agent/model, thinking level, context %, and cost.
+  - Compact single-line header (`◆ pile · <agent> · <cwd>  [N skills]`) with zero banner.
+  - Custom zero-dependency terminal engine: DEC 2026 synchronized output, Kitty flag 1 protocol, `Intl.Segmenter` grapheme width, bracketed paste collapsing (`[Pasted #N · +L lines]`), and incremental streaming Markdown.
+  - Compact tool lines (`✓ read · target · time`, glyphs `○` / `⠋` / `✓` / `✗` / `⊘`) with `Ctrl+O` expand/collapse, inline diffs, and smart failure tail.
+  - Collapsible thinking indicator (`◌ Thinking… 2.1s` while streaming → `◇ Thought · 1.4s` on finish, `Ctrl+O` to expand).
+  - One-line footer with busy/idle cue (`● ready` / `⠋ busy`), folder, git branch + dirty dot, agent/model, thinking level, context % (amber ≥75%, red ≥90%), and cost.
   - In-memory `@` fuzzy file picker (`git ls-files` + fallback walk).
-  - Slash command autocomplete (`/help`, `/agent`, `/agents`, `/registry`, `/model`, `/mode`, `/config`, `/sessions`, `/resume`, `/new`, `/rename`, `/theme`, `/skills`, `/tools`, `/expand`, `/collapse`, `/clear`, `/quit`).
-  - Interactive permission request modal (`↑`/`↓`, `1`-`9`, `y`/`n`/`a`, `Esc`).
-  - Tab title state machine (spinner / `❓` / deterministic emoji) and OSC 777 notification for turns ≥ 60 s.
+  - Slash command autocomplete (`/help`, `/agent`, `/agents`, `/registry`, `/model`, `/mode`, `/config`, `/sessions`, `/resume`, `/new`, `/rename`, `/theme`, `/skills`, `/tools`, `/expand`, `/collapse`, `/clear`, `/quit`) with `requiresArg` completion so arg-requiring commands never prematurely submit.
+  - Rounded permission prompt card (`╭─ Permission [1/N] ──╮`, keys `↑`/`↓`, `1`-`9`, `y`/`n`/`a`, `Esc`).
+  - Tab title state machine (spinner / `❓` / deterministic emoji, reset on exit) and OSC 777 notification for turns ≥ 60 s.
 - **Headless Mode**: `pile -p "summarize src/"` or piped stdin streams straight to stdout. Permission requests are cancelled with a warning on stderr unless `-y` / `--auto-approve` is passed.
 
 ## Configuration Layout (`~/.pile/`)

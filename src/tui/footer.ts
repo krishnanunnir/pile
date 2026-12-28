@@ -1,7 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "./ansi.js";
+import type { Component } from "./engine.js";
 import type { ThemeFns } from "../types.js";
 
 export interface FooterInfo {
@@ -149,13 +150,16 @@ function joinParts(parts: string[], theme: ThemeFns): string {
 
 /**
  * Render the single-line `minimal-footer`:
- * `folder · branch* · agent/model · thinking · ctx % · cost`
- * Gracefully drops cost -> ctx -> thinking -> model -> agent -> branch on narrow widths,
+ * `● ready · folder · branch* · agent/model · thinking · ctx % · cost`
+ * Gracefully drops lowest-priority segments on narrow widths,
  * guaranteeing `visibleWidth(line) <= Math.max(0, width)`.
  */
 export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: number): string {
   if (width <= 0) return "";
 
+  const cue = info.busy
+    ? `${theme.accent("⠋")} ${theme.dim("busy")}`
+    : `${theme.success("●")} ${theme.dim("ready")}`;
   const folder = theme.muted(formatFolder(info.cwd));
   const branch = info.branch
     ? theme.muted(info.branch) + (info.dirty ? theme.warning("*") : "")
@@ -174,12 +178,14 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
 
   const candidates: Array<Array<string | undefined>> = [
     // Full
-    [folder, branch, agentModel, thinking, ctx, cost],
+    [cue, folder, branch, agentModel, thinking, ctx, cost],
     // Drop cost
-    [folder, branch, agentModel, thinking, ctx],
+    [cue, folder, branch, agentModel, thinking, ctx],
     // Drop context
-    [folder, branch, agentModel, thinking],
+    [cue, folder, branch, agentModel, thinking],
     // Drop thinking
+    [cue, folder, branch, agentModel],
+    // Drop status cue
     [folder, branch, agentModel],
     // Drop model (keep agent id)
     [folder, branch, agentOnly],

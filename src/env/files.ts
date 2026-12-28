@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { readdir, stat } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
-import { fuzzyFilter } from "@earendil-works/pi-tui";
+import { fuzzyFilter } from "../tui/ansi.js";
 
 const MAX_FILES = 20_000;
 const REFRESH_TIMEOUT_MS = 3_000;
@@ -193,7 +193,7 @@ export class FileIndex {
     const qLower = trimmed.toLowerCase();
     const baseToken = qLower.includes("/") ? qLower.slice(qLower.lastIndexOf("/") + 1) : qLower;
 
-    // Lower penalty = ranked higher by pi-tui's fuzzyFilter.
+    // Lower penalty = ranked higher by fuzzyFilter.
     const ranked = fuzzyFilter(
       this.entries,
       trimmed,

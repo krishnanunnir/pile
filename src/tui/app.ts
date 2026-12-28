@@ -2,28 +2,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./ansi.js";
 import {
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
+  Editor,
+  type EditorTheme,
+} from "./editor.js";
+import {
   type Component,
   Container,
-  Editor,
-  type EditorOptions,
-  type EditorTheme,
-  Key,
   Loader,
-  Markdown,
-  type MarkdownTheme,
   ProcessTerminal,
   type Terminal,
-  type TUI,
   TuiMainScreen,
-  matchesKey,
-  truncateToWidth,
-  visibleWidth,
-  wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
+} from "./engine.js";
+import { Key, matchesKey } from "./keys.js";
+import { Markdown, type MarkdownTheme } from "./markdown.js";
 import type { AcpClient } from "../acp/client.js";
 import { isPathDeniedRead } from "../acp/handlers.js";
 import { T3_FALLBACK_REGISTRY_PATH, findAgent, refreshRegistry, resolveAgents } from "../acp/registry.js";
@@ -42,6 +38,7 @@ import type {
 } from "../types.js";
 import {
   BUILTIN_COMMANDS,
+  commandRequiresArg,
   matchSlashCommands,
   parseSlashCommand,
 } from "./commands.js";
@@ -97,6 +94,8 @@ function makeMarkdownTheme(getTheme: () => ThemeFns): MarkdownTheme {
 function makeEditorTheme(getTheme: () => ThemeFns): EditorTheme {
   return {
     borderColor: (s) => getTheme().border(s),
+    prompt: (s) => getTheme().accent(s),
+    placeholder: (s) => getTheme().dim(s),
     selectList: {
       selectedPrefix: (s) => getTheme().accent(s),
       selectedText: (s) => getTheme().bold(getTheme().accent(s)),
@@ -122,32 +121,6 @@ function isPathInsideRoot(target: string, root: string): boolean {
   const normRoot = normalizeForCase(root);
   const withSep = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
   return normTarget === normRoot || normTarget.startsWith(withSep);
-}
-
-class PileEditor extends Editor {
-  private requiresArg: (cmdName: string) => boolean;
-
-  constructor(
-    tui: TUI,
-    theme: EditorTheme,
-    options: EditorOptions,
-    requiresArg: (cmdName: string) => boolean,
-  ) {
-    super(tui, theme, options);
-    this.requiresArg = requiresArg;
-  }
-
-  protected override confirmAutocomplete(): "none" | "applied" | "submit" {
-    const result = super.confirmAutocomplete();
-    if (result === "submit") {
-      const parsed = parseSlashCommand(this.getText());
-      if (parsed && !parsed.args && this.requiresArg(parsed.name)) {
-        this.onChange?.(this.getText());
-        return "applied";
-      }
-    }
-    return result;
-  }
 }
 
 function getConfigOptionValue(options: SessionConfigOption[], kind: "model" | "thinking"): string | undefined {
@@ -228,6 +201,9 @@ class ToolCallComponent implements Component {
 
 class ThoughtComponent implements Component {
   text = "";
+  private readonly startedAt = Date.now();
+  private finishedAt?: number;
+  private finished = false;
   private getTheme: () => ThemeFns;
   private isExpanded: () => boolean;
 
@@ -240,17 +216,29 @@ class ThoughtComponent implements Component {
     this.text += chunk;
   }
 
+  finish(): void {
+    if (!this.finished) {
+      this.finished = true;
+      this.finishedAt = Date.now();
+    }
+  }
+
   invalidate(): void {}
 
   render(width: number): string[] {
     if (width <= 0 || !this.text.trim()) return [];
     const theme = this.getTheme();
+    const elapsedMs = Math.max(0, (this.finishedAt ?? Date.now()) - this.startedAt);
+    const elapsed = formatDuration(elapsedMs);
     if (!this.isExpanded()) {
-      const charCount = this.text.trim().length;
-      const line = theme.dim(`▸ thought · ${charCount} chars (Ctrl+O)`);
+      const line = this.finished
+        ? theme.dim(`◇ Thought · ${elapsed}  (Ctrl+O)`)
+        : theme.dim(`◌ Thinking… ${elapsed}`);
       return [visibleWidth(line) > width ? truncateToWidth(line, width, "…") : line];
     }
-    const header = theme.dim("▾ thought");
+    const header = this.finished
+      ? theme.dim(`◇ Thought · ${elapsed}`)
+      : theme.dim(`◌ Thinking… ${elapsed}`);
     const wrapped = wrapTextWithAnsi(theme.dim(this.text.trim()), Math.max(1, width - 2)).map(
       (l) => `  ${l}`,
     );
@@ -273,7 +261,6 @@ class PlainLinesComponent implements Component {
 }
 
 class PileAutocompleteProvider implements AutocompleteProvider {
-  triggerCharacters = ["@"];
   private fileIndex: FileIndex;
   private getSession: () => SessionState;
 
@@ -282,18 +269,11 @@ class PileAutocompleteProvider implements AutocompleteProvider {
     this.getSession = getSession;
   }
 
-  shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
-    const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
-    return /(?:^|\s)@[^\s]*$/.test(before);
-  }
-
-  async getSuggestions(
+  getSuggestions(
     lines: string[],
     cursorLine: number,
     cursorCol: number,
-    options: { signal: AbortSignal; force?: boolean },
-  ): Promise<AutocompleteSuggestions | null> {
-    if (options.signal.aborted) return null;
+  ): AutocompleteSuggestions | null {
     const line = lines[cursorLine] ?? "";
     const before = line.slice(0, cursorCol);
 
@@ -306,6 +286,7 @@ class PileAutocompleteProvider implements AutocompleteProvider {
         value: `/${cmd.name}`,
         label: `/${cmd.name}`,
         description: cmd.hint ? `${cmd.description} (${cmd.hint})` : cmd.description,
+        requiresArg: commandRequiresArg(cmd),
       }));
       return { items, prefix: before };
     }
@@ -428,14 +409,13 @@ export class PileApp {
       "thinking…",
     );
 
-    this.editor = new PileEditor(
+    this.editor = new Editor(
       this.tui,
-      makeEditorTheme(() => this.theme),
+      () => makeEditorTheme(() => this.theme),
       {
         paddingX: 1,
-        autocompleteMaxVisible: 8,
+        autocompleteMaxVisible: 6,
       },
-      (cmdName) => this.commandRequiresArg(cmdName),
     );
     this.editor.setAutocompleteProvider(
       new PileAutocompleteProvider(this.fileIndex, () => this.session),
@@ -472,22 +452,6 @@ export class PileApp {
 
     this.bindClientEvents();
     this.removeInputListener = this.tui.addInputListener((data) => this.handleGlobalInput(data));
-  }
-
-  private commandRequiresArg(cmdName: string): boolean {
-    const normalized = cmdName.toLowerCase();
-    const builtin = BUILTIN_COMMANDS.find((c) => c.name.toLowerCase() === normalized);
-    if (builtin) {
-      return Boolean(builtin.hint && !builtin.hint.trim().startsWith("["));
-    }
-    const extra = this.session.availableCommands.find(
-      (c) => c.name.replace(/^\/+/, "").toLowerCase() === normalized,
-    );
-    const hint =
-      extra?.input && typeof extra.input === "object" && "hint" in extra.input && typeof extra.input.hint === "string"
-        ? extra.input.hint.trim()
-        : undefined;
-    return Boolean(hint && !hint.startsWith("["));
   }
 
   private buildFooterInfo() {
@@ -531,13 +495,13 @@ export class PileApp {
           : rawCwd;
     const skillsCount = this.compat.skills.length;
 
-    const brand = `${this.theme.bold(this.theme.accent("pile"))} ${this.theme.dim("·")} ${this.theme.text(agentName + version)}`;
+    const brand = `${this.theme.accent("◆")} ${this.theme.bold(this.theme.accent("pile"))} ${this.theme.dim("·")} ${this.theme.text(agentName + version)}`;
     const cwdPart = this.theme.dim(cwd);
     const modelPart = model ? this.theme.muted(model) : undefined;
     const modePart = mode ? this.theme.dim(`mode:${mode}`) : undefined;
     const skillsPart =
       skillsCount > 0
-        ? this.theme.dim(`${skillsCount} skill${skillsCount === 1 ? "" : "s"}`)
+        ? this.theme.dim(`[${skillsCount} skill${skillsCount === 1 ? "" : "s"}]`)
         : undefined;
     const helpPart = this.theme.dim("/help");
     const sep = this.theme.dim(" · ");
@@ -578,7 +542,7 @@ export class PileApp {
     if (!safe) return;
     this.transcript.addChild(
       new PlainLinesComponent((width) => {
-        const prefix = this.theme.accent("› ");
+        const prefix = this.theme.accent("❯ ");
         const wrapped = wrapTextWithAnsi(safe, Math.max(1, width - 2));
         return wrapped.map((line, i) => (i === 0 ? `${prefix}${this.theme.bold(line)}` : `  ${this.theme.bold(line)}`));
       }),
@@ -587,6 +551,7 @@ export class PileApp {
   }
 
   private endCurrentAssistantBlocks(): void {
+    this.activeThought?.finish();
     this.activeThought = null;
     this.activeMarkdown = null;
     this.activeMarkdownText = "";
@@ -616,6 +581,7 @@ export class PileApp {
 
   private setBusy(busy: boolean, message?: string): void {
     this.session.busy = busy;
+    this.editor.setPlaceholder(busy ? "Queue follow-up…" : undefined);
     if (busy) {
       this.statusContainer.clear();
       this.loader.setMessage(message ?? "thinking…");
@@ -661,6 +627,7 @@ export class PileApp {
         if (!this.matchesActiveSession(ev.sessionId)) return;
         const safe = sanitizeTerminalText(ev.text, { multiline: true });
         if (!safe) return;
+        this.activeThought?.finish();
         this.activeThought = null;
         if (!this.activeMarkdown) {
           this.activeMarkdownText = safe;
@@ -668,7 +635,7 @@ export class PileApp {
             this.activeMarkdownText,
             0,
             0,
-            makeMarkdownTheme(() => this.theme),
+            () => makeMarkdownTheme(() => this.theme),
           );
           this.transcript.addChild(this.activeMarkdown);
         } else {
@@ -1581,8 +1548,7 @@ export class PileApp {
 
     this.stopTitleSpinner();
     this.drainPermissionQueue();
-    this.tabTitle.setState("idle");
-    this.tabTitle.write();
+    this.tabTitle.reset();
 
     this.loader.stop();
     this.footer.dispose();

@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { AgentCapabilities } from "@agentclientprotocol/sdk";
-import { type Terminal, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences } from "../src/tui/ansi.js";
+import type { Terminal } from "../src/tui/engine.js";
 import type { AcpClient } from "../src/acp/client.js";
 import type { FileIndex } from "../src/env/files.js";
 import { PileApp } from "../src/tui/app.js";
@@ -979,8 +980,8 @@ describe("PileApp: /registry command & branding", () => {
         const headerComp = (app as unknown as { header: { render(w: number): string[] } }).header;
         const headerLines = headerComp.render(140).map((l) => stripTerminalSequences(l));
         assert.equal(headerLines.length, 2);
-        assert.ok(headerLines[0].includes("pile"));
-        assert.ok(headerLines[0].includes("3 skills"));
+        assert.ok(headerLines[0].includes("◆ pile"));
+        assert.ok(headerLines[0].includes("[3 skills]"));
         assert.ok(!headerLines[0].includes("alpha"));
         assert.ok(headerLines[1].startsWith("─"));
 

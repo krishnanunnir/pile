@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "../src/tui/ansi.js";
 import type { PermissionRequestEvent, ThemeFns, ToolCallState } from "../src/types.js";
 import {
   BUILTIN_COMMANDS,
@@ -131,7 +131,12 @@ describe("tool-view: summarizeToolCall", () => {
     assert.equal(pending.statusGlyph, "○");
 
     const running = summarizeToolCall(makeTool({ status: "in_progress" }));
-    assert.equal(running.statusGlyph, "⋯");
+    assert.equal(running.statusGlyph, "⠋");
+
+    const cancelled = summarizeToolCall(
+      makeTool({ status: "cancelled" as ToolCallState["status"] }),
+    );
+    assert.equal(cancelled.statusGlyph, "⊘");
   });
 
   it("handles regex metacharacters in tool.name without throwing", () => {
@@ -239,14 +244,13 @@ describe("tool-view: renderToolLine", () => {
     const collapsed = renderToolLine(tool, identityTheme, 80, false);
     assert.equal(collapsed.length, 1);
     const plain = stripTerminalSequences(collapsed[0]);
-    assert.ok(plain.includes("▸ read"));
-    assert.ok(plain.includes("✓"));
+    assert.ok(plain.includes("✓ read"));
     assert.ok(plain.includes("420ms"));
     assert.ok(visibleWidth(collapsed[0]) <= 80);
 
     const expanded = renderToolLine(tool, identityTheme, 80, true);
     assert.ok(expanded.length >= 3);
-    assert.ok(stripTerminalSequences(expanded[0]).includes("▾ read"));
+    assert.ok(stripTerminalSequences(expanded[0]).includes("✓ read"));
     assert.ok(expanded.some((l) => stripTerminalSequences(l).includes("secret detail 1")));
     for (const l of expanded) {
       assert.ok(visibleWidth(l) <= 80);
@@ -262,7 +266,7 @@ describe("tool-view: renderToolLine", () => {
       content: [
         {
           type: "content",
-          content: { type: "text", text: "line1\nline2\nline3\nline4\nline5\nerror: boom" },
+          content: { type: "text", text: "line1\nline2\nline3\nline4\nline5\nline6\nerror: boom" },
         },
       ],
     });
@@ -386,6 +390,7 @@ describe("footer: renderFooterLine & git status", () => {
   it("includes all segments at wide width and gracefully drops segments on narrow widths", () => {
     const wide = renderFooterLine(fullInfo, identityTheme, 160);
     const widePlain = stripTerminalSequences(wide);
+    assert.ok(widePlain.includes("● ready"));
     assert.ok(widePlain.includes("pile"));
     assert.ok(widePlain.includes("feat/compact-tui*"));
     assert.ok(widePlain.includes("mistral-vibe/devstral-small-latest"));
@@ -393,6 +398,17 @@ describe("footer: renderFooterLine & git status", () => {
     assert.ok(widePlain.includes("ctx 42%"));
     assert.ok(widePlain.includes("$0.04"));
     assert.ok(visibleWidth(wide) <= 160);
+
+    const busyPlain = stripTerminalSequences(
+      renderFooterLine({ ...fullInfo, busy: true }, identityTheme, 160),
+    );
+    assert.ok(busyPlain.includes("⠋ busy"));
+
+    const warnCtx = renderFooterLine({ ...fullInfo, usedTokens: 78_000 }, identityTheme, 160);
+    assert.ok(warnCtx.includes("\x1b[33mctx 78%\x1b[0m"));
+
+    const errCtx = renderFooterLine({ ...fullInfo, usedTokens: 92_000 }, identityTheme, 160);
+    assert.ok(errCtx.includes("\x1b[31mctx 92%\x1b[0m"));
 
     for (const w of [160, 120, 90, 70, 55, 45, 40, 20, 10]) {
       const rendered = renderFooterLine(fullInfo, identityTheme, w);

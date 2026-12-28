@@ -1,4 +1,4 @@
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { sanitizeControl, stripTerminalSequences, truncateToWidth, visibleWidth } from "./ansi.js";
 import type {
   PermissionRequestEvent,
   ThemeFns,
@@ -20,20 +20,6 @@ export function formatDuration(ms: number): string {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
-// Match 7-bit ESC and 8-bit C1 terminal escape sequences:
-// 1. OSC (ESC ] or 0x9d) terminated by BEL, ST (ESC \ or 0x9c), or end of string.
-// 2. DCS/SOS/PM/APC (ESC P/X/^/_ or 0x90/0x98/0x9e/0x9f) terminated by ST, BEL, or end of string.
-// 3. CSI (ESC [ or 0x9b).
-// 4. Charset designators and 2-byte ESC sequences.
-const OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g;
-const STRING_SEQ_RE = /(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[\s\S]*?(?:\x1b\\|\x9c|\x07|$)/g;
-const CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
-const ESC_SEQ_RE = /\x1b(?:[()#%*+./][0-9A-Za-z]|[@-Z\\-_])/g;
-// eslint-disable-next-line no-control-regex
-const CTRL_MULTILINE_RE = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/g;
-// eslint-disable-next-line no-control-regex
-const CTRL_SINGLELINE_RE = /[\x00-\x1f\x7f-\x9f]/g;
-
 /**
  * Strip ANSI/VT escape sequences (CSI, OSC, DCS, APC, PM, SOS, 2-byte ESC, C1)
  * and C0/C1 control characters from untrusted terminal text.
@@ -44,19 +30,10 @@ export function sanitizeTerminalText(
   opts?: { multiline?: boolean },
 ): string {
   const multiline = opts?.multiline ?? false;
-  let out = text.replace(/\r\n?/g, "\n");
-  out = out.replace(OSC_RE, "");
-  out = out.replace(STRING_SEQ_RE, "");
-  out = out.replace(CSI_RE, "");
-  out = out.replace(ESC_SEQ_RE, "");
   if (multiline) {
-    out = out.replace(/\t/g, "  ");
-    out = out.replace(CTRL_MULTILINE_RE, "");
-  } else {
-    out = out.replace(/[\n\t]+/g, " ");
-    out = out.replace(CTRL_SINGLELINE_RE, "");
+    return sanitizeControl(text, { multiline: true, tabWidth: 2 });
   }
-  return out;
+  return stripTerminalSequences(text.replace(/\r\n?/g, "\n")).replace(/[\n\t]+/g, " ");
 }
 
 function escapeRegExp(str: string): string {
@@ -138,14 +115,17 @@ function extractTarget(tool: ToolCallState, verb: string): string {
   return stripped || title;
 }
 
-function statusGlyphFor(status: ToolCallState["status"]): string {
+function statusGlyphFor(status: ToolCallState["status"] | string): string {
   switch (status) {
     case "completed":
       return "✓";
     case "failed":
       return "✗";
     case "in_progress":
-      return "⋯";
+      return "⠋";
+    case "cancelled":
+    case "skipped":
+      return "⊘";
     case "pending":
     default:
       return "○";
@@ -398,13 +378,12 @@ export function renderToolLine(
         ? formatDuration(Math.max(0, Date.now() - tool.startedAt))
         : undefined;
 
-  const metaParts = [glyphStyled];
-  if (elapsed && (tool.finishedAt != null || Date.now() - tool.startedAt >= 100)) {
-    metaParts.push(theme.dim(elapsed));
-  }
   const sep = theme.dim(" · ");
-  const prefix = theme.dim(`${expanded ? "▾" : "▸"} ${verb}`);
-  const rightSuffix = `${sep}${metaParts.join(sep)}`;
+  const prefix = `${glyphStyled} ${theme.dim(verb)}`;
+  const rightSuffix =
+    elapsed && (tool.finishedAt != null || Date.now() - tool.startedAt >= 100)
+      ? `${sep}${theme.dim(elapsed)}`
+      : "";
   const leftReserved = visibleWidth(prefix) + visibleWidth(sep) + visibleWidth(rightSuffix);
   const targetWidth = Math.max(0, width - leftReserved);
 
@@ -448,9 +427,10 @@ export function renderToolLine(
     if (textLines.length > 0) {
       const styleLine = isFailed ? theme.error : theme.dim;
       if (isFailed && !expanded) {
-        const tail = textLines.slice(-4);
-        if (textLines.length > 4) {
-          lines.push(clampLine(theme.dim(`  … (${textLines.length - 4} earlier lines)`), width));
+        const nonEmpty = textLines.filter((l) => l.trim().length > 0);
+        const tail = nonEmpty.slice(-5);
+        if (nonEmpty.length > 5) {
+          lines.push(clampLine(theme.dim(`  … (${nonEmpty.length - 5} earlier lines)`), width));
         }
         for (const l of tail) lines.push(clampLine(styleLine(`  ${l.replace(/\t/g, "  ")}`), width));
       } else {
@@ -510,15 +490,16 @@ export function renderPermissionPrompt(
   const lines: string[] = [];
 
   const borderChar = "─";
-  const maxLabelWidth = Math.max(0, width - 2);
+  const leadDash = width >= 5 ? borderChar : "";
+  const maxLabelWidth = Math.max(0, width - 2 - leadDash.length);
   const topLabel =
     visibleWidth(rawTopLabel) > maxLabelWidth
       ? truncateToWidth(rawTopLabel, maxLabelWidth, "…")
       : rawTopLabel;
-  const remTop = Math.max(0, width - visibleWidth(topLabel) - 2);
+  const remTop = Math.max(0, width - visibleWidth(topLabel) - 2 - leadDash.length);
   lines.push(
     clampLine(
-      `${theme.border("╭")}${theme.warning(theme.bold(topLabel))}${theme.border(borderChar.repeat(remTop))}${theme.border("╮")}`,
+      `${theme.border("╭" + leadDash)}${theme.warning(theme.bold(topLabel))}${theme.border(borderChar.repeat(remTop))}${theme.border("╮")}`,
       width,
     ),
   );
