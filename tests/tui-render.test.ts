@@ -800,6 +800,9 @@ describe("commands: parseSlashCommand & matchSlashCommands", () => {
     assert.ok(prefixed.some((c) => c.name === "export"));
     assert.ok(prefixed.some((c) => c.name === "expand"));
     assert.equal(matchSlashCommands("/expa", extra)[0]?.name, "expand");
+    assert.equal(matchSlashCommands("/mode", extra)[0]?.name, "mode");
+    assert.equal(matchSlashCommands("/agent", extra)[0]?.name, "agent");
+    assert.equal(matchSlashCommands("/subagent", extra)[0]?.name, "subagent");
 
     const agentMatched = matchSlashCommands("plan", extra);
     assert.ok(agentMatched.some((c) => c.name === "create_plan"));

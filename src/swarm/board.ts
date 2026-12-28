@@ -135,7 +135,13 @@ function writePrivateFileAtomic(filePath: string, content: string): void {
 }
 
 function previewText(text: string, maxLen = 100): string {
-  const single = sanitizeControl(text, { multiline: false, tabWidth: 1 }).trim();
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$/gm, " ")
+    .replace(/[`|]+/g, " ")
+    .replace(/\s+/g, " ");
+  const single = sanitizeControl(cleaned, { multiline: false, tabWidth: 1 }).trim();
   if (single.length <= maxLen) return single;
   return `${single.slice(0, Math.max(0, maxLen - 1))}…`;
 }

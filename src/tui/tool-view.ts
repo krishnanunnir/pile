@@ -608,19 +608,20 @@ export function renderToolLine(
           ? theme.accent(statusGlyph)
           : theme.dim(statusGlyph);
 
-  const elapsed =
-    tool.finishedAt != null
-      ? formatDuration(tool.finishedAt - tool.startedAt)
-      : tool.status === "in_progress"
-        ? formatDuration(Math.max(0, Date.now() - tool.startedAt))
-        : undefined;
-
   const alignWidth = Math.min(width, MAX_TOOL_WIDTH);
   const sep = theme.dim(" · ");
   const prefix = `${glyphStyled} ${theme.dim(verb)}`;
+  const elapsedMs =
+    tool.finishedAt != null
+      ? tool.finishedAt - tool.startedAt
+      : tool.status === "in_progress"
+        ? Math.max(0, Date.now() - tool.startedAt)
+        : undefined;
   const elapsedText =
-    elapsed && (tool.finishedAt != null || Date.now() - tool.startedAt >= 100)
-      ? elapsed
+    elapsedMs !== undefined &&
+    ((tool.finishedAt != null && elapsedMs >= 1) ||
+      (tool.status === "in_progress" && elapsedMs >= 100))
+      ? formatDuration(elapsedMs)
       : undefined;
   const rightSuffix = elapsedText ? `${sep}${theme.dim(elapsedText)}` : "";
   const leftReserved = visibleWidth(prefix) + visibleWidth(sep) + visibleWidth(rightSuffix);
@@ -654,8 +655,12 @@ export function renderToolLine(
   if (diffItems.length > 0) {
     const maxDiffLines = expanded ? 32 : 8;
     for (const diff of diffItems) {
-      if (expanded || diffItems.length > 1) {
-        lines.push(clampLine(theme.dim(`  ${expanded ? cleanSingleLine(diff.path) : shortenPath(diff.path)}`), width));
+      const diffPath = cleanSingleLine(diff.path);
+      const matchesTarget =
+        diffItems.length === 1 &&
+        (diffPath === target || shortenPath(diff.path) === target);
+      if ((expanded && !matchesTarget) || diffItems.length > 1) {
+        lines.push(clampLine(theme.dim(`  ${expanded ? diffPath : shortenPath(diff.path)}`), width));
       }
       lines.push(
         ...renderDiffLines(diff.oldText, diff.newText, theme, width, maxDiffLines, !expanded),
@@ -833,6 +838,15 @@ export function renderPermissionPrompt(
     const pointer = active ? theme.accent("▸") : " ";
     const num = theme.dim(`${i + 1}.`);
     const label = active ? theme.bold(theme.accent(optName)) : theme.text(optName);
+    const lowerName = optName.toLowerCase();
+    const redundantTag =
+      (opt.kind === "allow_once" && lowerName.includes("allow")) ||
+      (opt.kind === "allow_always" && lowerName.includes("always")) ||
+      ((opt.kind === "reject_once" || opt.kind === "reject_always") &&
+        (lowerName.includes("reject") || lowerName.includes("deny")));
+    if (redundantTag) {
+      return `${pointer} ${num} ${label}`;
+    }
     const tag = theme.dim("[") + optionTag(opt.kind, theme) + theme.dim("]");
     return `${pointer} ${num} ${label} ${tag}`;
   });

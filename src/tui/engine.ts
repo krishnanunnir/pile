@@ -401,6 +401,22 @@ export class TuiMainScreen extends Container {
     }
   }
 
+  /**
+   * Clear the physical terminal viewport and reset diff tracking so the next
+   * render paints cleanly from the top (used by /clear).
+   */
+  resetScreen(): void {
+    this.previousLines = [];
+    this.cursorRow = 0;
+    this.viewportTop = 0;
+    this.pendingFullClear = false;
+    this.invalidate();
+    if (!this.isPlainNonTty() && this.started) {
+      this.terminal.write("\x1b[2J\x1b[H");
+    }
+    this.requestRender(true);
+  }
+
   requestRender(force = false): void {
     if (this.stopped || !this.started) return;
     if (force) {

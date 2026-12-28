@@ -1018,7 +1018,7 @@ describe("PileApp: /registry command & branding", () => {
         const headerLines = headerComp.render(140).map((l) => stripTerminalSequences(l));
         assert.equal(headerLines.length, 2);
         assert.ok(headerLines[0].includes("◆ pile"));
-        assert.ok(headerLines[0].includes("[3 skills]"));
+        assert.ok(headerLines[0].includes("3 skills"));
         assert.ok(!headerLines[0].includes("alpha"));
         assert.ok(headerLines[1].startsWith("─"));
 
@@ -1833,7 +1833,7 @@ describe("PileApp: instant boot & deferred connect", () => {
 
       // Local commands work immediately while connecting.
       await submit("/help");
-      assert.ok(renderedText(app, 120).includes("Commands:"));
+      assert.ok(renderedText(app, 120).includes("Commands & Shortcuts"));
       await submit("/status");
       assert.ok(renderedText(app, 120).includes("connecting…"));
 

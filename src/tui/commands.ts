@@ -114,10 +114,14 @@ export function matchSlashCommands(
   const normalized = prefix.trim().replace(/^\/+/, "").toLowerCase();
   if (!normalized) return merged;
 
-  const prefixMatches = merged.filter((cmd) => cmd.name.toLowerCase().startsWith(normalized));
-  const prefixSet = new Set(prefixMatches.map((c) => c.name.toLowerCase()));
+  const exactMatches = merged.filter((cmd) => cmd.name.toLowerCase() === normalized);
+  const exactSet = new Set(exactMatches.map((c) => c.name.toLowerCase()));
+  const prefixMatches = merged.filter(
+    (cmd) => !exactSet.has(cmd.name.toLowerCase()) && cmd.name.toLowerCase().startsWith(normalized),
+  );
+  const prefixSet = new Set([...exactSet, ...prefixMatches.map((c) => c.name.toLowerCase())]);
   const rest = merged.filter((cmd) => !prefixSet.has(cmd.name.toLowerCase()));
   const fuzzyMatches = fuzzyFilter(rest, normalized, (cmd) => cmd.name);
 
-  return [...prefixMatches, ...fuzzyMatches];
+  return [...exactMatches, ...prefixMatches, ...fuzzyMatches];
 }

@@ -493,7 +493,7 @@ describe("DropdownPicker", () => {
     });
 
     for (const width of [30, 60, 80, 120]) {
-      const expectedWidth = Math.min(width, 100);
+      const expectedWidth = Math.min(width, 120);
       const lines = picker.render(width);
       assert.ok(lines.length >= 4);
       for (const line of lines) {

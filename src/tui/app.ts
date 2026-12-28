@@ -547,10 +547,10 @@ class PileAutocompleteProvider implements AutocompleteProvider {
       const query = before.slice(1);
       const matches = matchSlashCommands(query, this.getSession().availableCommands);
       if (matches.length === 0) return null;
-      const items: AutocompleteItem[] = matches.slice(0, 12).map((cmd) => ({
+      const items: AutocompleteItem[] = matches.map((cmd) => ({
         value: `/${cmd.name}`,
         label: `/${cmd.name}`,
-        description: cmd.hint ? `${cmd.description} (${cmd.hint})` : cmd.description,
+        description: cmd.hint ? `${cmd.description}  ${cmd.hint}` : cmd.description,
         requiresArg: commandRequiresArg(cmd),
       }));
       return { items, prefix: before };
@@ -763,6 +763,9 @@ export class PileApp {
     this.tui.addChild(this.emptyHint);
     this.tui.addChild(this.transcript);
     this.tui.addChild(this.statusContainer);
+    this.tui.addChild(
+      new PlainLinesComponent(() => (this.transcriptEmpty ? [] : [""])),
+    );
     this.tui.addChild(this.permissionContainer);
     this.tui.addChild(this.swarmContainer);
     this.tui.addChild(this.editor);
@@ -838,8 +841,13 @@ export class PileApp {
 
   private renderEmptyHint(width: number): string[] {
     if (!this.transcriptEmpty || width <= 0) return [];
-    const hint = this.theme.dim("Ask anything · / commands · @ files · Ctrl+P palette · Ctrl+O details");
-    return [visibleWidth(hint) > width ? truncateToWidth(hint, width, "…") : hint];
+    const tiers = [
+      "Ask anything · / commands · @ files · Ctrl+P palette · Ctrl+O details",
+      "Ask anything · / commands · @ files · Ctrl+P",
+      "Ask anything · /help",
+    ];
+    const picked = tiers.find((t) => visibleWidth(t) <= width) ?? tiers[tiers.length - 1];
+    return [truncateToWidth(this.theme.dim(picked), width, "…")];
   }
 
   private addTranscriptChild(child: Component): void {
@@ -881,9 +889,9 @@ export class PileApp {
     const brand = `${this.theme.accent("◆")} ${this.theme.bold(this.theme.accent("pile"))} ${this.theme.dim("·")} ${this.theme.text(agentName + version)}`;
     const cwdPart = this.theme.dim(cwd);
     const modelPart = model ? this.theme.muted(model) : undefined;
-    const modePart = mode ? this.theme.dim(`mode:${mode}`) : undefined;
+    const modePart = mode ? this.theme.dim(mode) : undefined;
     const skillsLabel =
-      skillsCount > 0 ? `[${skillsCount} skill${skillsCount === 1 ? "" : "s"}]` : undefined;
+      skillsCount > 0 ? `${skillsCount} skill${skillsCount === 1 ? "" : "s"}` : undefined;
     const agentsLabel =
       agentsCount > 0 ? `${agentsCount} agent${agentsCount === 1 ? "" : "s"}` : undefined;
     const countsText = [skillsLabel, agentsLabel].filter((p): p is string => Boolean(p)).join(" · ");
@@ -2204,14 +2212,18 @@ export class PileApp {
     const cur = "currentValue" in opt ? String(opt.currentValue ?? "") : "";
     const items: DropdownItem[] = choices.map((c) => {
       const isDefault = Boolean(c.description && /\bdefault\b/i.test(c.description));
-      const baseDesc = c.name !== c.value ? c.value : c.description;
-      const desc = isDefault && (!baseDesc || !/\bdefault\b/i.test(baseDesc))
-        ? [baseDesc, "default"].filter(Boolean).join(" · ")
-        : baseDesc;
+      const cleanDesc =
+        c.description && c.description !== c.value && c.description.toLowerCase() !== "default"
+          ? c.description
+          : undefined;
+      const metaParts: string[] = [];
+      if (c.name !== c.value) metaParts.push(c.value);
+      if (isDefault) metaParts.push("default");
       return {
         id: c.value,
         label: c.name,
-        description: desc,
+        description: cleanDesc,
+        meta: metaParts.length > 0 ? metaParts.join(" · ") : undefined,
         group: c.group,
         active: c.value === cur,
         keywords: `${c.value} ${c.name} ${c.description ?? ""} ${c.group ?? ""}`,
@@ -2440,12 +2452,12 @@ export class PileApp {
       }
       const items: DropdownItem[] = sessions.map((s) => {
         const rel = formatRelativeTime(s.updatedAt);
-        const shortId = s.sessionId.slice(0, 8);
+        const shortId = s.sessionId.length > 12 ? `${s.sessionId.slice(0, 10)}…` : s.sessionId;
         const meta = [rel, shortId].filter(Boolean).join(" · ");
         return {
           id: s.sessionId,
           label: s.title?.trim() || "(untitled)",
-          description: s.cwd,
+          description: shortenDisplayPath(s.cwd),
           meta,
           active: s.sessionId === this.session.sessionId,
           keywords: `${s.sessionId} ${s.title ?? ""} ${s.cwd}`,
@@ -2876,7 +2888,7 @@ export class PileApp {
 
   private openCommandPalette(): void {
     const quick: DropdownItem[] = [
-      { id: "model", label: "Model", description: "Switch active model", meta: "Ctrl+M (Kitty)", group: "Quick Actions" },
+      { id: "model", label: "Model", description: "Switch active model", meta: "Ctrl+M", group: "Quick Actions" },
       { id: "mode", label: "Mode", description: "Switch session mode", meta: "Shift+Tab", group: "Quick Actions" },
       { id: "effort", label: "Effort", description: "Change reasoning/thinking level", group: "Quick Actions" },
       { id: "agent", label: "Agent", description: "Switch active agent", group: "Quick Actions" },
@@ -3047,19 +3059,34 @@ export class PileApp {
         ? `offline${firstConnectError ? ` (${firstConnectError})` : ""}`
         : undefined;
 
-    const lines = [
-      `${this.theme.dim("agent")}     ${this.theme.bold(this.session.agentName)} (${this.session.agentId}) · ${protocol}${connState ? ` · ${connState}` : ""}`,
-      `${this.theme.dim("model")}     ${model}  ·  ${this.theme.dim("effort")} ${effort}  ·  ${this.theme.dim("mode")} ${mode}`,
-      `${this.theme.dim("context")}   ${ctxText}  ·  ${this.theme.dim("cost")} ${costText}`,
-      `${this.theme.dim("session")}   ${this.session.sessionId}  ·  ${this.theme.dim("sandbox")} ${this.sandboxEnabled ? "on" : "off"}`,
-      `${this.theme.dim("cwd")}       ${this.session.cwd}`,
-      `${this.theme.dim("loaded")}    ${this.compat.skills.length} skills · ${this.compat.agents.length} profiles · ${runningSubagents} running subagents`,
-    ];
+    const skillCount = this.compat.skills.length;
+    const profileCount = this.compat.agents.length;
+    const shortCwd = shortenDisplayPath(this.session.cwd);
 
     this.addTranscriptChild(
-      new PlainLinesComponent((width) =>
-        renderBoxCard("Session Status", this.theme.name, lines, this.theme, width),
-      ),
+      new PlainLinesComponent((width) => {
+        const compact = width < 72;
+        const rows = compact
+          ? [
+              `${this.theme.dim("agent")}    ${this.theme.bold(this.session.agentName)} (${this.session.agentId}) · ${protocol}${connState ? ` · ${connState}` : ""}`,
+              `${this.theme.dim("model")}    ${model}`,
+              `${this.theme.dim("effort")}   ${effort}  ·  ${this.theme.dim("mode")} ${mode}`,
+              `${this.theme.dim("context")}  ${ctxText}`,
+              `${this.theme.dim("cost")}     ${costText}  ·  ${this.theme.dim("sandbox")} ${this.sandboxEnabled ? "on" : "off"}`,
+              `${this.theme.dim("session")}  ${this.session.sessionId}`,
+              `${this.theme.dim("cwd")}      ${shortCwd}`,
+              `${this.theme.dim("loaded")}   ${skillCount} skill${skillCount === 1 ? "" : "s"} · ${profileCount} profile${profileCount === 1 ? "" : "s"} · ${runningSubagents} running`,
+            ]
+          : [
+              `${this.theme.dim("agent")}     ${this.theme.bold(this.session.agentName)} (${this.session.agentId}) · ${protocol}${connState ? ` · ${connState}` : ""}`,
+              `${this.theme.dim("model")}     ${model}  ·  ${this.theme.dim("effort")} ${effort}  ·  ${this.theme.dim("mode")} ${mode}`,
+              `${this.theme.dim("context")}   ${ctxText}  ·  ${this.theme.dim("cost")} ${costText}`,
+              `${this.theme.dim("session")}   ${this.session.sessionId}  ·  ${this.theme.dim("sandbox")} ${this.sandboxEnabled ? "on" : "off"}`,
+              `${this.theme.dim("cwd")}       ${shortCwd}`,
+              `${this.theme.dim("loaded")}    ${skillCount} skill${skillCount === 1 ? "" : "s"} · ${profileCount} profile${profileCount === 1 ? "" : "s"} · ${runningSubagents} running`,
+            ];
+        return renderBoxCard("Session Status", this.theme.name, rows, this.theme, width);
+      }),
     );
     this.tui.requestRender();
   }
@@ -3271,24 +3298,31 @@ export class PileApp {
           const glyph =
             r.status === "waiting"
               ? "◇"
-              : r.status === "completed"
-                ? r.error
-                  ? "!"
-                  : "✓"
-                : r.status === "cancelled"
-                  ? "⊘"
-                  : "✗";
+              : r.status === "running"
+                ? "⠋"
+                : r.status === "pending"
+                  ? "○"
+                  : r.status === "completed"
+                    ? r.error
+                      ? "!"
+                      : "✓"
+                    : r.status === "cancelled"
+                      ? "⊘"
+                      : "✗";
           if (r.error) {
             sawError = true;
             if (/permission|denied/i.test(r.error)) sawPermError = true;
           }
           const who = r.name ? `@${r.name} (${r.agentName})` : r.agentName;
           const wtInfo = r.branch ? ` [${r.branch}]` : "";
-          const summary = (r.error ?? r.lastLine ?? "").slice(0, 120);
+          const rawSummary = r.error ?? (r.status === "running" ? "running" : r.lastLine ?? "");
+          const summary = rawSummary.slice(0, 120);
           return `  ${glyph} ${who}${wtInfo} — ${r.title}${summary ? `: ${summary}` : ""}`;
         });
         const okCount = results.filter(
-          (r) => (r.status === "completed" || r.status === "waiting") && !r.error,
+          (r) =>
+            (r.status === "completed" || r.status === "waiting" || r.status === "running") &&
+            !r.error,
         ).length;
         const permHint = sawPermError ? "\n(re-run with --yes to allow tool permissions)" : "";
         const liveHint = results.some((r) => r.status === "waiting")
@@ -3312,21 +3346,51 @@ export class PileApp {
         const agentCmds = this.session.availableCommands.filter(
           (c) => !builtinNames.has(c.name.replace(/^\/+/, "").toLowerCase()),
         );
-        const lines = [
-          "Commands:",
-          ...BUILTIN_COMMANDS.map((c) => `  /${c.name}${c.hint ? " " + c.hint : ""}  — ${c.description}`),
-          ...(agentCmds.length > 0
-            ? [
-                "Agent commands:",
-                ...agentCmds.map((c) => {
-                  const cleanName = c.name.replace(/^\/+/, "").trim();
-                  return `  /${cleanName}  — ${c.description || "Agent command"}`;
-                }),
-              ]
-            : []),
-          "Shortcuts: Ctrl+P palette · Shift+Tab mode · Alt+S board · Shift+Enter/Ctrl+J newline · Ctrl+S stash/swap · Ctrl+O details · Ctrl+C cancel/clear/quit · @file attach · !<cmd> shell",
+        const groups: Array<{ title: string; names: string[] }> = [
+          { title: "Core", names: ["agent", "agents", "model", "mode", "effort", "config", "theme"] },
+          { title: "Sessions", names: ["sessions", "resume", "new", "rename", "status", "usage", "default", "compact", "fork"] },
+          { title: "Swarm", names: ["swarm", "board", "msg", "kill", "subagent", "subagents", "profiles"] },
+          { title: "Utilities", names: ["skills", "registry", "tools", "expand", "collapse", "copy", "export", "clear", "quit"] },
         ];
-        this.appendNotice(lines.join("\n"), "dim");
+        const byName = new Map(BUILTIN_COMMANDS.map((c) => [c.name, c]));
+        const cardLines: string[] = [];
+        const fmtCmd = (cmdName: string, desc: string, hint?: string) => {
+          const left = `/${cmdName}${hint ? ` ${hint}` : ""}`;
+          const pad = Math.max(2, 24 - visibleWidth(left));
+          return `  ${this.theme.accent(left)}${" ".repeat(pad)}${this.theme.muted(desc)}`;
+        };
+        for (const group of groups) {
+          if (cardLines.length > 0) cardLines.push("");
+          cardLines.push(this.theme.bold(group.title));
+          for (const cmdName of group.names) {
+            const def = byName.get(cmdName);
+            if (!def) continue;
+            const compactHint =
+              def.name === "swarm"
+                ? "[--worktree] [--keep]"
+                : def.hint;
+            cardLines.push(fmtCmd(def.name, def.description, compactHint));
+          }
+        }
+        if (agentCmds.length > 0) {
+          cardLines.push("", this.theme.bold("Agent Commands"));
+          for (const c of agentCmds) {
+            const cleanName = c.name.replace(/^\/+/, "").trim();
+            cardLines.push(fmtCmd(cleanName, c.description || "Agent command"));
+          }
+        }
+        cardLines.push(
+          "",
+          this.theme.bold("Shortcuts"),
+          `  ${this.theme.dim("Ctrl+P palette · Ctrl+M model · Shift+Tab mode · Alt+S board · Ctrl+O details")}`,
+          `  ${this.theme.dim("Shift+Enter/Ctrl+J newline · Ctrl+S stash · Ctrl+C cancel/clear/quit · @file · !shell")}`,
+        );
+        this.addTranscriptChild(
+          new PlainLinesComponent((width) =>
+            renderBoxCard("Commands & Shortcuts", "pile", cardLines, this.theme, width),
+          ),
+        );
+        this.tui.requestRender();
         return true;
       }
 
@@ -3808,7 +3872,7 @@ export class PileApp {
         this.clearTranscriptView();
         this.toolComponents.clear();
         this.endCurrentAssistantBlocks();
-        this.tui.requestRender();
+        this.tui.resetScreen();
         return true;
 
       case "quit":

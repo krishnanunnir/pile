@@ -289,7 +289,7 @@ export class DropdownPicker implements Component {
   }
 
   render(width: number): string[] {
-    const safeWidth = Number.isFinite(width) ? Math.min(Math.floor(width), 100) : 0;
+    const safeWidth = Number.isFinite(width) ? Math.min(Math.floor(width), 120) : 0;
     if (safeWidth <= 0) return [];
 
     const theme = this.getTheme();
