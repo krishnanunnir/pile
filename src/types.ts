@@ -1,5 +1,7 @@
 import type {
+  AgentCapabilities,
   AvailableCommand,
+  InitializeResponse,
   PlanEntry,
   PermissionOption,
   SessionConfigOption,
@@ -13,6 +15,8 @@ import type {
 // ── Registry & Agents ───────────────────────────────────────────────────────
 
 export type AgentSource = "registry" | "local" | "custom";
+
+export type AgentProtocol = "acp" | "codex-app-server" | "claude-stream-json";
 
 export interface AgentDistribution {
   binary?: Record<string, { archive?: string; cmd?: string; args?: string[]; env?: Record<string, string> }>;
@@ -39,6 +43,7 @@ export interface ResolvedAgent {
   args: string[];
   env?: Record<string, string>;
   source: AgentSource;
+  protocol?: AgentProtocol;
   available: boolean;
   /** Human-readable note on how it will be launched or why unavailable */
   launchHint: string;
@@ -51,6 +56,7 @@ export interface CustomAgentConfig {
   command: string;
   args?: string[];
   env?: Record<string, string>;
+  protocol?: AgentProtocol;
 }
 
 // ── Tool Calls & Session State ──────────────────────────────────────────────
@@ -221,10 +227,49 @@ export interface CliOptions {
   showHelp: boolean;
 }
 
-// ── Sandbox Options ─────────────────────────────────────────────────────────
+// ── Sandbox & Driver Options ────────────────────────────────────────────────
 
 export interface SandboxOptions {
   cwd: string;
   enabled: boolean;
   extraWritableDirs?: string[];
+}
+
+export interface AgentDriverOptions {
+  autoApprove?: boolean;
+  extraEnv?: Record<string, string>;
+}
+
+export interface AgentDriver {
+  emitEvent(ev: AcpEvent): void;
+  onEvent(cb: (ev: AcpEvent) => void): () => void;
+  getCapabilities(): AgentCapabilities | undefined;
+  supportsSystemPrompt(): boolean;
+  getSession(sessionId: string): SessionState | undefined;
+  start(): Promise<InitializeResponse>;
+  newSession(params: {
+    cwd: string;
+    systemPromptAppend?: string;
+    mcpServers?: [];
+  }): Promise<SessionState>;
+  loadSession(params: {
+    sessionId: string;
+    cwd: string;
+    systemPromptAppend?: string;
+  }): Promise<SessionState>;
+  listSessions(cwd?: string): Promise<SessionSummary[]>;
+  prompt(
+    sessionId: string,
+    text: string,
+    resources?: Array<{ uri: string; text: string; mimeType?: string }>,
+  ): Promise<{ stopReason: string }>;
+  cancel(sessionId: string): Promise<void>;
+  setMode(sessionId: string, modeId: string): Promise<void>;
+  setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string | boolean,
+  ): Promise<SessionConfigOption[]>;
+  setTitle(sessionId: string, title: string): Promise<void>;
+  close(): Promise<void>;
 }

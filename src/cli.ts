@@ -4,8 +4,7 @@ import process from "node:process";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import type { AcpClient } from "./acp/client.js";
-import type { CliOptions, ResolvedAgent, SessionState } from "./types.js";
+import type { AgentDriver, CliOptions, ResolvedAgent, SessionState } from "./types.js";
 
 function getVersion(): string {
   try {
@@ -151,7 +150,7 @@ Options:
 }
 
 async function applyInitialOptions(
-  client: AcpClient,
+  client: AgentDriver,
   session: SessionState,
   opts: CliOptions,
 ): Promise<void> {
@@ -214,7 +213,7 @@ function validateCwd(cwd: string): string | null {
 }
 
 async function runHeadless(
-  client: AcpClient,
+  client: AgentDriver,
   session: SessionState,
   promptText: string,
   systemPromptPrefix?: string,
@@ -302,9 +301,9 @@ async function createConnectedSession(
   agent: ResolvedAgent,
   opts: CliOptions,
   systemPromptAppend: string | undefined,
-): Promise<{ client: AcpClient; session: SessionState; needsPromptPrefix: boolean }> {
-  const { AcpClient: AcpClientImpl } = await import("./acp/client.js");
-  const client = new AcpClientImpl(
+): Promise<{ client: AgentDriver; session: SessionState; needsPromptPrefix: boolean }> {
+  const { createAgentDriver } = await import("./drivers/index.js");
+  const client = await createAgentDriver(
     agent,
     { cwd: opts.cwd, enabled: !opts.noSandbox },
     { autoApprove: opts.autoApprove },
@@ -323,7 +322,11 @@ async function createConnectedSession(
           `Agent '${agent.id}' does not support resuming sessions (loadSession capability missing).`,
         );
       }
-      session = await client.loadSession({ sessionId: opts.resume, cwd: opts.cwd });
+      session = await client.loadSession({
+        sessionId: opts.resume,
+        cwd: opts.cwd,
+        systemPromptAppend: shouldAppend && client.supportsSystemPrompt() ? systemPromptAppend : undefined,
+      });
     } else {
       if (shouldAppend && !client.supportsSystemPrompt()) {
         needsPromptPrefix = true;
@@ -459,7 +462,7 @@ async function main(): Promise<void> {
   const theme = loadTheme(compat.themeName, compat.pileHome, compat.extraConfigDir);
   const sysAppend = compat.systemPromptAppend.trim() || undefined;
 
-  let connected: { client: AcpClient; session: SessionState; needsPromptPrefix: boolean };
+  let connected: { client: AgentDriver; session: SessionState; needsPromptPrefix: boolean };
   try {
     connected = await createConnectedSession(selected, opts, sysAppend);
   } catch (err) {

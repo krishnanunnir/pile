@@ -1,8 +1,12 @@
 # Pile
 
-A standalone, fast-starting terminal coding agent powered directly by **ACP v1 (Agent Client Protocol)** — inspired by T3 Code's agent-agnostic ACP model instead of bundling provider SDKs.
+A standalone, fast-starting terminal coding agent powered by **native stdio drivers** for Codex and Claude Code plus **ACP v1 (Agent Client Protocol)** for everything else — matching T3 Code's exact architecture without bundling provider SDKs.
 
-Pile is not tied to any single coding agent. It drives any ACP v1 server directly over stdio NDJSON (`vibe-acp`, `agy acp`, `gemini --acp`, `claude-acp`, `codex-acp`, `opencode`, `cursor`, `goose`, `pi-acp`, or your own custom agent).
+Pile is not tied to any single coding agent:
+
+- **Codex**: native `codex app-server --listen stdio://` when `codex` is installed locally (falls back to `npx @agentclientprotocol/codex-acp` when absent).
+- **Claude Code**: native `claude` bidirectional `stream-json` stdio (`-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`) when `claude` is installed locally (falls back to `npx @agentclientprotocol/claude-agent-acp` when absent).
+- **Everything else** (`mistral-vibe`, `antigravity-acp`, `gemini`, `opencode`, `cursor`, `goose`, `pi-acp`, custom): ACP v1 over stdio NDJSON.
 
 ## Runtime Footprint
 
@@ -12,7 +16,7 @@ Pile is not tied to any single coding agent. It drives any ACP v1 server directl
 
 ## Features
 
-- **ACP v1 Native Client**: Uses `@agentclientprotocol/sdk` v2.16.1 (`client().connect()`) over stdio NDJSON. Note: `gemini --acp` requires non-interactive authentication (otherwise it starts interactive OAuth on stdio).
+- **Native Codex & Claude Drivers + ACP v1**: Lazy-loads only the selected driver via `src/drivers/index.ts`. Drives local `codex` (`codex app-server --listen stdio://`) and local `claude` (bidirectional `stream-json` stdio) directly with zero wrapper overhead; everything else runs over `@agentclientprotocol/sdk` v2.16.1 (`client().connect()`) stdio NDJSON. Note: `gemini --acp` requires non-interactive authentication (otherwise it starts interactive OAuth on stdio).
 - **ACP Registry Management**: Fetches and caches the official ACP agent registry at `~/.pile/registry.json` via `pile --refresh-registry` or `/registry refresh` inside the TUI (falls back read-only to `~/.t3/caches/acp-registry/registry.json` when `~/.pile/registry.json` does not exist yet).
 - **Custom Agents**: Override or add agents in `~/.pile/agents.json`.
 - **Sandboxed Client Capabilities**: Local `fs/readTextFile`, `fs/writeTextFile`, and `terminal/*` handlers with read deny-list (`~/.ssh`, `~/.aws`, `~/.gnupg`, `.env*`, `*.pem`, `*.key`) and write scoping to `cwd` + `/tmp`. Disable with `--no-sandbox`.

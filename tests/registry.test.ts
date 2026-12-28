@@ -231,7 +231,7 @@ describe("ACP registry", () => {
       const customBin = writeExecutable(binDir, "my-custom-acp");
       const platformBin = writeExecutable(binDir, "custom-plat-bin");
       writeNonExecutable(binDir, "antigravity");
-      writeExecutable(binDir, "claude");
+      const claudePath = writeExecutable(binDir, "claude");
 
       const pKey = currentPlatformKey();
       const registryPath = path.join(dir, "registry.json");
@@ -360,15 +360,26 @@ describe("ACP registry", () => {
       // Non-executable antigravity must NOT be marked available
       assert.equal(byId.get("antigravity-acp")?.available, false);
 
-      // npx fallback + claude CLI note
+      // Native Claude stream-json driver preferred when local `claude` CLI exists
       assert.equal(byId.get("claude-acp")?.available, true);
-      assert.equal(byId.get("claude-acp")?.source, "registry");
-      assert.equal(byId.get("claude-acp")?.command, npxPath);
+      assert.equal(byId.get("claude-acp")?.source, "local");
+      assert.equal(byId.get("claude-acp")?.protocol, "claude-stream-json");
+      assert.equal(byId.get("claude-acp")?.command, claudePath);
       assert.deepEqual(byId.get("claude-acp")?.args, [
-        "-y",
-        "@agentclientprotocol/claude-agent-acp@0.120.1",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
       ]);
-      assert.match(byId.get("claude-acp")?.launchHint ?? "", /claude CLI found/);
+      assert.equal(
+        byId.get("claude-acp")?.launchHint,
+        `native: ${claudePath} (stream-json)`,
+      );
 
       assert.equal(byId.get("pi-acp")?.available, true);
       assert.equal(byId.get("pi-acp")?.command, npxPath);
@@ -400,6 +411,116 @@ describe("ACP registry", () => {
       );
       const sortedGroups = [...orderGroups].sort((a, b) => a - b);
       assert.deepEqual(orderGroups, sortedGroups);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers native codex app-server and claude stream-json drivers over npx when local binaries exist", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir);
+    try {
+      const codexPath = writeExecutable(binDir, "codex");
+      const claudePath = writeExecutable(binDir, "claude");
+      writeExecutable(binDir, "npx");
+      const registryPath = path.join(dir, "registry.json");
+      const customPath = path.join(dir, "agents.json");
+
+      writeJson(registryPath, {
+        agents: [
+          {
+            id: "codex-acp",
+            name: "Codex",
+            version: "0.177.3",
+            distribution: { npx: { package: "@agentclientprotocol/codex-acp@0.1.0" } },
+          },
+          {
+            id: "claude-acp",
+            name: "Claude Agent",
+            version: "2.1.0",
+            distribution: { npx: { package: "@agentclientprotocol/claude-agent-acp@0.1.0" } },
+          },
+        ],
+      });
+      writeJson(customPath, []);
+
+      const resolved = resolveAgents({
+        registryPath,
+        customConfigPath: customPath,
+        envPath: binDir,
+      });
+
+      const codex = resolved.find((a) => a.id === "codex-acp");
+      assert.equal(codex?.available, true);
+      assert.equal(codex?.source, "local");
+      assert.equal(codex?.protocol, "codex-app-server");
+      assert.equal(codex?.command, codexPath);
+      assert.deepEqual(codex?.args, ["app-server", "--listen", "stdio://"]);
+      assert.equal(codex?.launchHint, `native: ${codexPath} app-server --listen stdio://`);
+
+      const claude = resolved.find((a) => a.id === "claude-acp");
+      assert.equal(claude?.available, true);
+      assert.equal(claude?.source, "local");
+      assert.equal(claude?.protocol, "claude-stream-json");
+      assert.equal(claude?.command, claudePath);
+      assert.deepEqual(claude?.args, [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+      ]);
+      assert.equal(claude?.launchHint, `native: ${claudePath} (stream-json)`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to npx for codex-acp and claude-acp when local binaries are absent", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir);
+    try {
+      const npxPath = writeExecutable(binDir, "npx");
+      const registryPath = path.join(dir, "registry.json");
+      writeJson(registryPath, {
+        agents: [
+          {
+            id: "codex-acp",
+            name: "Codex",
+            distribution: { npx: { package: "@agentclientprotocol/codex-acp@0.1.0" } },
+          },
+          {
+            id: "claude-acp",
+            name: "Claude Agent",
+            distribution: { npx: { package: "@agentclientprotocol/claude-agent-acp@0.1.0" } },
+          },
+        ],
+      });
+      const resolved = resolveAgents({
+        registryPath,
+        customConfigPath: path.join(dir, "none.json"),
+        envPath: binDir,
+      });
+
+      const codex = resolved.find((a) => a.id === "codex-acp");
+      assert.equal(codex?.available, true);
+      assert.equal(codex?.source, "registry");
+      assert.equal(codex?.protocol, undefined);
+      assert.equal(codex?.command, npxPath);
+      assert.deepEqual(codex?.args, ["-y", "@agentclientprotocol/codex-acp@0.1.0"]);
+
+      const claude = resolved.find((a) => a.id === "claude-acp");
+      assert.equal(claude?.available, true);
+      assert.equal(claude?.source, "registry");
+      assert.equal(claude?.protocol, undefined);
+      assert.equal(claude?.command, npxPath);
+      assert.deepEqual(claude?.args, ["-y", "@agentclientprotocol/claude-agent-acp@0.1.0"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -439,13 +560,15 @@ describe("ACP registry", () => {
     }
   });
 
-  it("synthesizes known local binary agents and pi-acp npx fallback when registry is missing", () => {
+  it("synthesizes known local binary agents, native codex/claude, and pi-acp npx fallback when registry is missing", () => {
     const dir = makeTempDir();
     const binDir = path.join(dir, "bin");
     fs.mkdirSync(binDir);
     try {
       const vibePath = writeExecutable(binDir, "vibe-acp");
       const agyPath = writeExecutable(binDir, "agy");
+      const codexPath = writeExecutable(binDir, "codex");
+      const claudePath = writeExecutable(binDir, "claude");
       const npxPath = writeExecutable(binDir, "npx");
       const resolved = resolveAgents({
         registryPath: path.join(dir, "missing.json"),
@@ -458,11 +581,51 @@ describe("ACP registry", () => {
       assert.deepEqual(ag?.args, ["acp", "--process-per-session"]);
       assert.equal(ag?.available, true);
 
+      const codex = resolved.find((a) => a.id === "codex-acp");
+      assert.equal(codex?.available, true);
+      assert.equal(codex?.source, "local");
+      assert.equal(codex?.protocol, "codex-app-server");
+      assert.equal(codex?.command, codexPath);
+      assert.deepEqual(codex?.args, ["app-server", "--listen", "stdio://"]);
+      assert.equal(codex?.launchHint, `native: ${codexPath} app-server --listen stdio://`);
+
+      const claude = resolved.find((a) => a.id === "claude-acp");
+      assert.equal(claude?.available, true);
+      assert.equal(claude?.source, "local");
+      assert.equal(claude?.protocol, "claude-stream-json");
+      assert.equal(claude?.command, claudePath);
+      assert.equal(claude?.launchHint, `native: ${claudePath} (stream-json)`);
+
       const pi = resolved.find((a) => a.id === "pi-acp");
       assert.equal(pi?.available, true);
       assert.equal(pi?.source, "registry");
       assert.equal(pi?.command, npxPath);
       assert.deepEqual(pi?.args, ["-y", "pi-acp"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults custom agent protocol to undefined (acp) when omitted", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir);
+    try {
+      writeExecutable(binDir, "codex");
+      const customBin = writeExecutable(binDir, "my-codex-acp");
+      const customPath = path.join(dir, "agents.json");
+      writeJson(customPath, [
+        { id: "codex-acp", name: "Custom Codex ACP", command: customBin, args: ["--acp"] },
+      ]);
+      const resolved = resolveAgents({
+        registryPath: path.join(dir, "missing.json"),
+        customConfigPath: customPath,
+        envPath: binDir,
+      });
+      const codex = resolved.find((a) => a.id === "codex-acp");
+      assert.equal(codex?.source, "custom");
+      assert.equal(codex?.protocol, undefined);
+      assert.equal(codex?.command, customBin);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

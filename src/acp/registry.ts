@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type {
+  AgentProtocol,
   CustomAgentConfig,
   RegistryAgent,
   ResolvedAgent,
@@ -53,15 +54,36 @@ const DEFAULT_PRIORITY_ORDER = [
   "pi-acp",
 ];
 
+interface NativeDriverSpec {
+  binary: string;
+  protocol: AgentProtocol;
+  args: string[];
+  hint: (binPath: string) => string;
+}
+
 interface KnownAgentSpec {
   id: string;
   name: string;
   description: string;
   binaries: string[];
   binaryArgs?: string[];
-  fallbackCli?: { binary: string; note: string };
+  nativeDriver?: NativeDriverSpec;
   fallbackNpxPackage?: string;
 }
+
+const CLAUDE_NATIVE_ARGS = [
+  "-p",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--include-partial-messages",
+  "--permission-prompt-tool",
+  "stdio",
+];
+
+const CODEX_NATIVE_ARGS = ["app-server", "--listen", "stdio://"];
 
 const KNOWN_AGENTS: Record<string, KnownAgentSpec> = {
   "mistral-vibe": {
@@ -86,21 +108,25 @@ const KNOWN_AGENTS: Record<string, KnownAgentSpec> = {
   "claude-acp": {
     id: "claude-acp",
     name: "Claude Agent",
-    description: "ACP wrapper for Anthropic's Claude",
+    description: "Anthropic's Claude Code (native stream-json or ACP wrapper)",
     binaries: ["claude-agent-acp"],
-    fallbackCli: {
+    nativeDriver: {
       binary: "claude",
-      note: "claude CLI found, needs claude-agent-acp wrapper",
+      protocol: "claude-stream-json",
+      args: CLAUDE_NATIVE_ARGS,
+      hint: (binPath) => `native: ${binPath} (stream-json)`,
     },
   },
   "codex-acp": {
     id: "codex-acp",
     name: "Codex",
-    description: "ACP adapter for OpenAI's coding assistant",
+    description: "OpenAI's Codex (native app-server or ACP adapter)",
     binaries: ["codex-acp"],
-    fallbackCli: {
+    nativeDriver: {
       binary: "codex",
-      note: "codex CLI found, needs codex-acp wrapper",
+      protocol: "codex-app-server",
+      args: CODEX_NATIVE_ARGS,
+      hint: (binPath) => `native: ${binPath} app-server --listen stdio://`,
     },
   },
   gemini: {
@@ -421,6 +447,25 @@ function resolveRegistryAgent(
   const npxSpec = entry.distribution?.npx;
   const uvxSpec = entry.distribution?.uvx;
 
+  // 0. Prefer native protocol drivers (e.g. codex app-server, claude stream-json) when local CLI exists.
+  if (known?.nativeDriver) {
+    const nativePath = findExecutable(known.nativeDriver.binary, searchDirs);
+    if (nativePath) {
+      return {
+        id: entry.id,
+        name: entry.name,
+        version: entry.version,
+        description: entry.description,
+        command: nativePath,
+        args: [...known.nativeDriver.args],
+        source: "local",
+        protocol: known.nativeDriver.protocol,
+        available: true,
+        launchHint: known.nativeDriver.hint(nativePath),
+      };
+    }
+  }
+
   // 1. Check known local binary candidates first.
   if (known) {
     for (const binName of known.binaries) {
@@ -464,13 +509,7 @@ function resolveRegistryAgent(
     }
   }
 
-  // 3. Check fallback CLI note (e.g. `claude` or `codex` installed without ACP wrapper).
-  const fallbackCliFound =
-    known?.fallbackCli && findExecutable(known.fallbackCli.binary, searchDirs)
-      ? known.fallbackCli.note
-      : undefined;
-
-  // 4. Check npx distribution (or known fallback npx package like pi-acp).
+  // 3. Check npx distribution (or known fallback npx package like pi-acp).
   const effectiveNpx =
     npxSpec ??
     (known?.fallbackNpxPackage ? { package: known.fallbackNpxPackage } : undefined);
@@ -487,11 +526,11 @@ function resolveRegistryAgent(
       env: effectiveNpx.env ? { ...effectiveNpx.env } : undefined,
       source: "registry",
       available: true,
-      launchHint: fallbackCliFound ? `${hintBase} (${fallbackCliFound})` : hintBase,
+      launchHint: hintBase,
     };
   }
 
-  // 5. Check uvx distribution.
+  // 4. Check uvx distribution.
   if (uvxSpec && uvxPath) {
     const args = [uvxSpec.package, ...(uvxSpec.args ?? [])];
     const hint = `uvx ${uvxSpec.package}${uvxSpec.args?.length ? ` ${uvxSpec.args.join(" ")}` : ""}`;
@@ -509,14 +548,12 @@ function resolveRegistryAgent(
     };
   }
 
-  // 6. Unavailable — pick best command/args stub and descriptive reason.
+  // 5. Unavailable — pick best command/args stub and descriptive reason.
   let command = known?.binaries[0] ?? entry.id;
   let args: string[] = known?.binaryArgs ? [...known.binaryArgs] : [];
   let launchHint: string;
 
-  if (fallbackCliFound) {
-    launchHint = `unavailable: ${fallbackCliFound}${effectiveNpx ? " (and npx not on PATH)" : ""}`;
-  } else if (effectiveNpx) {
+  if (effectiveNpx) {
     command = "npx";
     args = ["-y", effectiveNpx.package, ...(effectiveNpx.args ?? [])];
     launchHint = `unavailable: requires npx on PATH (${effectiveNpx.package})`;
@@ -583,6 +620,7 @@ function resolveCustomAgent(
     args,
     env,
     source: "custom",
+    ...(custom.protocol ? { protocol: custom.protocol } : {}),
     available,
     launchHint,
   };

@@ -20,7 +20,6 @@ import {
 } from "./engine.js";
 import { Key, matchesKey } from "./keys.js";
 import { Markdown, type MarkdownTheme } from "./markdown.js";
-import type { AcpClient } from "../acp/client.js";
 import { isPathDeniedRead } from "../acp/handlers.js";
 import { T3_FALLBACK_REGISTRY_PATH, findAgent, refreshRegistry, resolveAgents } from "../acp/registry.js";
 import type { FileIndex } from "../env/files.js";
@@ -28,6 +27,7 @@ import { TabTitleController, notifyTurnComplete, sessionEmoji } from "../env/not
 import { listThemeNames, loadTheme } from "../env/theme.js";
 import type {
   AcpEvent,
+  AgentDriver,
   PermissionRequestEvent,
   PileContext,
   ResolvedAgent,
@@ -51,7 +51,7 @@ import {
 } from "./tool-view.js";
 
 export interface PileAppOptions {
-  client: AcpClient;
+  client: AgentDriver;
   session: SessionState;
   compat: PileContext;
   theme: ThemeFns;
@@ -61,7 +61,7 @@ export interface PileAppOptions {
   systemPromptAppend?: string;
   onSwitchAgent?: (
     agent: ResolvedAgent,
-  ) => Promise<{ client: AcpClient; session: SessionState; needsPromptPrefix?: boolean }>;
+  ) => Promise<{ client: AgentDriver; session: SessionState; needsPromptPrefix?: boolean }>;
   onQuit?: () => void;
   terminal?: Terminal;
 }
@@ -330,7 +330,7 @@ class PileAutocompleteProvider implements AutocompleteProvider {
 }
 
 export class PileApp {
-  private client: AcpClient;
+  private client: AgentDriver;
   private session: SessionState;
   private compat: PileContext;
   private theme: ThemeFns;
@@ -338,7 +338,7 @@ export class PileApp {
   private availableAgents: ResolvedAgent[];
   private onSwitchAgent?: (
     agent: ResolvedAgent,
-  ) => Promise<{ client: AcpClient; session: SessionState; needsPromptPrefix?: boolean }>;
+  ) => Promise<{ client: AgentDriver; session: SessionState; needsPromptPrefix?: boolean }>;
   private onQuit?: () => void;
 
   private terminal: Terminal;
