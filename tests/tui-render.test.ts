@@ -371,7 +371,7 @@ describe("tool-view: renderPermissionPrompt", () => {
 
 describe("footer: renderFooterLine & git status", () => {
   const fullInfo = {
-    cwd: "/Users/dev/projects/pi-lite",
+    cwd: "/Users/dev/projects/pile",
     branch: "feat/compact-tui",
     dirty: true,
     agentId: "mistral-vibe",
@@ -386,7 +386,7 @@ describe("footer: renderFooterLine & git status", () => {
   it("includes all segments at wide width and gracefully drops segments on narrow widths", () => {
     const wide = renderFooterLine(fullInfo, identityTheme, 160);
     const widePlain = stripTerminalSequences(wide);
-    assert.ok(widePlain.includes("pi-lite"));
+    assert.ok(widePlain.includes("pile"));
     assert.ok(widePlain.includes("feat/compact-tui*"));
     assert.ok(widePlain.includes("mistral-vibe/devstral-small-latest"));
     assert.ok(widePlain.includes("medium"));
@@ -400,7 +400,7 @@ describe("footer: renderFooterLine & git status", () => {
     }
 
     const narrow40 = stripTerminalSequences(renderFooterLine(fullInfo, identityTheme, 40));
-    assert.ok(narrow40.includes("pi-lite"));
+    assert.ok(narrow40.includes("pile"));
     assert.ok(!narrow40.includes("$0.04"));
     assert.ok(!narrow40.includes("ctx 42%"));
   });
@@ -442,7 +442,7 @@ describe("footer: renderFooterLine & git status", () => {
   });
 
   it("reads git branch, detached HEAD, and dirty state safely (sync & async)", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-git-test-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-git-test-"));
     try {
       const nonGit = getGitStatus(tmp);
       assert.equal(nonGit.branch, undefined);
@@ -485,7 +485,7 @@ describe("footer: renderFooterLine & git status", () => {
       assert.ok(changeCount >= 1);
 
       // Switching cwd to non-repo clears branch cleanly.
-      const nonRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-nongit-"));
+      const nonRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pile-nongit-"));
       try {
         bar.update({ cwd: nonRepoDir });
         assert.equal(bar.getInfo().branch, undefined);
@@ -508,6 +508,7 @@ describe("commands: parseSlashCommand & matchSlashCommands", () => {
     assert.deepEqual(parseSlashCommand("/help"), { name: "help", args: "" });
     assert.deepEqual(parseSlashCommand("/model  gpt-5-mini  "), { name: "model", args: "gpt-5-mini" });
     assert.deepEqual(parseSlashCommand("/CONFIG thinking high"), { name: "config", args: "thinking high" });
+    assert.deepEqual(parseSlashCommand("/registry refresh"), { name: "registry", args: "refresh" });
     assert.equal(parseSlashCommand("hello world"), null);
     assert.equal(parseSlashCommand("/"), null);
     assert.equal(parseSlashCommand("/usr/local/bin"), null);
@@ -520,6 +521,7 @@ describe("commands: parseSlashCommand & matchSlashCommands", () => {
       "help",
       "agent",
       "agents",
+      "registry",
       "model",
       "mode",
       "config",

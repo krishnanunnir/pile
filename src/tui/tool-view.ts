@@ -370,7 +370,7 @@ function extractRawOutputLines(rawOutput: unknown): string[] {
 }
 
 /**
- * Render a compact `pi-look` tool call line plus optional inline diff, failure tail,
+ * Render a compact tool call line plus optional inline diff, failure tail,
  * or expanded detail lines. Every line fits strictly within `width`.
  */
 export function renderToolLine(

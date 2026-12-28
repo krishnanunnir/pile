@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { AgentProfile, PiCompatContext, SkillEntry } from "../types.js";
+import type { AgentProfile, PileContext, SkillEntry } from "../types.js";
 import { listThemeNames } from "./theme.js";
 
 const MAX_SECTION_CHARS = 6_000;
@@ -14,22 +14,36 @@ function expandHome(p: string): string {
   return p;
 }
 
-export function findPiAgentDir(): string {
-  const envDir = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (envDir) return resolve(expandHome(envDir));
-
-  const home = homedir();
-  const preferred = join(home, "pi", "agent");
-  if (existsSync(preferred)) return preferred;
-
-  const fallback = join(home, ".pi", "agent");
-  if (existsSync(fallback)) return fallback;
-
-  return preferred;
+export interface PileSettings {
+  defaultAgent?: string;
+  theme?: string;
 }
 
-export function findPiLiteDir(): string {
-  return join(homedir(), ".pi-lite");
+export function findPileHome(): string {
+  const envDir = process.env.PILE_HOME?.trim();
+  if (envDir) return resolve(expandHome(envDir));
+  return join(homedir(), ".pile");
+}
+
+export function findExtraConfigDir(override?: string): string | undefined {
+  const raw = override?.trim() || process.env.PILE_EXTRA_CONFIG_DIR?.trim();
+  if (!raw) return undefined;
+  return resolve(expandHome(raw));
+}
+
+export function loadSettings(pileHome = findPileHome()): PileSettings {
+  const raw = readJsonIfExists<{ defaultAgent?: unknown; theme?: unknown }>(
+    join(pileHome, "settings.json"),
+  );
+  if (!raw || typeof raw !== "object") return {};
+  const settings: PileSettings = {};
+  if (typeof raw.defaultAgent === "string" && raw.defaultAgent.trim()) {
+    settings.defaultAgent = raw.defaultAgent.trim();
+  }
+  if (typeof raw.theme === "string" && raw.theme.trim()) {
+    settings.theme = raw.theme.trim();
+  }
+  return settings;
 }
 
 function readTextIfExists(filePath: string, maxBytes = MAX_READ_BYTES): string | undefined {
@@ -235,12 +249,13 @@ function asToolsList(value: string | string[] | undefined): string[] | undefined
   return items.length > 0 ? items : undefined;
 }
 
-function discoverSkills(piAgentDir: string, piLiteDir: string, cwd: string): SkillEntry[] {
-  const sources: Array<{ dir: string; source: SkillEntry["source"] }> = [
-    { dir: join(piAgentDir, "skills"), source: "pi" },
-    { dir: join(piLiteDir, "skills"), source: "pi-lite" },
-    { dir: join(cwd, ".pi", "skills"), source: "project" },
-  ];
+function discoverSkills(pileHome: string, extraConfigDir: string | undefined, cwd: string): SkillEntry[] {
+  const sources: Array<{ dir: string; source: SkillEntry["source"] }> = [];
+  if (extraConfigDir && extraConfigDir !== pileHome) {
+    sources.push({ dir: join(extraConfigDir, "skills"), source: "extra" });
+  }
+  sources.push({ dir: join(pileHome, "skills"), source: "pile" });
+  sources.push({ dir: join(cwd, ".pile", "skills"), source: "project" });
 
   const byName = new Map<string, SkillEntry>();
 
@@ -258,7 +273,7 @@ function discoverSkills(piAgentDir: string, piLiteDir: string, cwd: string): Ski
       const skillDir = join(dir, entry.name);
       const skillFile = join(skillDir, "SKILL.md");
       try {
-        // statSync follows symlinks (real ~/pi/agent/skills/* are symlinks).
+        // statSync follows symlinks (skills may be symlinked from external repos).
         if (!statSync(skillFile).isFile()) continue;
       } catch {
         continue;
@@ -276,12 +291,13 @@ function discoverSkills(piAgentDir: string, piLiteDir: string, cwd: string): Ski
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function discoverAgents(piAgentDir: string, piLiteDir: string, cwd: string): AgentProfile[] {
-  const dirs = [
-    join(piAgentDir, "agents"),
-    join(piLiteDir, "agents"),
-    join(cwd, ".pi", "agents"),
-  ];
+function discoverAgents(pileHome: string, extraConfigDir: string | undefined, cwd: string): AgentProfile[] {
+  const dirs: string[] = [];
+  if (extraConfigDir && extraConfigDir !== pileHome) {
+    dirs.push(join(extraConfigDir, "agents"));
+  }
+  dirs.push(join(pileHome, "agents"));
+  dirs.push(join(cwd, ".pile", "agents"));
 
   const byName = new Map<string, AgentProfile>();
 
@@ -328,9 +344,14 @@ function discoverAgents(piAgentDir: string, piLiteDir: string, cwd: string): Age
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function loadKeybindings(piAgentDir: string, piLiteDir: string): Record<string, string[]> {
+function loadKeybindings(pileHome: string, extraConfigDir?: string): Record<string, string[]> {
   const merged: Record<string, string[]> = {};
-  for (const dir of [piAgentDir, piLiteDir]) {
+  const dirs: string[] = [];
+  if (extraConfigDir && extraConfigDir !== pileHome) {
+    dirs.push(extraConfigDir);
+  }
+  dirs.push(pileHome);
+  for (const dir of dirs) {
     const raw = readJsonIfExists<Record<string, unknown>>(join(dir, "keybindings.json"));
     if (!raw || typeof raw !== "object") continue;
     for (const [action, binding] of Object.entries(raw)) {
@@ -345,21 +366,19 @@ function loadKeybindings(piAgentDir: string, piLiteDir: string): Record<string, 
 }
 
 function resolveThemeName(
-  piAgentDir: string,
-  piLiteDir: string,
+  pileHome: string,
+  extraConfigDir?: string,
   themeOverride?: string,
 ): string {
   const override = themeOverride?.trim();
   if (override) return override;
 
-  const piLiteSettings = readJsonIfExists<{ theme?: unknown }>(join(piLiteDir, "settings.json"));
-  if (typeof piLiteSettings?.theme === "string" && piLiteSettings.theme.trim()) {
-    return piLiteSettings.theme.trim();
-  }
+  const pileSettings = loadSettings(pileHome);
+  if (pileSettings.theme) return pileSettings.theme;
 
-  const piSettings = readJsonIfExists<{ theme?: unknown }>(join(piAgentDir, "settings.json"));
-  if (typeof piSettings?.theme === "string" && piSettings.theme.trim()) {
-    return piSettings.theme.trim();
+  if (extraConfigDir && extraConfigDir !== pileHome) {
+    const extraSettings = loadSettings(extraConfigDir);
+    if (extraSettings.theme) return extraSettings.theme;
   }
 
   return "minimal";
@@ -383,10 +402,15 @@ function buildSystemPromptAppend(sections: Array<{ heading: string; content: str
   return parts.join("\n\n");
 }
 
-export function loadPiCompatContext(opts: { cwd: string; themeOverride?: string }): PiCompatContext {
+export function loadPileContext(opts: {
+  cwd: string;
+  themeOverride?: string;
+  extraConfigDir?: string;
+}): PileContext {
   const cwd = resolve(opts.cwd);
-  const piAgentDir = findPiAgentDir();
-  const piLiteDir = findPiLiteDir();
+  const pileHome = findPileHome();
+  const extraConfigDir = findExtraConfigDir(opts.extraConfigDir);
+  const hasDistinctExtra = Boolean(extraConfigDir && extraConfigDir !== pileHome);
 
   const agentsMd: string[] = [];
   const promptSections: Array<{ heading: string; content: string }> = [];
@@ -398,42 +422,42 @@ export function loadPiCompatContext(opts: { cwd: string; themeOverride?: string 
     promptSections.push({ heading: label, content });
   };
 
-  pushAgentsMd("Global AGENTS.md", join(piAgentDir, "AGENTS.md"));
-  if (piLiteDir !== piAgentDir) {
-    pushAgentsMd("pi-lite AGENTS.md", join(piLiteDir, "AGENTS.md"));
+  if (hasDistinctExtra) {
+    pushAgentsMd("Extra AGENTS.md", join(extraConfigDir!, "AGENTS.md"));
   }
+  pushAgentsMd("Global AGENTS.md", join(pileHome, "AGENTS.md"));
 
-  const globalTools = readTextIfExists(join(piAgentDir, "TOOLS.md"));
-  const liteTools = piLiteDir !== piAgentDir ? readTextIfExists(join(piLiteDir, "TOOLS.md")) : undefined;
-  const toolsMd = [globalTools, liteTools].filter(Boolean).join("\n\n") || undefined;
+  const extraTools = hasDistinctExtra ? readTextIfExists(join(extraConfigDir!, "TOOLS.md")) : undefined;
+  const globalTools = readTextIfExists(join(pileHome, "TOOLS.md"));
+  const toolsMd = [extraTools, globalTools].filter(Boolean).join("\n\n") || undefined;
   if (toolsMd) {
     promptSections.push({ heading: "TOOLS.md", content: toolsMd });
   }
 
-  const globalAppend = readTextIfExists(join(piAgentDir, "APPEND_SYSTEM.md"));
+  if (hasDistinctExtra) {
+    const extraAppend = readTextIfExists(join(extraConfigDir!, "APPEND_SYSTEM.md"));
+    if (extraAppend) {
+      promptSections.push({ heading: "Extra System Append", content: extraAppend });
+    }
+  }
+  const globalAppend = readTextIfExists(join(pileHome, "APPEND_SYSTEM.md"));
   if (globalAppend) {
     promptSections.push({ heading: "System Append", content: globalAppend });
   }
-  if (piLiteDir !== piAgentDir) {
-    const liteAppend = readTextIfExists(join(piLiteDir, "APPEND_SYSTEM.md"));
-    if (liteAppend) {
-      promptSections.push({ heading: "pi-lite System Append", content: liteAppend });
-    }
-  }
 
   pushAgentsMd("Project AGENTS.md", join(cwd, "AGENTS.md"));
-  pushAgentsMd("Project .pi/AGENTS.md", join(cwd, ".pi", "AGENTS.md"));
+  pushAgentsMd("Project .pile/AGENTS.md", join(cwd, ".pile", "AGENTS.md"));
 
   const systemPromptAppend = buildSystemPromptAppend(promptSections);
-  const skills = discoverSkills(piAgentDir, piLiteDir, cwd);
-  const agents = discoverAgents(piAgentDir, piLiteDir, cwd);
-  const keybindings = loadKeybindings(piAgentDir, piLiteDir);
-  const themes = listThemeNames(piAgentDir, piLiteDir);
-  const themeName = resolveThemeName(piAgentDir, piLiteDir, opts.themeOverride);
+  const skills = discoverSkills(pileHome, extraConfigDir, cwd);
+  const agents = discoverAgents(pileHome, extraConfigDir, cwd);
+  const keybindings = loadKeybindings(pileHome, extraConfigDir);
+  const themes = listThemeNames(pileHome, extraConfigDir);
+  const themeName = resolveThemeName(pileHome, extraConfigDir, opts.themeOverride);
 
   return {
-    piAgentDir,
-    piLiteDir,
+    pileHome,
+    ...(extraConfigDir ? { extraConfigDir } : {}),
     cwd,
     systemPromptAppend,
     agentsMd,

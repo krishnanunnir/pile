@@ -5,14 +5,15 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
-  findPiAgentDir,
-  findPiLiteDir,
-  loadPiCompatContext,
+  findExtraConfigDir,
+  findPileHome,
+  loadPileContext,
+  loadSettings,
   parseFrontmatter,
-} from "../src/pi-compat/config.js";
-import { FileIndex, parseNullDelimitedBuffer } from "../src/pi-compat/files.js";
-import { notifyTurnComplete, sessionEmoji, TabTitleController } from "../src/pi-compat/notify.js";
-import { DEFAULT_PALETTES, listThemeNames, loadTheme } from "../src/pi-compat/theme.js";
+} from "../src/env/config.js";
+import { FileIndex, parseNullDelimitedBuffer } from "../src/env/files.js";
+import { notifyTurnComplete, sessionEmoji, TabTitleController } from "../src/env/notify.js";
+import { DEFAULT_PALETTES, listThemeNames, loadTheme } from "../src/env/theme.js";
 
 const tempDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -65,25 +66,28 @@ describe("theme", () => {
     assert.ok(DEFAULT_PALETTES["tokyonight-day"]);
   });
 
-  it("lists themes from piLiteDir, piAgentDir, and built-ins deduped", () => {
-    const piDir = makeTmp("pi-themes-agent-");
-    const liteDir = makeTmp("pi-themes-lite-");
-    mkdirSync(join(piDir, "themes"), { recursive: true });
-    mkdirSync(join(liteDir, "themes"), { recursive: true });
-    writeFileSync(join(piDir, "themes", "custom-a.json"), "{}");
-    writeFileSync(join(piDir, "themes", "minimal.json"), "{}");
-    writeFileSync(join(liteDir, "themes", "custom-b.json"), "{}");
-    writeFileSync(join(liteDir, "themes", "custom-a.json"), "{}");
+  it("lists themes from pileHome, extraConfigDir, and built-ins deduped, preferring pileHome", () => {
+    const pileHome = makeTmp("pile-themes-home-");
+    const extraDir = makeTmp("pile-themes-extra-");
+    mkdirSync(join(pileHome, "themes"), { recursive: true });
+    mkdirSync(join(extraDir, "themes"), { recursive: true });
+    writeFileSync(join(extraDir, "themes", "custom-a.json"), JSON.stringify({ name: "custom-a", colors: { accent: "#111111" } }));
+    writeFileSync(join(extraDir, "themes", "minimal.json"), "{}");
+    writeFileSync(join(pileHome, "themes", "custom-b.json"), "{}");
+    writeFileSync(join(pileHome, "themes", "custom-a.json"), JSON.stringify({ name: "custom-a", colors: { accent: "#222222" } }));
 
-    const names = listThemeNames(piDir, liteDir);
+    const names = listThemeNames(pileHome, extraDir);
     assert.deepEqual(names, ["custom-a", "custom-b", "minimal", "tokyonight", "tokyonight-day"]);
+
+    const loaded = loadTheme("custom-a", pileHome, extraDir);
+    assert.equal(loaded.palette.accent, "#222222");
   });
 
   it("parses vars references, hex colors, and 256-color ints", () => {
-    const piDir = makeTmp("pi-theme-parse-");
-    mkdirSync(join(piDir, "themes"), { recursive: true });
+    const pileHome = makeTmp("pile-theme-parse-");
+    mkdirSync(join(pileHome, "themes"), { recursive: true });
     writeFileSync(
-      join(piDir, "themes", "mix.json"),
+      join(pileHome, "themes", "mix.json"),
       JSON.stringify({
         name: "mix",
         vars: {
@@ -104,7 +108,7 @@ describe("theme", () => {
     );
 
     withEnv({ NO_COLOR: undefined, COLORTERM: "truecolor", TERM: "xterm-256color" }, () => {
-      const theme = loadTheme("mix", piDir);
+      const theme = loadTheme("mix", pileHome);
       assert.equal(theme.name, "mix");
       assert.equal(theme.palette.accent, "#00ff00");
       assert.equal(theme.palette.error, "196");
@@ -149,20 +153,20 @@ describe("theme", () => {
   });
 
   it("rejects path traversal names and does not read files outside themes/", () => {
-    const parent = makeTmp("pi-theme-trav-");
-    const piDir = join(parent, "agent");
-    mkdirSync(join(piDir, "themes"), { recursive: true });
+    const parent = makeTmp("pile-theme-trav-");
+    const pileHome = join(parent, "pile");
+    mkdirSync(join(pileHome, "themes"), { recursive: true });
     writeFileSync(
       join(parent, "secret.json"),
       JSON.stringify({ name: "leaked", colors: { accent: "#ff00ff" } }),
     );
     writeFileSync(
-      join(piDir, "secret.json"),
+      join(pileHome, "secret.json"),
       JSON.stringify({ name: "leaked-inner", colors: { accent: "#ff00ff" } }),
     );
 
     for (const bad of ["../../etc/passwd", "../secret", "../../secret", "a/b", "a\\b", ".."]) {
-      const theme = loadTheme(bad, piDir);
+      const theme = loadTheme(bad, pileHome);
       assert.equal(theme.name, "minimal");
       assert.equal(theme.palette.name, "minimal");
       assert.equal(theme.palette.accent, DEFAULT_PALETTES.minimal.accent);
@@ -170,111 +174,206 @@ describe("theme", () => {
   });
 
   it("falls back honestly to name 'minimal' when requested theme is missing", () => {
-    const piDir = makeTmp("pi-theme-missing-");
-    mkdirSync(join(piDir, "themes"), { recursive: true });
-    const theme = loadTheme("dark", piDir);
+    const pileHome = makeTmp("pile-theme-missing-");
+    mkdirSync(join(pileHome, "themes"), { recursive: true });
+    const theme = loadTheme("dark", pileHome);
     assert.equal(theme.name, "minimal");
     assert.equal(theme.palette.name, "minimal");
     assert.equal(theme.palette.accent, DEFAULT_PALETTES.minimal.accent);
   });
 
   it("discovers and loads symlinked theme JSON files", () => {
-    const piDir = makeTmp("pi-theme-symlink-agent-");
-    const external = makeTmp("pi-theme-symlink-ext-");
-    mkdirSync(join(piDir, "themes"), { recursive: true });
+    const pileHome = makeTmp("pile-theme-symlink-home-");
+    const external = makeTmp("pile-theme-symlink-ext-");
+    mkdirSync(join(pileHome, "themes"), { recursive: true });
     const extFile = join(external, "linked.json");
     writeFileSync(
       extFile,
       JSON.stringify({ name: "linked", colors: { accent: "#112233" } }),
     );
-    symlinkSync(extFile, join(piDir, "themes", "linked.json"));
+    symlinkSync(extFile, join(pileHome, "themes", "linked.json"));
 
-    const names = listThemeNames(piDir);
+    const names = listThemeNames(pileHome);
     assert.ok(names.includes("linked"));
-    const theme = loadTheme("linked", piDir);
+    const theme = loadTheme("linked", pileHome);
     assert.equal(theme.name, "linked");
     assert.equal(theme.palette.accent, "#112233");
   });
 });
 
 describe("config", () => {
-  it("resolves PI_CODING_AGENT_DIR override and ~/.pi-lite", () => {
-    const custom = makeTmp("pi-agent-env-");
-    withEnv({ PI_CODING_AGENT_DIR: custom }, () => {
-      assert.equal(findPiAgentDir(), custom);
+  it("resolves PILE_HOME, default ~/.pile, and explicit extra config dir only", () => {
+    const customHome = makeTmp("pile-home-env-");
+    const extraDir = makeTmp("pile-extra-env-");
+    withEnv(
+      {
+        PILE_HOME: customHome,
+        PILE_EXTRA_CONFIG_DIR: undefined,
+        PI_CODING_AGENT_DIR: extraDir,
+      },
+      () => {
+        assert.equal(findPileHome(), customHome);
+        assert.equal(findExtraConfigDir(), undefined);
+        assert.equal(findExtraConfigDir(extraDir), extraDir);
+      },
+    );
+
+    withEnv({ PILE_HOME: undefined, PILE_EXTRA_CONFIG_DIR: extraDir }, () => {
+      assert.equal(findPileHome(), join(homedir(), ".pile"));
+      assert.equal(findExtraConfigDir(), extraDir);
     });
-    assert.equal(findPiLiteDir(), join(homedir(), ".pi-lite"));
   });
 
-  it("loads AGENTS/TOOLS/APPEND_SYSTEM, skills, agents, keybindings, and theme precedence", () => {
-    const home = makeTmp("pi-fake-home-");
-    const piDir = join(home, "pi-agent");
-    const liteDir = join(home, ".pi-lite");
-    const cwd = makeTmp("pi-project-");
-    mkdirSync(join(piDir, "skills", "alpha"), { recursive: true });
-    mkdirSync(join(piDir, "agents"), { recursive: true });
-    mkdirSync(join(liteDir, "skills", "beta"), { recursive: true });
-    mkdirSync(join(cwd, ".pi", "skills", "alpha"), { recursive: true });
-    mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+  it("does NOT silently read ~/pi/agent or ~/.pi/agent unless extraConfigDir is explicitly provided", () => {
+    const home = makeTmp("pile-isolated-home-");
+    const pileHome = join(home, ".pile");
+    const piDir = join(home, "pi", "agent");
+    const dotPiDir = join(home, ".pi", "agent");
+    const cwd = makeTmp("pile-isolated-cwd-");
 
-    // Symlinked skill directory (matches real ~/pi/agent/skills/* layout)
-    const externalSkill = makeTmp("pi-ext-skill-");
+    mkdirSync(join(piDir, "skills", "pi-only"), { recursive: true });
+    mkdirSync(join(dotPiDir, "skills", "dot-pi-only"), { recursive: true });
+    writeFileSync(join(piDir, "AGENTS.md"), "SECRET_PI_AGENT_RULES");
+    writeFileSync(join(piDir, "TOOLS.md"), "SECRET_PI_TOOLS");
+    writeFileSync(join(piDir, "settings.json"), JSON.stringify({ theme: "tokyonight" }));
+    writeFileSync(
+      join(piDir, "skills", "pi-only", "SKILL.md"),
+      "---\nname: pi-only\ndescription: should not load\n---\nBody",
+    );
+    writeFileSync(join(dotPiDir, "AGENTS.md"), "SECRET_DOT_PI_RULES");
+    writeFileSync(
+      join(dotPiDir, "skills", "dot-pi-only", "SKILL.md"),
+      "---\nname: dot-pi-only\ndescription: should not load\n---\nBody",
+    );
+
+    withEnv(
+      {
+        HOME: home,
+        PILE_HOME: pileHome,
+        PILE_EXTRA_CONFIG_DIR: undefined,
+        PI_CODING_AGENT_DIR: piDir,
+      },
+      () => {
+        const ctx = loadPileContext({ cwd });
+        assert.equal(ctx.pileHome, pileHome);
+        assert.equal(ctx.extraConfigDir, undefined);
+        assert.equal(ctx.themeName, "minimal");
+        assert.deepEqual(ctx.agentsMd, []);
+        assert.equal(ctx.toolsMd, undefined);
+        assert.equal(ctx.systemPromptAppend, "");
+        assert.deepEqual(ctx.skills, []);
+        assert.deepEqual(ctx.agents, []);
+      },
+    );
+
+    // Also verify against real ~/pi/agent if present on this host.
+    const realPi = join(homedir(), "pi", "agent");
+    if (existsSync(realPi)) {
+      withEnv(
+        {
+          PILE_HOME: makeTmp("pile-no-real-pi-"),
+          PILE_EXTRA_CONFIG_DIR: undefined,
+          PI_CODING_AGENT_DIR: undefined,
+        },
+        () => {
+          const ctx = loadPileContext({ cwd: makeTmp("pile-no-real-pi-cwd-") });
+          assert.equal(ctx.extraConfigDir, undefined);
+          assert.equal(ctx.skills.length, 0);
+          assert.equal(ctx.agents.length, 0);
+          assert.equal(ctx.systemPromptAppend, "");
+        },
+      );
+    }
+  });
+
+  it("loads settings.json safely (defaultAgent and theme)", () => {
+    const pileHome = makeTmp("pile-settings-");
+    assert.deepEqual(loadSettings(pileHome), {});
+
+    writeFileSync(join(pileHome, "settings.json"), "{not-valid-json");
+    assert.deepEqual(loadSettings(pileHome), {});
+
+    writeFileSync(
+      join(pileHome, "settings.json"),
+      JSON.stringify({ defaultAgent: "  vibe  ", theme: "tokyonight" }),
+    );
+    assert.deepEqual(loadSettings(pileHome), { defaultAgent: "vibe", theme: "tokyonight" });
+  });
+
+  it("loads AGENTS/TOOLS/APPEND_SYSTEM, skills, agents, keybindings, and theme precedence with explicit extraConfigDir", () => {
+    const pileHome = makeTmp("pile-ctx-home-");
+    const extraDir = makeTmp("pile-ctx-extra-");
+    const cwd = makeTmp("pile-ctx-project-");
+    mkdirSync(join(extraDir, "skills", "alpha"), { recursive: true });
+    mkdirSync(join(extraDir, "agents"), { recursive: true });
+    mkdirSync(join(pileHome, "skills", "beta"), { recursive: true });
+    mkdirSync(join(cwd, ".pile", "skills", "alpha"), { recursive: true });
+    mkdirSync(join(cwd, ".pile", "agents"), { recursive: true });
+
+    // Symlinked skill directory
+    const externalSkill = makeTmp("pile-ext-skill-");
     writeFileSync(
       join(externalSkill, "SKILL.md"),
       "---\nname: linked\ndescription: Linked skill desc\n---\n\n# Linked\n",
     );
-    symlinkSync(externalSkill, join(piDir, "skills", "linked"));
+    symlinkSync(externalSkill, join(extraDir, "skills", "linked"));
 
-    writeFileSync(join(piDir, "AGENTS.md"), "Global rules");
-    writeFileSync(join(piDir, "TOOLS.md"), "Global tools");
-    writeFileSync(join(piDir, "APPEND_SYSTEM.md"), "Global append");
-    writeFileSync(join(piDir, "settings.json"), JSON.stringify({ theme: "tokyonight" }));
+    writeFileSync(join(extraDir, "AGENTS.md"), "Extra rules");
+    writeFileSync(join(extraDir, "TOOLS.md"), "Extra tools");
+    writeFileSync(join(extraDir, "APPEND_SYSTEM.md"), "Extra append");
+    writeFileSync(join(extraDir, "settings.json"), JSON.stringify({ theme: "tokyonight" }));
     writeFileSync(
-      join(piDir, "keybindings.json"),
+      join(extraDir, "keybindings.json"),
       JSON.stringify({ "app.tree.foldOrUp": ["left"], "app.quit": ["ctrl+q"] }),
     );
 
-    writeFileSync(join(liteDir, "settings.json"), JSON.stringify({ theme: "tokyonight-day" }));
+    writeFileSync(join(pileHome, "AGENTS.md"), "Global pile rules");
+    writeFileSync(join(pileHome, "TOOLS.md"), "Global pile tools");
+    writeFileSync(join(pileHome, "APPEND_SYSTEM.md"), "Global pile append");
+    writeFileSync(join(pileHome, "settings.json"), JSON.stringify({ theme: "tokyonight-day" }));
     writeFileSync(
-      join(liteDir, "keybindings.json"),
+      join(pileHome, "keybindings.json"),
       JSON.stringify({ "app.quit": ["ctrl+c", "ctrl+d"] }),
     );
 
     writeFileSync(join(cwd, "AGENTS.md"), "Project rules");
-    writeFileSync(join(cwd, ".pi", "AGENTS.md"), "Nested project rules");
+    writeFileSync(join(cwd, ".pile", "AGENTS.md"), "Nested project rules");
 
     writeFileSync(
-      join(piDir, "skills", "alpha", "SKILL.md"),
-      "---\nname: alpha\ndescription: Global alpha\n---\nBody",
+      join(extraDir, "skills", "alpha", "SKILL.md"),
+      "---\nname: alpha\ndescription: Extra alpha\n---\nBody",
     );
     writeFileSync(
-      join(liteDir, "skills", "beta", "SKILL.md"),
-      "---\nname: beta\ndescription: Lite beta\n---\nBody",
+      join(pileHome, "skills", "beta", "SKILL.md"),
+      "---\nname: beta\ndescription: Pile beta\n---\nBody",
     );
     writeFileSync(
-      join(cwd, ".pi", "skills", "alpha", "SKILL.md"),
+      join(cwd, ".pile", "skills", "alpha", "SKILL.md"),
       "---\nname: alpha\ndescription: Project alpha override\n---\nBody",
     );
 
     writeFileSync(
-      join(piDir, "agents", "worker.md"),
+      join(extraDir, "agents", "worker.md"),
       "---\nname: worker\ndescription: Fast worker\ntools: read, grep, edit\nmodel: test/model:high\nthinking: medium\n---\n\nYou are worker.",
     );
     writeFileSync(
-      join(cwd, ".pi", "agents", "reviewer.md"),
+      join(cwd, ".pile", "agents", "reviewer.md"),
       "---\nname: reviewer\ndescription: Reviews diffs\ntools:\n  - read\n  - bash\n---\n\nReview carefully.",
     );
 
-    withEnv({ PI_CODING_AGENT_DIR: piDir, HOME: home }, () => {
-      const ctx = loadPiCompatContext({ cwd });
-      assert.equal(ctx.piAgentDir, piDir);
-      assert.equal(ctx.piLiteDir, liteDir);
+    withEnv({ PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined }, () => {
+      const ctx = loadPileContext({ cwd, extraConfigDir: extraDir });
+      assert.equal(ctx.pileHome, pileHome);
+      assert.equal(ctx.extraConfigDir, extraDir);
       assert.equal(ctx.themeName, "tokyonight-day");
-      assert.equal(ctx.agentsMd.length, 3);
-      assert.equal(ctx.toolsMd, "Global tools");
-      assert.match(ctx.systemPromptAppend, /Global rules/);
-      assert.match(ctx.systemPromptAppend, /Global tools/);
-      assert.match(ctx.systemPromptAppend, /Global append/);
+      assert.equal(ctx.agentsMd.length, 4);
+      assert.equal(ctx.toolsMd, "Extra tools\n\nGlobal pile tools");
+      assert.match(ctx.systemPromptAppend, /Extra rules/);
+      assert.match(ctx.systemPromptAppend, /Global pile rules/);
+      assert.match(ctx.systemPromptAppend, /Extra tools/);
+      assert.match(ctx.systemPromptAppend, /Global pile tools/);
+      assert.match(ctx.systemPromptAppend, /Extra append/);
+      assert.match(ctx.systemPromptAppend, /Global pile append/);
       assert.match(ctx.systemPromptAppend, /Project rules/);
       assert.match(ctx.systemPromptAppend, /Nested project rules/);
 
@@ -282,8 +381,8 @@ describe("config", () => {
         ctx.skills.map((s) => ({ name: s.name, description: s.description, source: s.source })),
         [
           { name: "alpha", description: "Project alpha override", source: "project" },
-          { name: "beta", description: "Lite beta", source: "pi-lite" },
-          { name: "linked", description: "Linked skill desc", source: "pi" },
+          { name: "beta", description: "Pile beta", source: "pile" },
+          { name: "linked", description: "Linked skill desc", source: "extra" },
         ],
       );
 
@@ -302,31 +401,32 @@ describe("config", () => {
         "app.quit": ["ctrl+c", "ctrl+d"],
       });
 
-      const overridden = loadPiCompatContext({ cwd, themeOverride: "minimal" });
+      const overridden = loadPileContext({ cwd, extraConfigDir: extraDir, themeOverride: "minimal" });
       assert.equal(overridden.themeName, "minimal");
     });
   });
 
-  it("read-only smoke test against real ~/pi/agent when present", () => {
+  it("read-only smoke test against real ~/pi/agent ONLY when passed as extraConfigDir", () => {
     const realPi = join(homedir(), "pi", "agent");
     if (!existsSync(realPi)) return;
 
-    withEnv({ PI_CODING_AGENT_DIR: realPi }, () => {
-      const ctx = loadPiCompatContext({ cwd: makeTmp("pi-real-smoke-") });
-      assert.equal(ctx.piAgentDir, realPi);
+    const pileHome = makeTmp("pile-smoke-home-");
+    withEnv({ PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined }, () => {
+      const ctx = loadPileContext({ cwd: makeTmp("pile-real-smoke-"), extraConfigDir: realPi });
+      assert.equal(ctx.extraConfigDir, realPi);
       assert.ok(ctx.themes.includes("minimal"));
       assert.ok(ctx.themes.includes("tokyonight"));
       assert.ok(ctx.systemPromptAppend.length > 0);
       assert.ok(ctx.skills.length > 0);
       assert.ok(ctx.agents.length > 0);
 
-      const minimal = loadTheme("minimal", realPi);
+      const minimal = loadTheme("minimal", pileHome, realPi);
       assert.equal(minimal.name, "minimal");
       assert.equal(minimal.palette.accent, "#7aa2f7");
       assert.equal(minimal.palette.diffAdd, "#8fbf7f");
       assert.equal(minimal.palette.diffRemove, "#e07a7a");
 
-      const tn = loadTheme("tokyonight", realPi);
+      const tn = loadTheme("tokyonight", pileHome, realPi);
       assert.equal(tn.palette.accent, "#bb9af7");
     });
   });
@@ -388,16 +488,14 @@ describe("config", () => {
   });
 
   it("skips oversized AGENTS.md / TOOLS.md files (> 256 KiB)", () => {
-    const home = makeTmp("pi-huge-home-");
-    const piDir = join(home, "pi-agent");
-    const cwd = makeTmp("pi-huge-cwd-");
-    mkdirSync(piDir, { recursive: true });
-    writeFileSync(join(piDir, "AGENTS.md"), "A".repeat(300 * 1024));
-    writeFileSync(join(piDir, "TOOLS.md"), "T".repeat(300 * 1024));
+    const pileHome = makeTmp("pile-huge-home-");
+    const cwd = makeTmp("pile-huge-cwd-");
+    writeFileSync(join(pileHome, "AGENTS.md"), "A".repeat(300 * 1024));
+    writeFileSync(join(pileHome, "TOOLS.md"), "T".repeat(300 * 1024));
     writeFileSync(join(cwd, "AGENTS.md"), "Small project rule");
 
-    withEnv({ PI_CODING_AGENT_DIR: piDir, HOME: home }, () => {
-      const ctx = loadPiCompatContext({ cwd });
+    withEnv({ PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined }, () => {
+      const ctx = loadPileContext({ cwd });
       assert.deepEqual(ctx.agentsMd, ["Small project rule"]);
       assert.equal(ctx.toolsMd, undefined);
       assert.match(ctx.systemPromptAppend, /Small project rule/);
@@ -407,7 +505,7 @@ describe("config", () => {
 
 describe("FileIndex", () => {
   it("indexes a non-git directory while skipping node_modules/.git/dist/.next", async () => {
-    const dir = makeTmp("pi-files-walk-");
+    const dir = makeTmp("pile-files-walk-");
     mkdirSync(join(dir, "src", "nested"), { recursive: true });
     mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
     mkdirSync(join(dir, "dist"), { recursive: true });
@@ -432,7 +530,7 @@ describe("FileIndex", () => {
   });
 
   it("uses git ls-files in git repositories and respects .gitignore", async () => {
-    const dir = makeTmp("pi-files-git-");
+    const dir = makeTmp("pile-files-git-");
     execFileSync("git", ["init", "-q"], { cwd: dir });
     writeFileSync(join(dir, ".gitignore"), "ignored.log\n");
     writeFileSync(join(dir, "tracked.ts"), "");
@@ -464,8 +562,8 @@ describe("FileIndex", () => {
   });
 
   it("handles symlinked files without recursing into symlinked directory cycles", async () => {
-    const dir = makeTmp("pi-files-symlink-");
-    const ext = makeTmp("pi-files-symlink-ext-");
+    const dir = makeTmp("pile-files-symlink-");
+    const ext = makeTmp("pile-files-symlink-ext-");
     const extFile = join(ext, "external.ts");
     writeFileSync(extFile, "export const x = 1;");
     writeFileSync(join(dir, "local.ts"), "export const y = 2;");
@@ -495,7 +593,7 @@ describe("notify", () => {
     const ctrl = new TabTitleController("sess-abc", "my-proj");
     const emoji = sessionEmoji("sess-abc");
 
-    assert.equal(ctrl.render(), `pi-lite · ${emoji} my-proj`);
+    assert.equal(ctrl.render(), `pile · ${emoji} my-proj`);
 
     ctrl.setState("busy");
     const busy1 = ctrl.render();
@@ -514,12 +612,12 @@ describe("notify", () => {
     ctrl.setState("idle");
     const { stream, writes } = makeFakeStream(true);
     ctrl.write(stream);
-    assert.deepEqual(writes, [`\x1b]0;pi-lite · ${emoji} renamed\x07`]);
+    assert.deepEqual(writes, [`\x1b]0;pile · ${emoji} renamed\x07`]);
 
     ctrl.setState("busy");
     ctrl.reset(stream);
-    assert.deepEqual(writes, [`\x1b]0;pi-lite · ${emoji} renamed\x07`, "\x1b]0;\x07"]);
-    assert.equal(ctrl.render(), `pi-lite · ${emoji} renamed`);
+    assert.deepEqual(writes, [`\x1b]0;pile · ${emoji} renamed\x07`, "\x1b]0;\x07"]);
+    assert.equal(ctrl.render(), `pile · ${emoji} renamed`);
 
     const nonTty = makeFakeStream(false);
     ctrl.write(nonTty.stream);

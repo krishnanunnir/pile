@@ -7,12 +7,12 @@ import { describe, it } from "node:test";
 import type { AgentCapabilities } from "@agentclientprotocol/sdk";
 import { type Terminal, stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { AcpClient } from "../src/acp/client.js";
-import type { FileIndex } from "../src/pi-compat/files.js";
-import { PiLiteApp } from "../src/tui/app.js";
+import type { FileIndex } from "../src/env/files.js";
+import { PileApp } from "../src/tui/app.js";
 import type {
   AcpEvent,
   PermissionRequestEvent,
-  PiCompatContext,
+  PileContext,
   ResolvedAgent,
   SessionState,
   SessionSummary,
@@ -169,11 +169,10 @@ function makeSession(sessionId: string, cwd: string, agentId = "mock-agent"): Se
   };
 }
 
-function makeCompat(cwd: string, sysAppend = "DEFAULT SYSTEM PROMPT"): PiCompatContext {
-  const emptyDir = path.join(cwd, ".empty-pi");
+function makeCompat(cwd: string, sysAppend = "DEFAULT SYSTEM PROMPT"): PileContext {
+  const emptyDir = path.join(cwd, ".empty-pile");
   return {
-    piAgentDir: emptyDir,
-    piLiteDir: emptyDir,
+    pileHome: emptyDir,
     cwd,
     systemPromptAppend: sysAppend,
     agentsMd: [],
@@ -218,7 +217,7 @@ async function flushAsync(ms = 20): Promise<void> {
   await new Promise((r) => setTimeout(r, ms));
 }
 
-function renderedText(app: PiLiteApp, width = 100): string {
+function renderedText(app: PileApp, width = 100): string {
   const tui = (app as unknown as { tui: { render(w: number): string[] } }).tui;
   return tui
     .render(width)
@@ -226,15 +225,15 @@ function renderedText(app: PiLiteApp, width = 100): string {
     .join("\n");
 }
 
-function rawTranscript(app: PiLiteApp, width = 100): string {
+function rawTranscript(app: PileApp, width = 100): string {
   const transcript = (app as unknown as { transcript: { render(w: number): string[] } }).transcript;
   return transcript.render(width).join("\n");
 }
 
-describe("PiLiteApp: @file attachment security", () => {
+describe("PileApp: @file attachment security", () => {
   it("attaches valid text files and blocks .env, key files, symlink escape, traversal, binary, dirs, and oversize files", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-attach-"));
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-outside-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-attach-"));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-outside-"));
     try {
       const okFile = path.join(tmp, "ok.txt");
       fs.writeFileSync(okFile, "hello world\n");
@@ -250,7 +249,7 @@ describe("PiLiteApp: @file attachment security", () => {
 
       const client = new MockAcpClient();
       const term = new StubTerminal();
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -287,13 +286,13 @@ describe("PiLiteApp: @file attachment security", () => {
   });
 });
 
-describe("PiLiteApp: permission queue & session scoping", () => {
+describe("PileApp: permission queue & session scoping", () => {
   it("queues multiple permissions FIFO, filters foreign sessionId, and drains on /new", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-perm-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-perm-"));
     try {
       const client = new MockAcpClient();
       const term = new StubTerminal();
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -354,9 +353,9 @@ describe("PiLiteApp: permission queue & session scoping", () => {
   });
 });
 
-describe("PiLiteApp: /resume history replay", () => {
+describe("PileApp: /resume history replay", () => {
   it("renders replay events for loadingSessionId and ignores stale session events", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-resume-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-resume-"));
     try {
       const client = new MockAcpClient();
       client.loadSessionImpl = async ({ sessionId, cwd }) => {
@@ -383,7 +382,7 @@ describe("PiLiteApp: /resume history replay", () => {
       };
 
       const term = new StubTerminal();
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -410,13 +409,13 @@ describe("PiLiteApp: /resume history replay", () => {
   });
 });
 
-describe("PiLiteApp: system prompt prefix & --no-system-prompt", () => {
+describe("PileApp: system prompt prefix & --no-system-prompt", () => {
   it("prepends needsPromptPrefix once per session and respects empty systemPromptAppend on /new", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-sys-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-sys-"));
     try {
       const client = new MockAcpClient();
       const term = new StubTerminal();
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, "COMPAT_RULES"),
@@ -447,7 +446,7 @@ describe("PiLiteApp: system prompt prefix & --no-system-prompt", () => {
 
       // Explicit empty string (--no-system-prompt) must override compat.systemPromptAppend.
       const noSysClient = new MockAcpClient();
-      const noSysApp = new PiLiteApp({
+      const noSysApp = new PileApp({
         client: noSysClient as unknown as AcpClient,
         session: makeSession("s2", tmp),
         compat: makeCompat(tmp, "SHOULD_NOT_BE_USED"),
@@ -470,9 +469,9 @@ describe("PiLiteApp: system prompt prefix & --no-system-prompt", () => {
   });
 });
 
-describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and turnToken", () => {
+describe("PileApp: /agent switch, /theme validation, /sessions capability, and turnToken", () => {
   it("keeps old client alive when /agent switch fails and swaps cleanly when it succeeds", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-agent-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-agent-"));
     try {
       const oldClient = new MockAcpClient();
       const newClient = new MockAcpClient();
@@ -487,7 +486,7 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
       };
 
       let shouldFail = true;
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: oldClient as unknown as AcpClient,
         session: makeSession("s1", tmp, "mock-agent"),
         compat: makeCompat(tmp, "SYS"),
@@ -529,10 +528,10 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
   });
 
   it("rejects nonexistent themes and updates existing Markdown on valid /theme switch", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-theme-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-theme-"));
     try {
       const client = new MockAcpClient();
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -579,11 +578,11 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
   });
 
   it("reports clearly when /sessions is unsupported", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-sess-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-sess-"));
     try {
       const client = new MockAcpClient();
       client.capabilities = { sessionCapabilities: {} };
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -605,7 +604,7 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
   });
 
   it("uses turnToken so a stale runPrompt finally cannot clobber a new session", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-turn-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-turn-"));
     try {
       let rejectOld!: (err: Error) => void;
       let resolveNew!: (res: { stopReason: string }) => void;
@@ -622,7 +621,7 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
         });
       };
 
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -663,10 +662,10 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
   });
 
   it("sanitizes untrusted terminal sequences in agent_chunk, thought_chunk, notice, error, and session_info", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-san-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-san-"));
     try {
       const client = new MockAcpClient();
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -724,11 +723,11 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
   });
 
   it("keeps autocomplete open on Enter for commands requiring args and submits bare commands", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-ac-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-ac-"));
     try {
       const client = new MockAcpClient();
       const term = new StubTerminal();
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session: makeSession("s1", tmp),
         compat: makeCompat(tmp, ""),
@@ -758,7 +757,7 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
   });
 
   it("renders /tools dynamically to terminal width without outer dim wrapping", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-app-tools-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-tools-"));
     try {
       const client = new MockAcpClient();
       const session = makeSession("s1", tmp);
@@ -773,7 +772,7 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
         finishedAt: 1250,
       });
 
-      const app = new PiLiteApp({
+      const app = new PileApp({
         client: client as unknown as AcpClient,
         session,
         compat: makeCompat(tmp, ""),
@@ -791,6 +790,241 @@ describe("PiLiteApp: /agent switch, /theme validation, /sessions capability, and
         const toolLine = narrow.split("\n").find((l) => l.includes("read"));
         assert.ok(toolLine, "expected rendered tool line");
         assert.ok(toolLine.length <= 42, `expected width <= 42, got ${toolLine.length}: ${toolLine}`);
+      } finally {
+        await app.stop();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PileApp: /registry command & branding", () => {
+  it("renders pile branding in header and reports /registry status and usage", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-reg-status-"));
+    try {
+      const pileHome = path.join(tmp, ".pile");
+      fs.mkdirSync(pileHome, { recursive: true });
+      const regFile = path.join(pileHome, "registry.json");
+      fs.writeFileSync(regFile, JSON.stringify({ agents: [{ id: "a1", name: "Agent 1" }] }));
+
+      const agents: ResolvedAgent[] = [
+        {
+          id: "a1",
+          name: "Agent 1",
+          command: "a1",
+          args: [],
+          source: "local",
+          available: true,
+          launchHint: "local: /bin/a1",
+        },
+        {
+          id: "a2",
+          name: "Agent 2",
+          command: "a2",
+          args: [],
+          source: "registry",
+          available: false,
+          launchHint: "unavailable",
+        },
+      ];
+
+      const compat: PileContext = {
+        ...makeCompat(tmp, ""),
+        pileHome,
+      };
+      const app = new PileApp({
+        client: new MockAcpClient() as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat,
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: agents,
+        terminal: new StubTerminal(),
+      });
+
+      try {
+        const header = renderedText(app);
+        assert.ok(header.includes("pile"));
+        assert.ok(!header.includes("pi-lite"));
+
+        const handleSubmit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+        await handleSubmit("/registry");
+        const statusView = renderedText(app, 240);
+        assert.ok(statusView.includes(regFile), `expected ${regFile} in:\n${statusView}`);
+        assert.ok(statusView.includes("2 total · 1 available"));
+        assert.ok(statusView.includes("/registry refresh"));
+
+        await handleSubmit("/registry invalid-arg");
+        assert.ok(renderedText(app).includes("usage: /registry [refresh]"));
+      } finally {
+        await app.stop();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshes registry cache on /registry refresh and reports errors cleanly", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-reg-refresh-"));
+    const prevPileHome = process.env.PILE_HOME;
+    const prevFetch = globalThis.fetch;
+    try {
+      const pileHome = path.join(tmp, ".pile");
+      fs.mkdirSync(pileHome, { recursive: true });
+      process.env.PILE_HOME = pileHome;
+
+      const payload = {
+        agents: [
+          { id: "demo-one", name: "Demo One", version: "1.0.0" },
+          { id: "demo-two", name: "Demo Two", version: "2.0.0" },
+        ],
+      };
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+
+      const app = new PileApp({
+        client: new MockAcpClient() as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: { ...makeCompat(tmp, ""), pileHome },
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+
+      try {
+        const handleSubmit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+        await handleSubmit("/registry refresh");
+
+        const okView = renderedText(app);
+        assert.ok(okView.includes("updated ACP registry: 2 agents ->"));
+        const updatedAgents = (app as unknown as { availableAgents: ResolvedAgent[] }).availableAgents;
+        assert.ok(updatedAgents.some((a) => a.id === "demo-one"));
+        assert.ok(updatedAgents.some((a) => a.id === "demo-two"));
+
+        globalThis.fetch = (async () => {
+          throw new Error("network down");
+        }) as typeof fetch;
+        await handleSubmit("/registry refresh");
+        assert.ok(renderedText(app).includes("registry refresh failed: network down"));
+      } finally {
+        await app.stop();
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevPileHome === undefined) delete process.env.PILE_HOME;
+      else process.env.PILE_HOME = prevPileHome;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("renders compact single-line header and inline wrapped /skills, /agents, and /theme", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-compact-"));
+    try {
+      const compat: PileContext = {
+        ...makeCompat(tmp, ""),
+        skills: [
+          { name: "alpha", description: "Alpha skill", path: "/s/alpha", source: "pile" },
+          { name: "beta", description: "Beta skill", path: "/s/beta", source: "project" },
+          { name: "gamma", description: "Gamma skill", path: "/s/gamma", source: "extra" },
+        ],
+      };
+      const agents: ResolvedAgent[] = [
+        {
+          id: "mock-agent",
+          name: "Mock Agent",
+          command: "mock-agent",
+          args: [],
+          source: "local",
+          available: true,
+          launchHint: "local: /bin/mock-agent",
+        },
+        {
+          id: "unavail-one",
+          name: "Unavailable One",
+          command: "u1",
+          args: [],
+          source: "registry",
+          available: false,
+          launchHint: "unavailable",
+        },
+        {
+          id: "unavail-two",
+          name: "Unavailable Two",
+          command: "u2",
+          args: [],
+          source: "registry",
+          available: false,
+          launchHint: "unavailable",
+        },
+      ];
+
+      const app = new PileApp({
+        client: new MockAcpClient() as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat,
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: agents,
+        terminal: new StubTerminal(),
+      });
+
+      try {
+        // Header is strictly 1 summary line + 1 divider rule.
+        const headerComp = (app as unknown as { header: { render(w: number): string[] } }).header;
+        const headerLines = headerComp.render(140).map((l) => stripTerminalSequences(l));
+        assert.equal(headerLines.length, 2);
+        assert.ok(headerLines[0].includes("pile"));
+        assert.ok(headerLines[0].includes("3 skills"));
+        assert.ok(!headerLines[0].includes("alpha"));
+        assert.ok(headerLines[1].startsWith("─"));
+
+        // Zero-skills header omits skills count.
+        const noSkillsApp = new PileApp({
+          client: new MockAcpClient() as unknown as AcpClient,
+          session: makeSession("s2", tmp),
+          compat: makeCompat(tmp, ""),
+          theme: testTheme,
+          fileIndex: makeFileIndex(),
+          availableAgents: agents,
+          terminal: new StubTerminal(),
+        });
+        const noSkillsHeader = (noSkillsApp as unknown as { header: { render(w: number): string[] } }).header
+          .render(140)
+          .map((l) => stripTerminalSequences(l));
+        assert.ok(!noSkillsHeader[0].includes("skill"));
+        await noSkillsApp.stop();
+
+        const handleSubmit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+
+        // /skills renders inline instead of one per line, and supports filtering.
+        await handleSubmit("/skills");
+        const skillsLine = rawTranscript(app)
+          .split("\n")
+          .map((l) => stripTerminalSequences(l))
+          .find((l) => l.includes("skills (3):"));
+        assert.ok(skillsLine, "expected inline skills summary");
+        assert.ok(skillsLine.includes("alpha · beta [project] · gamma [extra]"));
+
+        await handleSubmit("/skills beta");
+        assert.ok(renderedText(app).includes("beta (project) — Beta skill"));
+
+        // /agents groups available and unavailable inline.
+        await handleSubmit("/agents");
+        const transcriptPlain = renderedText(app);
+        assert.ok(transcriptPlain.includes("agents (1 available / 3 total):"));
+        assert.ok(transcriptPlain.includes("available: ▸ mock-agent (local)"));
+        assert.ok(transcriptPlain.includes("unavailable (2): unavail-one · unavail-two"));
+
+        // /theme renders inline with active marker.
+        await handleSubmit("/theme");
+        assert.ok(renderedText(app).includes("themes ("));
+        assert.ok(renderedText(app).includes("▸ minimal · "));
       } finally {
         await app.stop();
       }

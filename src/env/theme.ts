@@ -50,7 +50,7 @@ export const DEFAULT_PALETTES: Record<string, ThemePalette> = {
   },
 };
 
-interface RawPiTheme {
+interface RawTheme {
   name?: string;
   vars?: Record<string, string | number>;
   colors?: Record<string, string | number>;
@@ -198,21 +198,21 @@ function scanThemeFiles(dir?: string): string[] {
   }
 }
 
-export function listThemeNames(piAgentDir?: string, piLiteDir?: string): string[] {
+export function listThemeNames(pileHome?: string, extraConfigDir?: string): string[] {
   const names = new Set<string>();
-  for (const name of scanThemeFiles(piLiteDir)) names.add(name);
-  for (const name of scanThemeFiles(piAgentDir)) names.add(name);
+  for (const name of scanThemeFiles(pileHome)) names.add(name);
+  for (const name of scanThemeFiles(extraConfigDir)) names.add(name);
   for (const name of Object.keys(DEFAULT_PALETTES)) names.add(name);
   return [...names].sort((a, b) => a.localeCompare(b));
 }
 
-function readThemeFile(name: string, piAgentDir?: string, piLiteDir?: string): RawPiTheme | undefined {
+function readThemeFile(name: string, pileHome?: string, extraConfigDir?: string): RawTheme | undefined {
   if (!isSafeThemeName(name)) return undefined;
 
   const fold = process.platform === "darwin" || process.platform === "win32";
   const dirs: string[] = [];
-  if (piLiteDir) dirs.push(piLiteDir);
-  if (piAgentDir) dirs.push(piAgentDir);
+  if (pileHome) dirs.push(pileHome);
+  if (extraConfigDir) dirs.push(extraConfigDir);
 
   for (const dir of dirs) {
     const themesDir = resolve(dir, "themes");
@@ -222,7 +222,7 @@ function readThemeFile(name: string, piAgentDir?: string, piLiteDir?: string): R
     if (!target.startsWith(prefix)) continue;
     if (!existsSync(filePath)) continue;
     try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as RawPiTheme;
+      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as RawTheme;
       if (parsed && typeof parsed === "object") return parsed;
     } catch {
       // Ignore malformed theme files and fall through.
@@ -231,7 +231,7 @@ function readThemeFile(name: string, piAgentDir?: string, piLiteDir?: string): R
   return undefined;
 }
 
-function buildPalette(name: string, raw?: RawPiTheme): ThemePalette {
+function buildPalette(name: string, raw?: RawTheme): ThemePalette {
   const builtIn = DEFAULT_PALETTES[name];
   const fallback = builtIn ?? DEFAULT_PALETTES.minimal;
   if (!raw || !raw.colors || typeof raw.colors !== "object") {
@@ -276,9 +276,9 @@ function buildPalette(name: string, raw?: RawPiTheme): ThemePalette {
   };
 }
 
-export function loadTheme(name = "minimal", piAgentDir?: string, piLiteDir?: string): ThemeFns {
+export function loadTheme(name = "minimal", pileHome?: string, extraConfigDir?: string): ThemeFns {
   const resolvedName = name.trim() || "minimal";
-  const raw = readThemeFile(resolvedName, piAgentDir, piLiteDir);
+  const raw = readThemeFile(resolvedName, pileHome, extraConfigDir);
   const palette = buildPalette(resolvedName, raw);
   const colorMode = detectColorMode();
 

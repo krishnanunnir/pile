@@ -94,18 +94,26 @@ function runCommand(cmd: string, args: string[], cwd: string): Promise<RunResult
 }
 
 /** Write a minimal mock ACP agent script and a custom agents.json in a temp HOME. */
-function setupMockAgentEnv(opts: { loadSession?: boolean; requestPermission?: boolean; hangPrompt?: boolean }): {
+function setupMockAgentEnv(opts: {
+  loadSession?: boolean;
+  requestPermission?: boolean;
+  hangPrompt?: boolean;
+  echoPrompt?: boolean;
+  agentId?: string;
+}): {
   homeDir: string;
+  pileHome: string;
   cwd: string;
   readyFile: string;
 } {
-  const homeDir = makeTmp("pi-lite-cli-home-");
-  const cwd = makeTmp("pi-lite-cli-cwd-");
-  const piLiteDir = path.join(homeDir, ".pi-lite");
-  fs.mkdirSync(piLiteDir, { recursive: true });
+  const homeDir = makeTmp("pile-cli-home-");
+  const cwd = makeTmp("pile-cli-cwd-");
+  const pileHome = path.join(homeDir, ".pile");
+  fs.mkdirSync(pileHome, { recursive: true });
   const readyFile = path.join(homeDir, "ready.flag");
+  const agentId = opts.agentId ?? "mock-acp";
 
-  const agentScriptPath = path.join(piLiteDir, "mock-acp.mjs");
+  const agentScriptPath = path.join(pileHome, "mock-acp.mjs");
   const agentSource = `
 import fs from "node:fs";
 import readline from "node:readline";
@@ -113,6 +121,7 @@ import readline from "node:readline";
 const loadSessionCap = ${JSON.stringify(Boolean(opts.loadSession))};
 const requestPermission = ${JSON.stringify(Boolean(opts.requestPermission))};
 const hangPrompt = ${JSON.stringify(Boolean(opts.hangPrompt))};
+const echoPrompt = ${JSON.stringify(Boolean(opts.echoPrompt))};
 const readyFile = ${JSON.stringify(readyFile)};
 
 function send(msg) {
@@ -201,6 +210,9 @@ rl.on("line", (line) => {
         },
       });
     } else {
+      const text = echoPrompt
+        ? (msg.params.prompt ?? []).map((b) => b.text ?? "").join("")
+        : "ok";
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -208,7 +220,7 @@ rl.on("line", (line) => {
           sessionId: msg.params.sessionId,
           update: {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "ok" },
+            content: { type: "text", text },
           },
         },
       });
@@ -224,10 +236,10 @@ rl.on("line", (line) => {
   fs.writeFileSync(agentScriptPath, agentSource, "utf8");
 
   fs.writeFileSync(
-    path.join(piLiteDir, "agents.json"),
+    path.join(pileHome, "agents.json"),
     JSON.stringify([
       {
-        id: "mock-acp",
+        id: agentId,
         name: "Mock ACP",
         command: process.execPath,
         args: [agentScriptPath],
@@ -236,19 +248,23 @@ rl.on("line", (line) => {
     "utf8",
   );
 
-  return { homeDir, cwd, readyFile };
+  return { homeDir, pileHome, cwd, readyFile };
 }
 
 describe("cli", () => {
-  it("supports --help, --version, and --list-agents", async () => {
+  it("supports --help, --version, and --list-agents with pile branding", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
       version: string;
     };
 
     const help = await runCli(["--help"]);
     assert.equal(help.code, 0);
-    assert.match(help.stdout, /Usage:/);
+    assert.match(help.stdout, /^pile v/);
+    assert.match(help.stdout, /Usage:\s+pile \[options\]/);
     assert.match(help.stdout, /--agent/);
+    assert.match(help.stdout, /--config-dir/);
+    assert.match(help.stdout, /--refresh-registry/);
+    assert.doesNotMatch(help.stdout, /pi-lite/);
 
     const version = await runCli(["--version"]);
     assert.equal(version.code, 0);
@@ -260,7 +276,21 @@ describe("cli", () => {
   });
 
   it("errors clearly when value flags are missing their value", async () => {
-    const flags = ["--agent", "-a", "--cwd", "-C", "--model", "-m", "--mode", "--theme", "--prompt", "-p", "--resume", "-r"];
+    const flags = [
+      "--agent",
+      "-a",
+      "--cwd",
+      "-C",
+      "--model",
+      "-m",
+      "--mode",
+      "--theme",
+      "--config-dir",
+      "--prompt",
+      "-p",
+      "--resume",
+      "-r",
+    ];
     for (const flag of flags) {
       const res = await runCli([flag]);
       assert.equal(res.code, 1, `expected exit 1 for ${flag}`);
@@ -272,6 +302,7 @@ describe("cli", () => {
     const res = await runCli(["--agent=nonexistent"]);
     assert.equal(res.code, 1);
     assert.match(res.stderr, /Agent 'nonexistent' not found/);
+    assert.match(res.stderr, /pile --list-agents/);
     assert.doesNotMatch(res.stderr, /Unknown flag/);
 
     const emptyAgent = await runCli(["--agent="]);
@@ -281,6 +312,10 @@ describe("cli", () => {
     const boolVal = await runCli(["--help=true"]);
     assert.equal(boolVal.code, 1);
     assert.match(boolVal.stderr, /Unexpected value for --help/);
+
+    const refreshVal = await runCli(["--refresh-registry=true"]);
+    assert.equal(refreshVal.code, 1);
+    assert.match(refreshVal.stderr, /Unexpected value for --refresh-registry/);
   });
 
   it("rejects unknown flags cleanly", async () => {
@@ -290,13 +325,13 @@ describe("cli", () => {
   });
 
   it("validates --cwd up front before spawning an agent", async () => {
-    const missing = path.join(os.tmpdir(), `pi-lite-definitely-missing-${Date.now()}`);
+    const missing = path.join(os.tmpdir(), `pile-definitely-missing-${Date.now()}`);
     const res = await runCli(["--cwd", missing]);
     assert.equal(res.code, 1);
     assert.ok(res.stderr.includes(missing), `expected stderr to reference ${missing}, got: ${res.stderr}`);
     assert.doesNotMatch(res.stderr, /spawn .* ENOENT/);
 
-    const tmpDir = makeTmp("pi-lite-cwd-file-");
+    const tmpDir = makeTmp("pile-cwd-file-");
     const regularFile = path.join(tmpDir, "file.txt");
     fs.writeFileSync(regularFile, "hello", "utf8");
     const fileRes = await runCli([`--cwd=${regularFile}`]);
@@ -318,12 +353,78 @@ describe("cli", () => {
     assert.match(res.stderr, /Agent 'nonexistent' not found/);
   });
 
+  it("loads extra config only when --config-dir is explicitly passed and warns on invalid path", async () => {
+    const { homeDir, pileHome, cwd } = setupMockAgentEnv({ echoPrompt: true });
+    const extraDir = makeTmp("pile-cli-extra-");
+    fs.writeFileSync(path.join(extraDir, "AGENTS.md"), "EXTRA_CONFIG_MARKER", "utf8");
+    fs.writeFileSync(
+      path.join(homeDir, "pi-agent-marker"),
+      "unused",
+      "utf8",
+    );
+
+    const withoutFlag = await runCli(["--agent", "mock-acp", "--cwd", cwd, "-p", "hello"], {
+      env: {
+        HOME: homeDir,
+        PILE_HOME: pileHome,
+        PILE_EXTRA_CONFIG_DIR: undefined,
+        PI_CODING_AGENT_DIR: extraDir,
+      },
+    });
+    assert.equal(withoutFlag.code, 0);
+    assert.doesNotMatch(withoutFlag.stdout, /EXTRA_CONFIG_MARKER/);
+    assert.match(withoutFlag.stdout, /hello/);
+
+    const withFlag = await runCli(
+      ["--agent", "mock-acp", "--cwd", cwd, `--config-dir=${extraDir}`, "-p", "hello"],
+      {
+        env: {
+          HOME: homeDir,
+          PILE_HOME: pileHome,
+          PILE_EXTRA_CONFIG_DIR: undefined,
+        },
+      },
+    );
+    assert.equal(withFlag.code, 0);
+    assert.match(withFlag.stdout, /EXTRA_CONFIG_MARKER/);
+
+    const missingConfig = path.join(os.tmpdir(), `pile-missing-config-${Date.now()}`);
+    const warned = await runCli(
+      ["--agent", "mock-acp", "--cwd", cwd, "--config-dir", missingConfig, "-p", "hello"],
+      {
+        env: {
+          HOME: homeDir,
+          PILE_HOME: pileHome,
+          PILE_EXTRA_CONFIG_DIR: undefined,
+        },
+      },
+    );
+    assert.equal(warned.code, 0);
+    assert.match(warned.stderr, /Warning: --config-dir/);
+    assert.match(warned.stderr, /ignoring/);
+  });
+
+  it("uses defaultAgent from ~/.pile/settings.json when --agent is omitted", async () => {
+    const { homeDir, pileHome, cwd } = setupMockAgentEnv({ agentId: "preferred-mock" });
+    fs.writeFileSync(
+      path.join(pileHome, "settings.json"),
+      JSON.stringify({ defaultAgent: "preferred-mock" }),
+      "utf8",
+    );
+
+    const res = await runCli(["--cwd", cwd, "-p", "hello"], {
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
+    });
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /ok/);
+  });
+
   it("cancels permission requests in non-TTY headless mode unless -y is passed", async () => {
-    const { homeDir, cwd } = setupMockAgentEnv({ requestPermission: true });
+    const { homeDir, pileHome, cwd } = setupMockAgentEnv({ requestPermission: true });
 
     const denied = await runCli(["--agent", "mock-acp", "--cwd", cwd], {
       stdin: "hello\n",
-      env: { HOME: homeDir, PI_CODING_AGENT_DIR: path.join(homeDir, "empty-pi") },
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
     });
     assert.equal(denied.code, 0);
     assert.match(denied.stdout, /cancelled/);
@@ -332,7 +433,7 @@ describe("cli", () => {
 
     const allowed = await runCli(["--agent", "mock-acp", "--cwd", cwd, "-y"], {
       stdin: "hello\n",
-      env: { HOME: homeDir, PI_CODING_AGENT_DIR: path.join(homeDir, "empty-pi") },
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
     });
     assert.equal(allowed.code, 0);
     assert.match(allowed.stdout, /approved:allow/);
@@ -340,31 +441,31 @@ describe("cli", () => {
   });
 
   it("checks loadSession capability when --resume is passed", async () => {
-    const { homeDir, cwd } = setupMockAgentEnv({ loadSession: false });
+    const { homeDir, pileHome, cwd } = setupMockAgentEnv({ loadSession: false });
     const res = await runCli(["--agent", "mock-acp", "--cwd", cwd, "--resume", "sess-123", "-p", "hi"], {
-      env: { HOME: homeDir, PI_CODING_AGENT_DIR: path.join(homeDir, "empty-pi") },
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
     });
     assert.equal(res.code, 1);
     assert.match(res.stderr, /does not support resuming sessions/);
   });
 
   it("fails fast on empty piped stdin when agent exists", async () => {
-    const { homeDir, cwd } = setupMockAgentEnv({});
+    const { homeDir, pileHome, cwd } = setupMockAgentEnv({});
     const res = await runCli(["--agent", "mock-acp", "--cwd", cwd], {
       stdin: "   \n",
-      env: { HOME: homeDir, PI_CODING_AGENT_DIR: path.join(homeDir, "empty-pi") },
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
     });
     assert.equal(res.code, 1);
     assert.match(res.stderr, /No prompt provided on stdin/);
   });
 
   it("handles SIGTERM cleanly in headless mode", async () => {
-    const { homeDir, cwd, readyFile } = setupMockAgentEnv({ hangPrompt: true });
+    const { homeDir, pileHome, cwd, readyFile } = setupMockAgentEnv({ hangPrompt: true });
 
     const res = await new Promise<RunResult>((resolve, reject) => {
       const child = spawn(process.execPath, [CLI_PATH, "--agent", "mock-acp", "--cwd", cwd, "-p", "wait"], {
         cwd: REPO_ROOT,
-        env: { ...process.env, HOME: homeDir, PI_CODING_AGENT_DIR: path.join(homeDir, "empty-pi") },
+        env: { ...process.env, HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
         stdio: ["pipe", "pipe", "pipe"],
       });
 
@@ -415,7 +516,16 @@ describe("cli", () => {
     assert.equal(res.code, 143);
   });
 
-  it("only includes package.json, README.md, and dist/src/** in npm pack tarball", async () => {
+  it("only includes package.json, README.md, and dist/src/** in npm pack tarball with pile metadata", async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+      name: string;
+      license: string;
+      bin: Record<string, string>;
+    };
+    assert.equal(pkg.name, "pile");
+    assert.equal(pkg.license, "MIT");
+    assert.equal(pkg.bin.pile, "./dist/src/cli.js");
+
     const res = await runCommand("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], REPO_ROOT);
     assert.equal(res.code, 0, `npm pack failed: ${res.stderr}`);
     const parsed = JSON.parse(res.stdout) as Array<{ files: Array<{ path: string }> }>;

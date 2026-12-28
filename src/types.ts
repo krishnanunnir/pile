@@ -135,13 +135,13 @@ export interface SessionSummary {
 
 export type { SessionInfo, SessionConfigOption, SessionMode, PermissionOption, AvailableCommand, PlanEntry, ToolCallContent };
 
-// ── Pi Compatibility & Theme ────────────────────────────────────────────────
+// ── Environment, Context & Theme ────────────────────────────────────────────
 
 export interface SkillEntry {
   name: string;
   description: string;
   path: string;
-  source: "pi" | "pi-lite" | "project";
+  source: "pile" | "extra" | "project";
 }
 
 export interface AgentProfile {
@@ -154,9 +154,9 @@ export interface AgentProfile {
   body: string;
 }
 
-export interface PiCompatContext {
-  piAgentDir: string;
-  piLiteDir: string;
+export interface PileContext {
+  pileHome: string;
+  extraConfigDir?: string;
   cwd: string;
   systemPromptAppend: string;
   agentsMd: string[];
@@ -209,9 +209,11 @@ export interface CliOptions {
   model?: string;
   mode?: string;
   theme?: string;
+  configDir?: string;
   prompt?: string;
   resume?: string;
   listAgents: boolean;
+  refreshRegistry: boolean;
   noSandbox: boolean;
   noSystemPrompt: boolean;
   autoApprove: boolean;

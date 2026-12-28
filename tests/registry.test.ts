@@ -1,22 +1,47 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
+  ACP_REGISTRY_URL,
   DEFAULT_CUSTOM_AGENTS_PATH,
   DEFAULT_REGISTRY_PATH,
+  T3_FALLBACK_REGISTRY_PATH,
   findAgent,
   formatAgentTable,
+  getPileHome,
   loadCustomAgents,
   loadRegistry,
   pickDefaultAgent,
+  refreshRegistry,
   resolveAgents,
 } from "../src/acp/registry.js";
 import type { RegistryAgent, ResolvedAgent } from "../src/types.js";
 
 function makeTempDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-registry-test-"));
+  return fs.mkdtempSync(path.join(os.tmpdir(), "pile-registry-test-"));
+}
+
+async function withHttpServer(
+  handler: http.RequestListener,
+  fn: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    server.close();
+    throw new Error("Expected TCP address");
+  }
+  try {
+    await fn(`http://127.0.0.1:${addr.port}`);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
 }
 
 function writeExecutable(dir: string, name: string): string {
@@ -54,15 +79,65 @@ function currentPlatformKey(): string {
 }
 
 describe("ACP registry", () => {
-  it("exports expected default paths", () => {
+  it("exports expected default paths and official registry URL", () => {
     assert.equal(
-      DEFAULT_REGISTRY_PATH,
+      ACP_REGISTRY_URL,
+      "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
+    );
+    const expectedHome = process.env.PILE_HOME || path.join(os.homedir(), ".pile");
+    assert.equal(getPileHome(), expectedHome);
+    assert.equal(DEFAULT_REGISTRY_PATH, path.join(expectedHome, "registry.json"));
+    assert.equal(
+      T3_FALLBACK_REGISTRY_PATH,
       path.join(os.homedir(), ".t3", "caches", "acp-registry", "registry.json"),
     );
     assert.equal(
       DEFAULT_CUSTOM_AGENTS_PATH,
-      path.join(os.homedir(), ".pi-lite", "agents.json"),
+      path.join(expectedHome, "agents.json"),
     );
+  });
+
+  it("respects PILE_HOME dynamically and falls back read-only to T3 registry when missing", () => {
+    const tmpHome = makeTempDir();
+    const prevPileHome = process.env.PILE_HOME;
+    process.env.PILE_HOME = tmpHome;
+
+    try {
+      assert.equal(getPileHome(), tmpHome);
+
+      // When ~/.pile/registry.json is missing, fall back read-only to T3 cache if present.
+      const fallbackLoaded = loadRegistry();
+      if (fs.existsSync(T3_FALLBACK_REGISTRY_PATH)) {
+        const expected = loadRegistry(T3_FALLBACK_REGISTRY_PATH);
+        assert.deepEqual(fallbackLoaded, expected);
+      } else {
+        assert.deepEqual(fallbackLoaded, []);
+      }
+
+      // Once $PILE_HOME/registry.json exists, it takes precedence over T3 fallback.
+      writeJson(path.join(tmpHome, "registry.json"), {
+        agents: [{ id: "pile-only", name: "Pile Only", version: "1.0.0" }],
+      });
+      writeJson(path.join(tmpHome, "agents.json"), [
+        { id: "pile-custom", command: "/bin/echo", args: ["hi"] },
+      ]);
+
+      const primaryLoaded = loadRegistry();
+      assert.equal(primaryLoaded.length, 1);
+      assert.equal(primaryLoaded[0].id, "pile-only");
+
+      const customLoaded = loadCustomAgents();
+      assert.equal(customLoaded.length, 1);
+      assert.equal(customLoaded[0].id, "pile-custom");
+
+      const resolved = resolveAgents({ envPath: tmpHome });
+      assert.ok(resolved.some((a) => a.id === "pile-only"));
+      assert.ok(resolved.some((a) => a.id === "pile-custom"));
+    } finally {
+      if (prevPileHome === undefined) delete process.env.PILE_HOME;
+      else process.env.PILE_HOME = prevPileHome;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 
   it("loads registry JSON (wrapped object and array), warns on malformed JSON, and ignores ENOENT", () => {
@@ -482,7 +557,7 @@ describe("ACP registry", () => {
   });
 
   it("expands leading ~ in envPath entries", () => {
-    const tmpSub = fs.mkdtempSync(path.join(os.homedir(), ".pi-lite-test-tilde-"));
+    const tmpSub = fs.mkdtempSync(path.join(os.homedir(), ".pile-test-tilde-"));
     try {
       const baseName = path.basename(tmpSub);
       const binPath = writeExecutable(tmpSub, "tilde-agent-bin");
@@ -633,8 +708,119 @@ describe("ACP registry", () => {
     assert.match(table, /local: \/usr\/local\/bin\/vibe-acp/);
   });
 
+  it("refreshRegistry atomically writes valid wrapped and array responses", async () => {
+    const dir = makeTempDir();
+    const targetPath = path.join(dir, "nested", "registry.json");
+    try {
+      await withHttpServer(
+        (req, res) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          if (req.url === "/wrapped") {
+            res.end(
+              JSON.stringify({
+                version: 1,
+                agents: [
+                  { id: "agent-a", name: "Agent A" },
+                  { id: "agent-b", name: "Agent B" },
+                ],
+              }),
+            );
+            return;
+          }
+          res.end(JSON.stringify([{ id: "array-agent", name: "Array Agent" }]));
+        },
+        async (baseUrl) => {
+          const r1 = await refreshRegistry({ url: `${baseUrl}/wrapped`, targetPath });
+          assert.equal(r1.path, targetPath);
+          assert.equal(r1.count, 2);
+          assert.equal(loadRegistry(targetPath).length, 2);
+          assert.deepEqual(fs.readdirSync(path.dirname(targetPath)), ["registry.json"]);
+
+          const r2 = await refreshRegistry({ url: `${baseUrl}/array`, targetPath });
+          assert.equal(r2.count, 1);
+          assert.equal(loadRegistry(targetPath)[0].id, "array-agent");
+          assert.deepEqual(fs.readdirSync(path.dirname(targetPath)), ["registry.json"]);
+        },
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshRegistry rejects invalid JSON, invalid schema, HTTP errors, and oversize payloads without clobbering existing file", async () => {
+    const dir = makeTempDir();
+    const targetPath = path.join(dir, "registry.json");
+    const sentinel = JSON.stringify({ agents: [{ id: "keep-me", name: "Keep Me" }] });
+    fs.writeFileSync(targetPath, sentinel, "utf8");
+
+    try {
+      await withHttpServer(
+        (req, res) => {
+          if (req.url === "/bad-json") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end("{ not valid json");
+          } else if (req.url === "/bad-schema") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ nope: true }));
+          } else if (req.url === "/bad-entry") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ agents: [{ id: "", name: "Bad" }] }));
+          } else if (req.url === "/http-500") {
+            res.writeHead(500, { "Content-Type": "text/plain" });
+            res.end("boom");
+          } else if (req.url === "/too-big-header") {
+            const payload = JSON.stringify({
+              agents: [{ id: "big", name: "X".repeat(200) }],
+            });
+            res.writeHead(200, {
+              "Content-Type": "application/json",
+              "Content-Length": String(Buffer.byteLength(payload)),
+            });
+            res.end(payload);
+          } else if (req.url === "/too-big-stream") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.write('{"agents":[{"id":"big","name":"');
+            res.write("Y".repeat(200));
+            res.end('"}]}');
+          }
+        },
+        async (baseUrl) => {
+          await assert.rejects(
+            () => refreshRegistry({ url: `${baseUrl}/bad-json`, targetPath }),
+            /not valid JSON/i,
+          );
+          await assert.rejects(
+            () => refreshRegistry({ url: `${baseUrl}/bad-schema`, targetPath }),
+            /agents/i,
+          );
+          await assert.rejects(
+            () => refreshRegistry({ url: `${baseUrl}/bad-entry`, targetPath }),
+            /index 0/i,
+          );
+          await assert.rejects(
+            () => refreshRegistry({ url: `${baseUrl}/http-500`, targetPath }),
+            /HTTP 500/i,
+          );
+          await assert.rejects(
+            () => refreshRegistry({ url: `${baseUrl}/too-big-header`, targetPath, maxBytes: 100 }),
+            /maximum size/i,
+          );
+          await assert.rejects(
+            () => refreshRegistry({ url: `${baseUrl}/too-big-stream`, targetPath, maxBytes: 100 }),
+            /maximum size/i,
+          );
+
+          assert.equal(fs.readFileSync(targetPath, "utf8"), sentinel);
+          assert.deepEqual(fs.readdirSync(dir), ["registry.json"]);
+        },
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("loads the real local ACP registry if present without throwing", (t) => {
-    if (!fs.existsSync(DEFAULT_REGISTRY_PATH)) {
+    if (!fs.existsSync(DEFAULT_REGISTRY_PATH) && !fs.existsSync(T3_FALLBACK_REGISTRY_PATH)) {
       t.skip("local ACP registry cache not present");
       return;
     }

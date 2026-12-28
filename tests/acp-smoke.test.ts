@@ -33,6 +33,7 @@ import * as acp from ${JSON.stringify(sdkUrl)};
 const mode = process.env.MOCK_MODE ?? "full";
 const cancelledSessions = new Set();
 let seenClientCaps = null;
+let seenClientInfo = null;
 let lastLoadParams = null;
 
 if (mode === "crash-init") {
@@ -49,6 +50,7 @@ acp
   .agent({ name: "mock-agent" })
   .onRequest(acp.methods.agent.initialize, async ({ params }) => {
     seenClientCaps = params.clientCapabilities ?? null;
+    seenClientInfo = params.clientInfo ?? null;
     const minimal = mode === "minimal";
     const embedded = mode === "embedded";
     return {
@@ -167,7 +169,10 @@ acp
         sessionId: params.sessionId,
         update: {
           sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: JSON.stringify({ caps: seenClientCaps, lastLoadParams }) },
+          content: {
+            type: "text",
+            text: JSON.stringify({ caps: seenClientCaps, clientInfo: seenClientInfo, lastLoadParams }),
+          },
         },
       });
       return { stopReason: "end_turn" };
@@ -467,7 +472,7 @@ describe("AcpClient smoke tests", () => {
   let fixturePath: string;
 
   before(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-acp-smoke-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pile-acp-smoke-"));
     fixturePath = path.join(tmpDir, "fixture.txt");
     fs.writeFileSync(fixturePath, "HELLO_ACP\n", "utf8");
 
@@ -642,10 +647,13 @@ describe("AcpClient smoke tests", () => {
         .join("");
       const parsed = JSON.parse(capsRaw) as {
         caps: { session?: { notices?: unknown; configOptions?: { boolean?: unknown } } };
+        clientInfo?: { name?: string; version?: string };
         lastLoadParams: { systemPrompt?: { mode: string; content: Array<{ text: string }> } };
       };
       assert.deepEqual(parsed.caps.session?.notices, {});
       assert.deepEqual(parsed.caps.session?.configOptions?.boolean, {});
+      assert.equal(parsed.clientInfo?.name, "pile");
+      assert.equal(parsed.clientInfo?.version, "0.1.0");
       assert.equal(parsed.lastLoadParams.systemPrompt?.mode, "append");
       assert.equal(parsed.lastLoadParams.systemPrompt?.content[0]?.text, "Reloaded prompt");
 
@@ -950,7 +958,7 @@ describe("AcpClient smoke tests", () => {
 
   it(
     "completes initialize handshake with live vibe-acp if installed",
-    { skip: process.env.PI_LITE_LIVE_TESTS !== "1", timeout: 15000 },
+    { skip: process.env.PILE_LIVE_TESTS !== "1", timeout: 15000 },
     async (t) => {
       const vibePath = findExecutableOnPath("vibe-acp");
       if (!vibePath) {

@@ -31,7 +31,7 @@ import type {
 } from "../types.js";
 import { createFsHandlers, TerminalManager, type FsHandlers } from "./handlers.js";
 
-const CLIENT_NAME = "pi-lite";
+const CLIENT_NAME = "pile";
 const CLIENT_VERSION = "0.1.0";
 const CLOSE_SIGTERM_TIMEOUT_MS = 1500;
 const CLOSE_SIGKILL_TIMEOUT_MS = 500;

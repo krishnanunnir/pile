@@ -51,9 +51,9 @@ export class TabTitleController {
   private name: string;
   private frameIdx = 0;
 
-  constructor(sessionId: string, initialName = "pi-lite") {
+  constructor(sessionId: string, initialName = "pile") {
     this.emoji = sessionEmoji(sessionId);
-    this.name = initialName.trim() || "pi-lite";
+    this.name = initialName.trim() || "pile";
   }
 
   setState(state: TabState): void {
@@ -64,11 +64,11 @@ export class TabTitleController {
   }
 
   setName(name: string): void {
-    this.name = name.trim() || "pi-lite";
+    this.name = name.trim() || "pile";
   }
 
   render(): string {
-    const scope = sanitizeOsc(this.name) || "pi-lite";
+    const scope = sanitizeOsc(this.name) || "pile";
     if (this.state === "busy") {
       const frame = SPINNER_FRAMES[this.frameIdx % SPINNER_FRAMES.length];
       return `${frame} · ${this.emoji} ${scope}`;
@@ -76,7 +76,7 @@ export class TabTitleController {
     if (this.state === "blocked") {
       return `❓ awaiting input · ${this.emoji} ${scope}`;
     }
-    return `pi-lite · ${this.emoji} ${scope}`;
+    return `pile · ${this.emoji} ${scope}`;
   }
 
   write(stream: NodeJS.WriteStream = process.stdout): void {

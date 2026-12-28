@@ -7,7 +7,16 @@ import type {
   ResolvedAgent,
 } from "../types.js";
 
-export const DEFAULT_REGISTRY_PATH = path.join(
+export const ACP_REGISTRY_URL =
+  "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+
+export function getPileHome(): string {
+  return process.env.PILE_HOME || path.join(os.homedir(), ".pile");
+}
+
+export const DEFAULT_REGISTRY_PATH = path.join(getPileHome(), "registry.json");
+
+export const T3_FALLBACK_REGISTRY_PATH = path.join(
   os.homedir(),
   ".t3",
   "caches",
@@ -16,10 +25,12 @@ export const DEFAULT_REGISTRY_PATH = path.join(
 );
 
 export const DEFAULT_CUSTOM_AGENTS_PATH = path.join(
-  os.homedir(),
-  ".pi-lite",
+  getPileHome(),
   "agents.json",
 );
+
+const DEFAULT_REFRESH_TIMEOUT_MS = 10_000;
+const DEFAULT_REFRESH_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 const AGENT_ALIASES: Record<string, string> = {
   vibe: "mistral-vibe",
@@ -208,37 +219,170 @@ function readJsonFile(filePath: string): unknown {
   }
 }
 
-export function loadRegistry(registryPath = DEFAULT_REGISTRY_PATH): RegistryAgent[] {
-  const data = readJsonFile(expandHome(registryPath));
-  if (!data) return [];
-
-  const list = Array.isArray(data)
-    ? data
-    : typeof data === "object" && Array.isArray((data as { agents?: unknown }).agents)
-      ? (data as { agents: unknown[] }).agents
-      : [];
-
-  return list.filter(
-    (entry): entry is RegistryAgent =>
-      typeof entry === "object" &&
-      entry !== null &&
-      typeof (entry as RegistryAgent).id === "string" &&
-      (entry as RegistryAgent).id.length > 0 &&
-      typeof (entry as RegistryAgent).name === "string",
+function isValidRegistryAgent(entry: unknown): entry is RegistryAgent {
+  return (
+    typeof entry === "object" &&
+    entry !== null &&
+    typeof (entry as RegistryAgent).id === "string" &&
+    (entry as RegistryAgent).id.length > 0 &&
+    typeof (entry as RegistryAgent).name === "string"
   );
 }
 
-export function loadCustomAgents(
-  configPath = DEFAULT_CUSTOM_AGENTS_PATH,
-): CustomAgentConfig[] {
-  const data = readJsonFile(expandHome(configPath));
+function extractRegistryList(data: unknown): unknown[] | undefined {
+  if (Array.isArray(data)) {
+    return data;
+  }
+  if (
+    typeof data === "object" &&
+    data !== null &&
+    Array.isArray((data as { agents?: unknown }).agents)
+  ) {
+    return (data as { agents: unknown[] }).agents;
+  }
+  return undefined;
+}
+
+export function loadRegistry(registryPath?: string): RegistryAgent[] {
+  let targetPath: string;
+  if (registryPath !== undefined) {
+    targetPath = expandHome(registryPath);
+  } else {
+    const primaryPath = path.join(getPileHome(), "registry.json");
+    if (fs.existsSync(primaryPath)) {
+      targetPath = primaryPath;
+    } else if (fs.existsSync(T3_FALLBACK_REGISTRY_PATH)) {
+      targetPath = T3_FALLBACK_REGISTRY_PATH;
+    } else {
+      return [];
+    }
+  }
+
+  const data = readJsonFile(targetPath);
   if (!data) return [];
 
-  const list = Array.isArray(data)
-    ? data
-    : typeof data === "object" && Array.isArray((data as { agents?: unknown }).agents)
-      ? (data as { agents: unknown[] }).agents
-      : [];
+  const list = extractRegistryList(data);
+  if (!list) return [];
+
+  return list.filter(isValidRegistryAgent);
+}
+
+export async function refreshRegistry(opts?: {
+  url?: string;
+  targetPath?: string;
+  timeoutMs?: number;
+  maxBytes?: number;
+}): Promise<{ path: string; count: number }> {
+  const url = opts?.url ?? ACP_REGISTRY_URL;
+  const targetPath = path.resolve(
+    expandHome(opts?.targetPath ?? path.join(getPileHome(), "registry.json")),
+  );
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_REFRESH_TIMEOUT_MS;
+  const maxBytes = opts?.maxBytes ?? DEFAULT_REFRESH_MAX_BYTES;
+
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch ACP registry from ${url}: HTTP ${res.status} ${res.statusText}`);
+  }
+
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(
+        `ACP registry response exceeds maximum size (${contentLength} > ${maxBytes} bytes)`,
+      );
+    }
+  }
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  if (res.body) {
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(
+            `ACP registry response exceeds maximum size (> ${maxBytes} bytes)`,
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(
+        `ACP registry response exceeds maximum size (${buf.byteLength} > ${maxBytes} bytes)`,
+      );
+    }
+    totalBytes = buf.byteLength;
+    chunks.push(buf);
+  }
+
+  const rawText = Buffer.concat(chunks, totalBytes).toString("utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText) as unknown;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`ACP registry response is not valid JSON: ${msg}`);
+  }
+
+  const list = extractRegistryList(parsed);
+  if (!list) {
+    throw new Error(
+      "ACP registry response must be a JSON array or an object with an 'agents' array",
+    );
+  }
+
+  const invalidIndex = list.findIndex((entry) => !isValidRegistryAgent(entry));
+  if (invalidIndex !== -1) {
+    throw new Error(
+      `ACP registry entry at index ${invalidIndex} is missing a valid 'id' or 'name'`,
+    );
+  }
+
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, rawText, "utf8");
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failures.
+    }
+    throw err;
+  }
+
+  return { path: targetPath, count: list.length };
+}
+
+export function loadCustomAgents(configPath?: string): CustomAgentConfig[] {
+  const resolvedPath =
+    configPath !== undefined
+      ? configPath
+      : path.join(getPileHome(), "agents.json");
+  const data = readJsonFile(expandHome(resolvedPath));
+  if (!data) return [];
+
+  const list = extractRegistryList(data);
+  if (!list) return [];
 
   return list.filter(
     (entry): entry is CustomAgentConfig =>

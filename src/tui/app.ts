@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -25,14 +26,14 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AcpClient } from "../acp/client.js";
 import { isPathDeniedRead } from "../acp/handlers.js";
-import { findAgent } from "../acp/registry.js";
-import type { FileIndex } from "../pi-compat/files.js";
-import { TabTitleController, notifyTurnComplete, sessionEmoji } from "../pi-compat/notify.js";
-import { listThemeNames, loadTheme } from "../pi-compat/theme.js";
+import { T3_FALLBACK_REGISTRY_PATH, findAgent, refreshRegistry, resolveAgents } from "../acp/registry.js";
+import type { FileIndex } from "../env/files.js";
+import { TabTitleController, notifyTurnComplete, sessionEmoji } from "../env/notify.js";
+import { listThemeNames, loadTheme } from "../env/theme.js";
 import type {
   AcpEvent,
   PermissionRequestEvent,
-  PiCompatContext,
+  PileContext,
   ResolvedAgent,
   SessionConfigOption,
   SessionState,
@@ -52,10 +53,10 @@ import {
   sanitizeTerminalText,
 } from "./tool-view.js";
 
-export interface PiLiteAppOptions {
+export interface PileAppOptions {
   client: AcpClient;
   session: SessionState;
-  compat: PiCompatContext;
+  compat: PileContext;
   theme: ThemeFns;
   fileIndex: FileIndex;
   availableAgents: ResolvedAgent[];
@@ -123,7 +124,7 @@ function isPathInsideRoot(target: string, root: string): boolean {
   return normTarget === normRoot || normTarget.startsWith(withSep);
 }
 
-class PiLiteEditor extends Editor {
+class PileEditor extends Editor {
   private requiresArg: (cmdName: string) => boolean;
 
   constructor(
@@ -271,7 +272,7 @@ class PlainLinesComponent implements Component {
   }
 }
 
-class PiLiteAutocompleteProvider implements AutocompleteProvider {
+class PileAutocompleteProvider implements AutocompleteProvider {
   triggerCharacters = ["@"];
   private fileIndex: FileIndex;
   private getSession: () => SessionState;
@@ -347,10 +348,10 @@ class PiLiteAutocompleteProvider implements AutocompleteProvider {
   }
 }
 
-export class PiLiteApp {
+export class PileApp {
   private client: AcpClient;
   private session: SessionState;
-  private compat: PiCompatContext;
+  private compat: PileContext;
   private theme: ThemeFns;
   private fileIndex: FileIndex;
   private availableAgents: ResolvedAgent[];
@@ -389,7 +390,7 @@ export class PiLiteApp {
   private titleSpinnerTimer?: ReturnType<typeof setInterval>;
   private resolveDone?: () => void;
 
-  constructor(opts: PiLiteAppOptions) {
+  constructor(opts: PileAppOptions) {
     this.client = opts.client;
     this.session = opts.session;
     this.compat = opts.compat;
@@ -427,7 +428,7 @@ export class PiLiteApp {
       "thinking…",
     );
 
-    this.editor = new PiLiteEditor(
+    this.editor = new PileEditor(
       this.tui,
       makeEditorTheme(() => this.theme),
       {
@@ -437,7 +438,7 @@ export class PiLiteApp {
       (cmdName) => this.commandRequiresArg(cmdName),
     );
     this.editor.setAutocompleteProvider(
-      new PiLiteAutocompleteProvider(this.fileIndex, () => this.session),
+      new PileAutocompleteProvider(this.fileIndex, () => this.session),
     );
     this.editor.onSubmit = (text) => {
       void this.handleSubmit(text);
@@ -520,27 +521,48 @@ export class PiLiteApp {
     const mode = this.session.currentModeId
       ? sanitizeTerminalText(this.session.currentModeId, { multiline: false })
       : undefined;
-    const cwd = sanitizeTerminalText(this.session.cwd, { multiline: false });
+    const rawCwd = sanitizeTerminalText(this.session.cwd, { multiline: false });
+    const home = os.homedir();
+    const cwd =
+      rawCwd === home
+        ? "~"
+        : rawCwd.startsWith(home + path.sep)
+          ? `~${rawCwd.slice(home.length)}`
+          : rawCwd;
     const skillsCount = this.compat.skills.length;
 
-    const line1Parts = [
-      `${this.theme.bold(this.theme.accent("pi-lite"))} ${this.theme.dim("·")} ${this.theme.text(agentName + version)}`,
-    ];
-    if (model) line1Parts.push(this.theme.muted(model));
-    if (mode) line1Parts.push(this.theme.dim(`mode:${mode}`));
+    const brand = `${this.theme.bold(this.theme.accent("pile"))} ${this.theme.dim("·")} ${this.theme.text(agentName + version)}`;
+    const cwdPart = this.theme.dim(cwd);
+    const modelPart = model ? this.theme.muted(model) : undefined;
+    const modePart = mode ? this.theme.dim(`mode:${mode}`) : undefined;
+    const skillsPart =
+      skillsCount > 0
+        ? this.theme.dim(`${skillsCount} skill${skillsCount === 1 ? "" : "s"}`)
+        : undefined;
+    const helpPart = this.theme.dim("/help");
+    const sep = this.theme.dim(" · ");
 
-    const line2Parts = [
-      this.theme.dim(cwd),
-      this.theme.dim(`${skillsCount} skill${skillsCount === 1 ? "" : "s"}`),
-      this.theme.dim("/help · @file · Ctrl+O expand"),
+    const candidates: Array<Array<string | undefined>> = [
+      [brand, cwdPart, modelPart, modePart, skillsPart, helpPart],
+      [brand, cwdPart, modelPart, modePart, skillsPart],
+      [brand, cwdPart, modelPart, modePart],
+      [brand, cwdPart, modelPart],
+      [brand, modelPart],
+      [brand, cwdPart],
+      [brand],
     ];
+
+    let summary = brand;
+    for (const parts of candidates) {
+      const line = parts.filter((p): p is string => Boolean(p)).join(sep);
+      if (visibleWidth(line) <= width) {
+        summary = line;
+        break;
+      }
+    }
 
     const rule = this.theme.border("─".repeat(Math.max(0, width)));
-    return [
-      line1Parts.join(this.theme.dim(" · ")),
-      line2Parts.join(this.theme.dim(" · ")),
-      rule,
-    ];
+    return [summary, rule];
   }
 
   private appendNotice(text: string, style: "dim" | "warning" | "error" | "success" = "dim"): void {
@@ -1087,11 +1109,87 @@ export class PiLiteApp {
           this.appendNotice("no agents discovered", "dim");
           return true;
         }
-        const lines = this.availableAgents.map((a) => {
-          const mark = a.id === this.session.agentId ? "▸" : " ";
-          const state = a.available ? a.source : "unavailable";
-          return `${mark} ${a.id} (${state}) — ${a.launchHint}`;
-        });
+        const query = args.trim().toLowerCase();
+        if (query) {
+          const matches = this.availableAgents.filter(
+            (a) =>
+              a.id.toLowerCase().includes(query) ||
+              a.name.toLowerCase().includes(query),
+          );
+          if (matches.length === 0) {
+            this.appendNotice(`no agents matching "${args.trim()}"`, "dim");
+            return true;
+          }
+          const lines = matches.map((a) => {
+            const mark = a.id === this.session.agentId ? "▸ " : "  ";
+            const state = a.available ? a.source : "unavailable";
+            return `${mark}${a.id} (${state}) — ${a.launchHint}`;
+          });
+          this.appendNotice(lines.join("\n"), "dim");
+          return true;
+        }
+        const available = this.availableAgents.filter((a) => a.available);
+        const unavailable = this.availableAgents.filter((a) => !a.available);
+        const lines: string[] = [
+          `agents (${available.length} available / ${this.availableAgents.length} total):`,
+        ];
+        if (available.length > 0) {
+          const items = available.map((a) => {
+            const mark = a.id === this.session.agentId ? "▸ " : "";
+            return `${mark}${a.id} (${a.source})`;
+          });
+          lines.push(`  available: ${items.join(" · ")}`);
+        }
+        if (unavailable.length > 0) {
+          lines.push(
+            `  unavailable (${unavailable.length}): ${unavailable.map((a) => a.id).join(" · ")}`,
+          );
+        }
+        this.appendNotice(lines.join("\n"), "dim");
+        return true;
+      }
+
+      case "registry": {
+        const sub = args.trim().toLowerCase();
+        if (sub === "refresh") {
+          this.appendNotice("refreshing ACP registry…", "dim");
+          try {
+            const result = await refreshRegistry();
+            this.availableAgents = resolveAgents({
+              registryPath: result.path,
+              customConfigPath: path.join(this.compat.pileHome, "agents.json"),
+            });
+            const availableCount = this.availableAgents.filter((a) => a.available).length;
+            this.appendNotice(
+              `updated ACP registry: ${result.count} agents -> ${result.path} (${availableCount} available)`,
+              "success",
+            );
+          } catch (err) {
+            this.appendNotice(
+              `registry refresh failed: ${err instanceof Error ? err.message : String(err)}`,
+              "error",
+            );
+          }
+          return true;
+        }
+        if (sub) {
+          this.appendNotice("usage: /registry [refresh]", "warning");
+          return true;
+        }
+        const primaryPath = path.join(this.compat.pileHome, "registry.json");
+        const cachePath = fs.existsSync(primaryPath)
+          ? primaryPath
+          : fs.existsSync(T3_FALLBACK_REGISTRY_PATH)
+            ? T3_FALLBACK_REGISTRY_PATH
+            : primaryPath;
+        const cached = fs.existsSync(cachePath);
+        const totalCount = this.availableAgents.length;
+        const availableCount = this.availableAgents.filter((a) => a.available).length;
+        const lines = [
+          `ACP registry: ${cachePath}${cached ? "" : " (not cached yet)"}`,
+          `agents: ${totalCount} total · ${availableCount} available`,
+          "run /registry refresh to update from the official CDN",
+        ];
         this.appendNotice(lines.join("\n"), "dim");
         return true;
       }
@@ -1355,13 +1453,11 @@ export class PiLiteApp {
       }
 
       case "theme": {
-        const available = listThemeNames(this.compat.piAgentDir, this.compat.piLiteDir);
+        const available = listThemeNames(this.compat.pileHome, this.compat.extraConfigDir);
         this.compat.themes = available;
         if (!args) {
-          const list = available
-            .map((t) => `${t === this.theme.name ? "▸" : " "} ${t}`)
-            .join("\n");
-          this.appendNotice(`themes:\n${list}`, "dim");
+          const items = available.map((t) => `${t === this.theme.name ? "▸ " : ""}${t}`);
+          this.appendNotice(`themes (${available.length}): ${items.join(" · ")}`, "dim");
           return true;
         }
         const matched = available.find((t) => t === args) ??
@@ -1373,7 +1469,7 @@ export class PiLiteApp {
           );
           return true;
         }
-        const nextTheme = loadTheme(matched, this.compat.piAgentDir, this.compat.piLiteDir);
+        const nextTheme = loadTheme(matched, this.compat.pileHome, this.compat.extraConfigDir);
         this.theme = nextTheme;
         this.compat.themeName = nextTheme.name;
         this.footer.setTheme(nextTheme);
@@ -1388,8 +1484,28 @@ export class PiLiteApp {
           this.appendNotice("no skills discovered", "dim");
           return true;
         }
-        const lines = this.compat.skills.map((s) => `  ${s.name} (${s.source}) — ${s.description}`);
-        this.appendNotice(lines.join("\n"), "dim");
+        const query = args.trim().toLowerCase();
+        if (query) {
+          const matches = this.compat.skills.filter(
+            (s) =>
+              s.name.toLowerCase().includes(query) ||
+              s.description.toLowerCase().includes(query),
+          );
+          if (matches.length === 0) {
+            this.appendNotice(`no skills matching "${args.trim()}"`, "dim");
+            return true;
+          }
+          const lines = matches.map((s) => {
+            const desc = s.description ? ` — ${s.description}` : "";
+            return `  ${s.name} (${s.source})${desc}`;
+          });
+          this.appendNotice(lines.join("\n"), "dim");
+          return true;
+        }
+        const names = this.compat.skills.map((s) =>
+          s.source === "pile" ? s.name : `${s.name} [${s.source}]`,
+        );
+        this.appendNotice(`skills (${names.length}): ${names.join(" · ")}`, "dim");
         return true;
       }
 

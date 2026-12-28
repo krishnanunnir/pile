@@ -11,6 +11,7 @@ export const BUILTIN_COMMANDS: SlashCommandDef[] = [
   { name: "help", description: "Show available commands and shortcuts" },
   { name: "agent", description: "Switch active ACP agent", hint: "<id>" },
   { name: "agents", description: "List detected ACP agents" },
+  { name: "registry", description: "Show ACP registry status or refresh from official CDN", hint: "[refresh]" },
   { name: "model", description: "Show or change the active model", hint: "[model]" },
   { name: "mode", description: "Show or switch session mode", hint: "[mode]" },
   { name: "config", description: "Show or update session config options", hint: "[id value]" },
@@ -19,12 +20,12 @@ export const BUILTIN_COMMANDS: SlashCommandDef[] = [
   { name: "new", description: "Start a fresh session" },
   { name: "rename", description: "Rename the current session", hint: "<title>" },
   { name: "theme", description: "Show or switch color theme", hint: "[name]" },
-  { name: "skills", description: "List discovered Pi skills" },
+  { name: "skills", description: "List discovered Pile skills (or filter)", hint: "[filter]" },
   { name: "tools", description: "List tool calls in this session" },
   { name: "expand", description: "Expand tool call and thought details" },
   { name: "collapse", description: "Collapse tool call and thought details" },
   { name: "clear", description: "Clear the transcript view" },
-  { name: "quit", description: "Exit pi-lite" },
+  { name: "quit", description: "Exit pile" },
 ];
 
 const SLASH_COMMAND_RE = /^\/([a-zA-Z][\w:-]*)(?:\s+([\s\S]*))?$/;

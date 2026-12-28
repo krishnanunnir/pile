@@ -32,6 +32,7 @@ function parseArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
     cwd: process.cwd(),
     listAgents: false,
+    refreshRegistry: false,
     noSandbox: false,
     noSystemPrompt: false,
     autoApprove: false,
@@ -84,6 +85,9 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === "--list-agents" || arg === "--agents") {
       rejectInlineValue(arg);
       opts.listAgents = true;
+    } else if (arg === "--refresh-registry") {
+      rejectInlineValue(arg);
+      opts.refreshRegistry = true;
     } else if (arg === "-a" || arg === "--agent") {
       opts.agent = takeValue(arg);
     } else if (arg === "--cwd" || arg === "-C") {
@@ -94,6 +98,8 @@ function parseArgs(argv: string[]): CliOptions {
       opts.mode = takeValue(arg);
     } else if (arg === "--theme") {
       opts.theme = takeValue(arg);
+    } else if (arg === "--config-dir") {
+      opts.configDir = path.resolve(takeValue(arg));
     } else if (arg === "-p" || arg === "--prompt" || arg === "--print") {
       opts.prompt = takeValue(arg);
     } else if (arg === "-r" || arg === "--resume") {
@@ -120,22 +126,24 @@ function parseArgs(argv: string[]): CliOptions {
 
 function printHelp(): void {
   const version = getVersion();
-  process.stdout.write(`pi-lite v${version} — Lightweight Pi-like coding agent powered by ACP v1
+  process.stdout.write(`pile v${version} — Standalone terminal coding agent powered by ACP v1
 
 Usage:
-  pi-lite [options] [prompt...]
+  pile [options] [prompt...]
 
 Options:
-  -a, --agent <id>       ACP agent ID or alias (e.g. vibe, claude, codex, gemini, pi)
+  -a, --agent <id>       ACP agent ID or alias (e.g. vibe, claude, codex, gemini, agy, pi)
   -C, --cwd <dir>        Working directory (default: current directory)
   -m, --model <id>       Preferred model value for session config option
       --mode <id>        Initial agent mode ID
-      --theme <name>     Theme name (loads from ~/.pi-lite/themes or ~/pi/agent/themes)
+      --theme <name>     Theme name (loads from ~/.pile/themes or --config-dir)
+      --config-dir <dir> Optional extra config dir (AGENTS.md, skills, agents, themes)
   -p, --prompt <text>    One-shot headless prompt mode (streams to stdout and exits)
   -r, --resume <id>      Resume an existing ACP session ID
-      --list-agents      List discovered ACP agents from T3 registry & local PATH
+      --list-agents      List discovered ACP agents from registry & local PATH
+      --refresh-registry Fetch latest ACP agent registry into ~/.pile/registry.json
       --no-sandbox       Disable fs read/write sandbox for client handlers
-      --no-system-prompt Do not append ~/pi AGENTS.md/TOOLS.md context
+      --no-system-prompt Do not append AGENTS.md/TOOLS.md context
   -y, --auto-approve     Auto-approve agent permission requests
   -v, --version          Print version and exit
   -h, --help             Show this help message
@@ -169,6 +177,24 @@ async function applyInitialOptions(
       process.stderr.write(`Warning: agent does not expose a selectable 'model' config option.\n`);
     }
   }
+}
+
+function validateConfigDir(dir: string | undefined): string | undefined {
+  if (!dir) return undefined;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    const detail = code === "ENOENT" ? `does not exist` : (err as Error).message;
+    process.stderr.write(`Warning: --config-dir '${dir}' ${detail}; ignoring.\n`);
+    return undefined;
+  }
+  if (!stat.isDirectory()) {
+    process.stderr.write(`Warning: --config-dir '${dir}' is not a directory; ignoring.\n`);
+    return undefined;
+  }
+  return dir;
 }
 
 function validateCwd(cwd: string): string | null {
@@ -341,8 +367,21 @@ async function main(): Promise<void> {
     findAgent,
     formatAgentTable,
     pickDefaultAgent,
+    refreshRegistry,
     resolveAgents,
   } = await import("./acp/registry.js");
+
+  if (opts.refreshRegistry) {
+    try {
+      const updated = await refreshRegistry();
+      process.stdout.write(`Updated ACP registry: ${updated.count} agents -> ${updated.path}\n`);
+    } catch (err) {
+      process.stderr.write(`Failed to refresh ACP registry: ${(err as Error).message}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   const agents = resolveAgents();
 
   if (opts.listAgents) {
@@ -357,11 +396,31 @@ async function main(): Promise<void> {
     return;
   }
 
-  const selected = opts.agent ? findAgent(opts.agent, agents) : pickDefaultAgent(agents);
+  const [{ findPileHome, loadPileContext, loadSettings }, { loadTheme }] = await Promise.all([
+    import("./env/config.js"),
+    import("./env/theme.js"),
+  ]);
+  const settings = loadSettings(findPileHome());
+
+  let selected: ResolvedAgent | undefined;
+  if (opts.agent) {
+    selected = findAgent(opts.agent, agents);
+  } else if (settings.defaultAgent) {
+    selected = findAgent(settings.defaultAgent, agents);
+    if (!selected) {
+      process.stderr.write(
+        `Warning: defaultAgent '${settings.defaultAgent}' from settings.json not found; using auto-detected default.\n`,
+      );
+      selected = pickDefaultAgent(agents);
+    }
+  } else {
+    selected = pickDefaultAgent(agents);
+  }
+
   if (!selected) {
     const msg = opts.agent
-      ? `Agent '${opts.agent}' not found. Run 'pi-lite --list-agents' to see discovered ACP agents.`
-      : `No available ACP agents found. Install vibe-acp or another ACP agent, or configure ~/.pi-lite/agents.json.`;
+      ? `Agent '${opts.agent}' not found. Run 'pile --list-agents' to see discovered ACP agents.`
+      : `No available ACP agents found. Install vibe-acp or another ACP agent, or configure ~/.pile/agents.json.`;
     process.stderr.write(msg + "\n");
     process.exitCode = 1;
     return;
@@ -391,12 +450,13 @@ async function main(): Promise<void> {
     headlessPrompt = trimmed;
   }
 
-  const [{ loadPiCompatContext }, { loadTheme }] = await Promise.all([
-    import("./pi-compat/config.js"),
-    import("./pi-compat/theme.js"),
-  ]);
-  const compat = loadPiCompatContext({ cwd: opts.cwd, themeOverride: opts.theme });
-  const theme = loadTheme(compat.themeName, compat.piAgentDir, compat.piLiteDir);
+  const extraConfigDir = validateConfigDir(opts.configDir);
+  const compat = loadPileContext({
+    cwd: opts.cwd,
+    themeOverride: opts.theme,
+    extraConfigDir,
+  });
+  const theme = loadTheme(compat.themeName, compat.pileHome, compat.extraConfigDir);
   const sysAppend = compat.systemPromptAppend.trim() || undefined;
 
   let connected: { client: AcpClient; session: SessionState; needsPromptPrefix: boolean };
@@ -420,15 +480,15 @@ async function main(): Promise<void> {
     return;
   }
 
-  const [{ FileIndex }, { PiLiteApp }] = await Promise.all([
-    import("./pi-compat/files.js"),
+  const [{ FileIndex }, { PileApp }] = await Promise.all([
+    import("./env/files.js"),
     import("./tui/app.js"),
   ]);
   const fileIndex = new FileIndex(opts.cwd);
   void fileIndex.refresh();
 
   let activeClient = connected.client;
-  const app = new PiLiteApp({
+  const app = new PileApp({
     client: connected.client,
     session: connected.session,
     compat,
