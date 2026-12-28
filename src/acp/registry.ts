@@ -132,12 +132,21 @@ function getPlatformKey(): string {
   return `${platform}-${arch}`;
 }
 
+function getPlatformKeys(): string[] {
+  const primary = getPlatformKey();
+  if (process.platform === "linux" && !primary.endsWith("-musl")) {
+    return [primary, `${primary}-musl`];
+  }
+  return [primary];
+}
+
 function getSearchDirs(envPath?: string): string[] {
   const rawPath = envPath !== undefined ? envPath : (process.env.PATH ?? "");
   const dirs = rawPath
     .split(path.delimiter)
     .map((d) => d.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((d) => expandHome(d));
 
   // Only augment with ~/.local/bin when caller didn't override envPath.
   if (envPath === undefined) {
@@ -189,7 +198,12 @@ function readJsonFile(filePath: string): unknown {
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     return JSON.parse(raw) as unknown;
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`Warning: failed to load ${filePath}: ${msg}\n`);
+    }
     return undefined;
   }
 }
@@ -237,15 +251,29 @@ export function loadCustomAgents(
   );
 }
 
+function resolveBinarySpec(
+  entry: RegistryAgent,
+  platformKeys: string[],
+): { archive?: string; cmd?: string; args?: string[]; env?: Record<string, string> } | undefined {
+  const binaries = entry.distribution?.binary;
+  if (!binaries) return undefined;
+  for (const key of platformKeys) {
+    if (binaries[key]) {
+      return binaries[key];
+    }
+  }
+  return undefined;
+}
+
 function resolveRegistryAgent(
   entry: RegistryAgent,
   searchDirs: string[],
-  platformKey: string,
+  platformKeys: string[],
   npxPath: string | undefined,
   uvxPath: string | undefined,
 ): ResolvedAgent {
   const known = KNOWN_AGENTS[entry.id];
-  const binSpec = entry.distribution?.binary?.[platformKey];
+  const binSpec = resolveBinarySpec(entry, platformKeys);
   const npxSpec = entry.distribution?.npx;
   const uvxSpec = entry.distribution?.uvx;
 
@@ -254,10 +282,7 @@ function resolveRegistryAgent(
     for (const binName of known.binaries) {
       const binPath = findExecutable(binName, searchDirs);
       if (binPath) {
-        const args =
-          known.binaryArgs ??
-          binSpec?.args ??
-          (entry.id === "gemini" ? (npxSpec?.args ?? ["--acp"]) : []);
+        const args = binSpec?.args ?? npxSpec?.args ?? known.binaryArgs ?? [];
         return {
           id: entry.id,
           name: entry.name,
@@ -400,14 +425,19 @@ function resolveCustomAgent(
     ? `custom: ${command}${args.length ? ` ${args.join(" ")}` : ""}`
     : `unavailable: custom command not found (${custom.command})`;
 
+  const env =
+    existing?.env || custom.env
+      ? { ...existing?.env, ...custom.env }
+      : undefined;
+
   return {
     id: custom.id,
     name: custom.name ?? existing?.name ?? custom.id,
-    version: existing?.version,
+    version: undefined,
     description: custom.description ?? existing?.description,
     command,
     args,
-    env: custom.env ? { ...custom.env } : undefined,
+    env,
     source: "custom",
     available,
     launchHint,
@@ -427,7 +457,7 @@ export function resolveAgents(opts?: {
   envPath?: string;
 }): ResolvedAgent[] {
   const searchDirs = getSearchDirs(opts?.envPath);
-  const platformKey = getPlatformKey();
+  const platformKeys = getPlatformKeys();
   const npxPath = findExecutable("npx", searchDirs);
   const uvxPath = findExecutable("uvx", searchDirs);
 
@@ -437,22 +467,26 @@ export function resolveAgents(opts?: {
   for (const entry of registryEntries) {
     resolvedMap.set(
       entry.id,
-      resolveRegistryAgent(entry, searchDirs, platformKey, npxPath, uvxPath),
+      resolveRegistryAgent(entry, searchDirs, platformKeys, npxPath, uvxPath),
     );
   }
 
-  // Synthesize known agents that are absent from the registry when a local binary exists.
+  // Synthesize known agents that are absent from the registry when a local binary exists
+  // (or a known fallback npx package like pi-acp is runnable via npx).
   for (const known of Object.values(KNOWN_AGENTS)) {
     if (known.id === "vibe-acp") continue; // canonical id is mistral-vibe
     if (resolvedMap.has(known.id)) continue;
     const candidate = resolveRegistryAgent(
       { id: known.id, name: known.name, description: known.description },
       searchDirs,
-      platformKey,
+      platformKeys,
       npxPath,
       uvxPath,
     );
-    if (candidate.available && candidate.source === "local") {
+    if (
+      candidate.available &&
+      (candidate.source === "local" || Boolean(known.fallbackNpxPackage))
+    ) {
       resolvedMap.set(known.id, candidate);
     }
   }

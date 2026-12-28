@@ -11,12 +11,13 @@ import {
   matchSlashCommands,
   parseSlashCommand,
 } from "../src/tui/commands.js";
-import { FooterBar, getGitStatus, renderFooterLine } from "../src/tui/footer.js";
+import { FooterBar, getGitStatus, getGitStatusAsync, renderFooterLine } from "../src/tui/footer.js";
 import {
   formatDuration,
   renderDiffLines,
   renderPermissionPrompt,
   renderToolLine,
+  sanitizeTerminalText,
   summarizeToolCall,
 } from "../src/tui/tool-view.js";
 
@@ -68,6 +69,9 @@ describe("tool-view: formatDuration", () => {
   it("formats sub-second, seconds, and minutes", () => {
     assert.equal(formatDuration(0), "0ms");
     assert.equal(formatDuration(-50), "0ms");
+    assert.equal(formatDuration(Number.NaN), "0ms");
+    assert.equal(formatDuration(Number.NEGATIVE_INFINITY), "0ms");
+    assert.equal(formatDuration(Number.POSITIVE_INFINITY), "0ms");
     assert.equal(formatDuration(420), "420ms");
     assert.equal(formatDuration(999), "999ms");
     assert.equal(formatDuration(1000), "1.0s");
@@ -76,6 +80,29 @@ describe("tool-view: formatDuration", () => {
     assert.equal(formatDuration(60000), "1m 00s");
     assert.equal(formatDuration(65000), "1m 05s");
     assert.equal(formatDuration(125400), "2m 05s");
+  });
+});
+
+describe("tool-view: sanitizeTerminalText", () => {
+  it("strips CSI, OSC, DCS, APC, PM, SOS, C1, BEL, and normalizes CR/tabs", () => {
+    const hostile =
+      "ok\x1b[31mred\x1b[0m" +
+      "\x1b]52;c;ZGVhZGJlZWY=\x07" +
+      "\x1b]0;title\x1b\\" +
+      "\x1bP1;2qDCSBODY\x1b\\" +
+      "\x1b_APCBODY\x1b\\" +
+      "\x1b^PMBODY\x1b\\" +
+      "\x1bXSOSBODY\x1b\\" +
+      "\x9b2J" +
+      "\x9d52;c;abc\x9c" +
+      "\x07\x08\r\nline2\tindented\rline3";
+
+    const multi = sanitizeTerminalText(hostile, { multiline: true });
+    assert.equal(multi, "okred\nline2  indented\nline3");
+
+    const single = sanitizeTerminalText(hostile, { multiline: false });
+    assert.equal(single, "okred line2 indented line3");
+    assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(single));
   });
 });
 
@@ -106,6 +133,22 @@ describe("tool-view: summarizeToolCall", () => {
     const running = summarizeToolCall(makeTool({ status: "in_progress" }));
     assert.equal(running.statusGlyph, "⋯");
   });
+
+  it("handles regex metacharacters in tool.name without throwing", () => {
+    for (const name of ["a(b", "[foo", "a+b*c?", "ns\\tool", "end$"]) {
+      const summary = summarizeToolCall(
+        makeTool({
+          kind: undefined,
+          name,
+          title: `${name} target-value`,
+          locations: [],
+          rawInput: undefined,
+        }),
+      );
+      assert.equal(typeof summary.verb, "string");
+      assert.equal(typeof summary.target, "string");
+    }
+  });
 });
 
 describe("tool-view: renderDiffLines", () => {
@@ -129,6 +172,59 @@ describe("tool-view: renderDiffLines", () => {
     assert.ok(stripTerminalSequences(lines[5]).includes("more diff lines"));
     for (const l of lines) {
       assert.ok(visibleWidth(l) <= 32, `line too wide: ${visibleWidth(l)} > 32`);
+    }
+  });
+
+  it("produces minimal diff for 201-line file with a single-line edit", () => {
+    const oldLines = Array.from({ length: 201 }, (_, i) => `line ${i + 1}`);
+    const newLines = [...oldLines];
+    newLines.splice(100, 0, "inserted line");
+    const lines = renderDiffLines(oldLines.join("\n"), newLines.join("\n"), identityTheme, 80, 16);
+    const plain = lines.map((l) => stripTerminalSequences(l));
+    assert.ok(plain.some((l) => l.includes("+ inserted line")));
+    // Shifted lines after line 100 must NOT be rendered as del+add.
+    assert.ok(!plain.some((l) => l.startsWith("  - ")));
+    assert.ok(plain.filter((l) => l.startsWith("  + ")).length === 1);
+  });
+
+  it("normalizes standalone CR and strips escape sequences in diffs and tool output", () => {
+    const diff = renderDiffLines(
+      "a\rb\x1b]52;c;evil\x07",
+      "a\rc\x1b[2J\x9b31m",
+      identityTheme,
+      80,
+      16,
+    );
+    for (const l of diff) {
+      const plain = stripTerminalSequences(l);
+      assert.ok(!plain.includes("\r"));
+      assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(plain));
+      assert.ok(!l.includes("52;c;evil"));
+      assert.ok(!l.includes("\x1b[2J"));
+    }
+    const plainDiff = diff.map((l) => stripTerminalSequences(l));
+    assert.ok(plainDiff.some((l) => l.includes("- b")));
+    assert.ok(plainDiff.some((l) => l.includes("+ c")));
+
+    const tool = makeTool({
+      kind: "execute",
+      status: "failed",
+      title: "Run\x1b]52;c;x\x07\nbad",
+      locations: [],
+      content: [
+        {
+          type: "content",
+          content: { type: "text", text: "out\x1bPabc\x1b\\\x9b2J\rboom" },
+        },
+      ],
+    });
+    const rendered = renderToolLine(tool, identityTheme, 80, true);
+    for (const l of rendered) {
+      assert.ok(!l.includes("DCS"));
+      assert.ok(!l.includes("52;c;x"));
+      assert.ok(!l.includes("\x1b[2J"));
+      assert.ok(!l.includes("\x9b"));
+      assert.ok(!stripTerminalSequences(l).includes("\r"));
     }
   });
 });
@@ -228,6 +324,48 @@ describe("tool-view: renderPermissionPrompt", () => {
     for (const l of narrow) {
       assert.ok(visibleWidth(l) <= 32, `narrow width ${visibleWidth(l)} > 32`);
     }
+
+    // Very narrow widths (< 14) must preserve right borders and never exceed width.
+    for (const w of [13, 12, 10, 6, 4, 3, 2, 1]) {
+      const tiny = renderPermissionPrompt(req, 0, identityTheme, w);
+      for (const l of tiny) {
+        const plain = stripTerminalSequences(l);
+        assert.ok(visibleWidth(l) <= w, `tiny width ${w}: got ${visibleWidth(l)} (${plain})`);
+        if (w >= 4) {
+          assert.ok(
+            plain.endsWith("╮") || plain.endsWith("│") || plain.endsWith("╯"),
+            `missing right border at width ${w}: ${JSON.stringify(plain)}`,
+          );
+        }
+      }
+    }
+
+    // Queue indicator + sanitization of embedded newlines and escape sequences
+    const hostileReq: PermissionRequestEvent = {
+      id: "perm-2",
+      sessionId: "s1",
+      title: "Run\nfake row\x1b[2J",
+      kind: "exec\nute\x07",
+      locations: [{ path: "/repo/a\nb\x1b]0;hi\x07" }],
+      options: [
+        {
+          optionId: "o1",
+          name: "Allow\nline2",
+          kind: "allow\n_once" as PermissionRequestEvent["options"][number]["kind"],
+        },
+      ],
+      resolve: () => {},
+    };
+    const queued = renderPermissionPrompt(hostileReq, 0, identityTheme, 60, 3);
+    const queuedPlain = queued.map((l) => stripTerminalSequences(l));
+    assert.ok(queuedPlain[0].includes("[1/3]"));
+    // Exactly 1 top + 1 title + 1 location + 1 option + 1 footer + 1 bottom = 6 rows (no split rows!)
+    assert.equal(queuedPlain.length, 6);
+    for (const l of queued) {
+      assert.ok(!l.includes("\x1b[2J"));
+      assert.ok(!l.includes("\x07"));
+      assert.ok(!stripTerminalSequences(l).includes("\r"));
+    }
   });
 });
 
@@ -267,12 +405,51 @@ describe("footer: renderFooterLine & git status", () => {
     assert.ok(!narrow40.includes("ctx 42%"));
   });
 
-  it("reads git branch and dirty state safely", () => {
+  it("omits NaN, Infinity, and negative cost or context token values", () => {
+    const badInfo = {
+      cwd: "/repo",
+      dirty: false,
+      agentId: "vibe",
+      usedTokens: Number.NaN,
+      maxTokens: 100_000,
+      costAmount: Number.NaN,
+    };
+    const badPlain = stripTerminalSequences(renderFooterLine(badInfo, identityTheme, 120));
+    assert.ok(!badPlain.includes("NaN"));
+    assert.ok(!badPlain.includes("ctx"));
+    assert.ok(!badPlain.includes("$"));
+
+    const infPlain = stripTerminalSequences(
+      renderFooterLine(
+        { ...badInfo, usedTokens: Number.POSITIVE_INFINITY, costAmount: Number.POSITIVE_INFINITY },
+        identityTheme,
+        120,
+      ),
+    );
+    assert.ok(!infPlain.includes("Infinity"));
+    assert.ok(!infPlain.includes("ctx"));
+    assert.ok(!infPlain.includes("$"));
+
+    const negPlain = stripTerminalSequences(
+      renderFooterLine(
+        { ...badInfo, usedTokens: -10, costAmount: -0.5 },
+        identityTheme,
+        120,
+      ),
+    );
+    assert.ok(!negPlain.includes("ctx"));
+    assert.ok(!negPlain.includes("$"));
+  });
+
+  it("reads git branch, detached HEAD, and dirty state safely (sync & async)", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-git-test-"));
     try {
       const nonGit = getGitStatus(tmp);
       assert.equal(nonGit.branch, undefined);
       assert.equal(nonGit.dirty, false);
+      const nonGitAsync = await getGitStatusAsync(tmp);
+      assert.equal(nonGitAsync.branch, undefined);
+      assert.equal(nonGitAsync.dirty, false);
 
       execFileSync("git", ["init", "-b", "main"], { cwd: tmp, stdio: "ignore" });
       execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmp, stdio: "ignore" });
@@ -284,15 +461,41 @@ describe("footer: renderFooterLine & git status", () => {
 
       execFileSync("git", ["add", "."], { cwd: tmp, stdio: "ignore" });
       execFileSync("git", ["commit", "-m", "init"], { cwd: tmp, stdio: "ignore" });
-      const clean = getGitStatus(tmp);
+      const clean = await getGitStatusAsync(tmp);
       assert.equal(clean.branch, "main");
       assert.equal(clean.dirty, false);
 
-      const bar = new FooterBar({ cwd: tmp, dirty: false, agentId: "vibe" }, identityTheme);
+      // Detached HEAD
+      execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: tmp, stdio: "ignore" });
+      const detached = await getGitStatusAsync(tmp);
+      assert.equal(detached.branch, "HEAD");
+      assert.equal(detached.dirty, false);
+
+      // Async FooterBar polling + dispose()
+      let changeCount = 0;
+      const bar = new FooterBar({ cwd: tmp, dirty: false, agentId: "vibe" }, identityTheme, () => {
+        changeCount++;
+      });
+      // Wait briefly for the async initial poll to complete.
+      await new Promise((r) => setTimeout(r, 250));
       const rendered = bar.render(80);
       assert.equal(rendered.length, 1);
-      assert.ok(stripTerminalSequences(rendered[0]).includes("main"));
+      assert.ok(stripTerminalSequences(rendered[0]).includes("HEAD"));
       assert.ok(visibleWidth(rendered[0]) <= 80);
+      assert.ok(changeCount >= 1);
+
+      // Switching cwd to non-repo clears branch cleanly.
+      const nonRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-nongit-"));
+      try {
+        bar.update({ cwd: nonRepoDir });
+        assert.equal(bar.getInfo().branch, undefined);
+        await new Promise((r) => setTimeout(r, 200));
+        assert.equal(bar.getInfo().branch, undefined);
+        assert.equal(bar.getInfo().dirty, false);
+      } finally {
+        fs.rmSync(nonRepoDir, { recursive: true, force: true });
+      }
+
       bar.dispose();
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

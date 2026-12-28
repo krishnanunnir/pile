@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
+import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import type {
@@ -8,6 +9,7 @@ import type {
   ContentBlock,
   Implementation,
   InitializeResponse,
+  LoadSessionRequest,
   NewSessionRequest,
   PermissionOption,
   RequestPermissionRequest,
@@ -33,6 +35,10 @@ const CLIENT_NAME = "pi-lite";
 const CLIENT_VERSION = "0.1.0";
 const CLOSE_SIGTERM_TIMEOUT_MS = 1500;
 const CLOSE_SIGKILL_TIMEOUT_MS = 500;
+const MAX_STDERR_RING_LINES = 20;
+const MAX_STDERR_LINE_CHARS = 512;
+const MAX_STDERR_REMAINDER_CHARS = 64 * 1024;
+const STDERR_DRAIN_TIMEOUT_MS = 150;
 
 export interface AcpClientOptions {
   autoApprove?: boolean;
@@ -67,6 +73,24 @@ function pickAutoApproveOption(options: PermissionOption[]): PermissionOption | 
   );
 }
 
+function signalChildProcess(
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+): void {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  if (child.pid && process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Process group may not exist; fall back to direct child kill.
+    }
+  }
+  child.kill(signal);
+}
+
 /**
  * Stateful ACP v1 client managing a single spawned agent subprocess,
  * sandboxed fs/terminal handlers, session state, updates, and permissions.
@@ -80,6 +104,7 @@ export class AcpClient extends EventEmitter {
   private readonly terminals: TerminalManager;
   private readonly sessions = new Map<string, SessionState>();
   private readonly pendingPermissions = new Map<string, (optionId: string | null) => void>();
+  private readonly inFlightPrompts = new Map<string, number>();
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private connection: ClientConnection | null = null;
@@ -87,6 +112,7 @@ export class AcpClient extends EventEmitter {
   private agentInfo: Implementation | undefined;
   private permissionCounter = 0;
   private stderrRemainder = "";
+  private stderrLines: string[] = [];
   private closePromise: Promise<void> | null = null;
 
   constructor(
@@ -100,7 +126,7 @@ export class AcpClient extends EventEmitter {
     this.autoApprove = opts?.autoApprove ?? false;
     this.extraEnv = opts?.extraEnv;
     this.fsHandlers = createFsHandlers(sandbox);
-    this.terminals = new TerminalManager(sandbox.cwd);
+    this.terminals = new TerminalManager(sandbox.cwd, sandbox);
   }
 
   emitEvent(ev: AcpEvent): void {
@@ -156,10 +182,49 @@ export class AcpClient extends EventEmitter {
     return this.connection;
   }
 
+  private recordStderrLine(line: string): void {
+    const ringLine =
+      line.length > MAX_STDERR_LINE_CHARS
+        ? `${line.slice(0, MAX_STDERR_LINE_CHARS)}...`
+        : line;
+    this.stderrLines.push(ringLine);
+    if (this.stderrLines.length > MAX_STDERR_RING_LINES) {
+      this.stderrLines.shift();
+    }
+    this.emitEvent({ type: "stderr", line });
+  }
+
+  private formatErrorWithStderr(err: unknown): Error {
+    const base = err instanceof Error ? err : new Error(String(err));
+    if (this.stderrLines.length === 0) {
+      return base;
+    }
+    const suffix = `\nRecent stderr:\n${this.stderrLines.join("\n")}`;
+    return new Error(`${base.message}${suffix}`, { cause: base });
+  }
+
+  private closeConnection(): void {
+    const conn = this.connection;
+    this.connection = null;
+    if (conn) {
+      try {
+        conn.close();
+      } catch {
+        // Ignore errors when closing an already-closed connection.
+      }
+    }
+  }
+
   async start(): Promise<InitializeResponse> {
+    if (this.closePromise) {
+      throw new Error("AcpClient has been closed and cannot be restarted");
+    }
     if (this.connection) {
       throw new Error("AcpClient is already started");
     }
+
+    this.stderrLines = [];
+    this.stderrRemainder = "";
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -171,16 +236,23 @@ export class AcpClient extends EventEmitter {
       cwd: this.sandbox.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
     this.child = child;
 
     let spawnError: Error | null = null;
-    let rejectSpawn!: (err: Error) => void;
-    const spawnFailed = new Promise<never>((_resolve, reject) => {
-      rejectSpawn = reject;
+    let initSettled = false;
+    let rejectStart!: (err: Error) => void;
+    const startFailed = new Promise<never>((_resolve, reject) => {
+      rejectStart = reject;
     });
     // Prevent unhandled rejection if initialize finishes or fails via another path.
-    spawnFailed.catch(() => {});
+    startFailed.catch(() => {});
+
+    let resolveStderrClosed!: () => void;
+    const stderrClosed = new Promise<void>((resolve) => {
+      resolveStderrClosed = resolve;
+    });
 
     child.stdin.on("error", (err: NodeJS.ErrnoException) => {
       if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
@@ -195,25 +267,45 @@ export class AcpClient extends EventEmitter {
       const lines = this.stderrRemainder.split(/\r?\n/);
       this.stderrRemainder = lines.pop() ?? "";
       for (const line of lines) {
-        this.emitEvent({ type: "stderr", line });
+        this.recordStderrLine(line);
+      }
+      while (this.stderrRemainder.length > MAX_STDERR_REMAINDER_CHARS) {
+        const slice = this.stderrRemainder.slice(0, MAX_STDERR_REMAINDER_CHARS);
+        this.stderrRemainder = this.stderrRemainder.slice(MAX_STDERR_REMAINDER_CHARS);
+        this.recordStderrLine(slice);
       }
     });
     child.stderr.on("end", () => {
       if (this.stderrRemainder.length > 0) {
         const line = this.stderrRemainder;
         this.stderrRemainder = "";
-        this.emitEvent({ type: "stderr", line });
+        this.recordStderrLine(line);
       }
+      resolveStderrClosed();
+    });
+    child.stderr.on("close", () => {
+      resolveStderrClosed();
     });
 
     child.on("error", (err) => {
       spawnError = err;
-      rejectSpawn(err);
+      if (!initSettled) {
+        rejectStart(err);
+      }
       this.emitEvent({ type: "error", error: err });
     });
 
     child.on("exit", (code, signal) => {
+      if (!initSettled) {
+        const detail =
+          signal != null
+            ? `Agent process exited with signal ${signal} before initialize completed`
+            : `Agent process exited with code ${code} before initialize completed`;
+        rejectStart(new Error(detail));
+      }
       this.cancelAllPermissions();
+      this.terminals.cleanup();
+      this.closeConnection();
       this.emitEvent({ type: "exit", code, signal });
     });
 
@@ -244,8 +336,8 @@ export class AcpClient extends EventEmitter {
       .onRequest(acp.methods.client.terminal.release, ({ params }) =>
         this.terminals.release(params),
       )
-      .onRequest(acp.methods.client.session.requestPermission, ({ params }) =>
-        this.handlePermissionRequest(params),
+      .onRequest(acp.methods.client.session.requestPermission, ({ params, signal }) =>
+        this.handlePermissionRequest(params, signal),
       )
       .onNotification(acp.methods.client.session.update, ({ params }) => {
         this.handleSessionUpdate(params);
@@ -253,6 +345,10 @@ export class AcpClient extends EventEmitter {
       .connect(stream);
 
     this.connection = connection;
+    connection.closed.then(
+      () => this.cancelAllPermissions(),
+      () => this.cancelAllPermissions(),
+    );
 
     if (spawnError) {
       await this.close();
@@ -266,18 +362,33 @@ export class AcpClient extends EventEmitter {
           clientCapabilities: {
             fs: { readTextFile: true, writeTextFile: true },
             terminal: true,
+            session: {
+              notices: {},
+              configOptions: { boolean: {} },
+            },
           },
           clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
         }),
-        spawnFailed,
+        startFailed,
       ]);
 
+      initSettled = true;
       this.agentCapabilities = initRes.agentCapabilities;
       this.agentInfo = initRes.agentInfo ?? undefined;
       return initRes;
     } catch (err) {
+      initSettled = true;
+      // Allow any final stderr bytes written right before exit to drain.
+      await Promise.race([
+        stderrClosed,
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, STDERR_DRAIN_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      const enriched = this.formatErrorWithStderr(err);
       await this.close();
-      throw err;
+      throw enriched;
     }
   }
 
@@ -316,13 +427,27 @@ export class AcpClient extends EventEmitter {
     return session;
   }
 
-  async loadSession(params: { sessionId: string; cwd: string }): Promise<SessionState> {
+  async loadSession(params: {
+    sessionId: string;
+    cwd: string;
+    systemPromptAppend?: string;
+  }): Promise<SessionState> {
+    if (this.agentCapabilities?.loadSession !== true) {
+      throw new Error("Agent does not support session/load capability");
+    }
     const conn = this.requireConnection();
-    const res = await conn.agent.request(acp.methods.agent.session.load, {
+    const request: LoadSessionRequest = {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: [],
-    });
+    };
+    if (params.systemPromptAppend && this.supportsSystemPrompt()) {
+      request.systemPrompt = {
+        mode: "append",
+        content: [{ type: "text", text: params.systemPromptAppend }],
+      };
+    }
+    const res = await conn.agent.request(acp.methods.agent.session.load, request);
     const session = this.ensureSession(params.sessionId, params.cwd);
     if (res && typeof res === "object") {
       if (res.modes) {
@@ -363,18 +488,36 @@ export class AcpClient extends EventEmitter {
 
     const blocks: ContentBlock[] = [{ type: "text", text }];
     if (resources) {
+      const supportsEmbedded =
+        this.agentCapabilities?.promptCapabilities?.embeddedContext === true;
       for (const r of resources) {
-        blocks.push({
-          type: "resource",
-          resource: {
+        if (supportsEmbedded) {
+          blocks.push({
+            type: "resource",
+            resource: {
+              uri: r.uri,
+              text: r.text,
+              ...(r.mimeType ? { mimeType: r.mimeType } : {}),
+            },
+          });
+        } else if (r.text.length > 0) {
+          blocks.push({
+            type: "text",
+            text: `--- ${r.uri} ---\n${r.text}`,
+          });
+        } else {
+          blocks.push({
+            type: "resource_link",
             uri: r.uri,
-            text: r.text,
+            name: path.basename(r.uri) || r.uri,
             ...(r.mimeType ? { mimeType: r.mimeType } : {}),
-          },
-        });
+          });
+        }
       }
     }
 
+    const active = this.inFlightPrompts.get(sessionId) ?? 0;
+    this.inFlightPrompts.set(sessionId, active + 1);
     session.busy = true;
     try {
       const res = await conn.agent.request(acp.methods.agent.session.prompt, {
@@ -383,7 +526,13 @@ export class AcpClient extends EventEmitter {
       });
       return { stopReason: res.stopReason };
     } finally {
-      session.busy = false;
+      const remaining = (this.inFlightPrompts.get(sessionId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.inFlightPrompts.delete(sessionId);
+        session.busy = false;
+      } else {
+        this.inFlightPrompts.set(sessionId, remaining);
+      }
     }
   }
 
@@ -418,6 +567,9 @@ export class AcpClient extends EventEmitter {
   }
 
   async setTitle(sessionId: string, title: string): Promise<void> {
+    if (this.agentCapabilities?.sessionCapabilities?.title == null) {
+      throw new Error("Agent does not support session/set_title capability");
+    }
     const conn = this.requireConnection();
     const res = await conn.agent.request(acp.methods.agent.session.setTitle, {
       sessionId,
@@ -502,8 +654,12 @@ export class AcpClient extends EventEmitter {
         if (update.kind != null) tool.kind = update.kind;
         if (update.status != null) {
           tool.status = update.status;
-          if (isTerminalToolStatus(update.status) && tool.finishedAt === undefined) {
-            tool.finishedAt = now;
+          if (isTerminalToolStatus(update.status)) {
+            if (tool.finishedAt === undefined) {
+              tool.finishedAt = now;
+            }
+          } else {
+            delete tool.finishedAt;
           }
         }
         if (update.content != null) {
@@ -583,7 +739,12 @@ export class AcpClient extends EventEmitter {
 
   private async handlePermissionRequest(
     params: RequestPermissionRequest,
+    signal?: AbortSignal,
   ): Promise<RequestPermissionResponse> {
+    if (this.closePromise || signal?.aborted) {
+      return { outcome: { outcome: "cancelled" } };
+    }
+
     if (this.autoApprove) {
       const chosen = pickAutoApproveOption(params.options);
       if (chosen) {
@@ -592,17 +753,30 @@ export class AcpClient extends EventEmitter {
       return { outcome: { outcome: "cancelled" } };
     }
 
+    if (this.listenerCount("event") === 0) {
+      return { outcome: { outcome: "cancelled" } };
+    }
+
     const id = `perm-${++this.permissionCounter}-${Date.now().toString(36)}`;
     const optionId = await new Promise<string | null>((resolve) => {
       let settled = false;
+      const onAbort = () => done(null);
       const done = (choice: string | null) => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener("abort", onAbort);
         this.pendingPermissions.delete(id);
         resolve(choice);
       };
 
       this.pendingPermissions.set(id, done);
+      if (signal) {
+        if (signal.aborted) {
+          done(null);
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
 
       const request: PermissionRequestEvent = {
         id,
@@ -641,17 +815,8 @@ export class AcpClient extends EventEmitter {
 
     this.closePromise = (async () => {
       this.cancelAllPermissions();
-      this.terminals.cleanup();
-
-      const conn = this.connection;
-      this.connection = null;
-      if (conn) {
-        try {
-          conn.close();
-        } catch {
-          // Ignore errors when closing an already-closed connection.
-        }
-      }
+      await this.terminals.cleanupAndWait(CLOSE_SIGTERM_TIMEOUT_MS);
+      this.closeConnection();
 
       const child = this.child;
       this.child = null;
@@ -687,7 +852,7 @@ export class AcpClient extends EventEmitter {
         });
 
       try {
-        child.kill("SIGTERM");
+        signalChildProcess(child, "SIGTERM");
       } catch {
         return;
       }
@@ -695,7 +860,7 @@ export class AcpClient extends EventEmitter {
       const exitedGracefully = await waitForChildExit(CLOSE_SIGTERM_TIMEOUT_MS);
       if (!exitedGracefully) {
         try {
-          child.kill("SIGKILL");
+          signalChildProcess(child, "SIGKILL");
         } catch {
           return;
         }

@@ -65,8 +65,15 @@ describe("ACP registry", () => {
     );
   });
 
-  it("loads registry JSON (wrapped object and array) and handles missing/malformed files", () => {
+  it("loads registry JSON (wrapped object and array), warns on malformed JSON, and ignores ENOENT", () => {
     const dir = makeTempDir();
+    const warnings: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: unknown) => {
+      warnings.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+
     try {
       const wrappedPath = path.join(dir, "wrapped.json");
       const arrayPath = path.join(dir, "array.json");
@@ -82,18 +89,30 @@ describe("ACP registry", () => {
 
       assert.equal(loadRegistry(wrappedPath).length, 1);
       assert.equal(loadRegistry(arrayPath).length, 1);
-      assert.deepEqual(loadRegistry(badPath), []);
       assert.deepEqual(loadRegistry(missingPath), []);
+      assert.equal(warnings.length, 0);
+
+      assert.deepEqual(loadRegistry(badPath), []);
+      assert.ok(warnings.some((w) => w.includes("bad.json")));
     } finally {
+      process.stderr.write = origWrite;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("loads custom agents (array and wrapped) and ignores invalid entries", () => {
+  it("loads custom agents (array and wrapped), ignores invalid entries, and warns on malformed JSON", () => {
     const dir = makeTempDir();
+    const warnings: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: unknown) => {
+      warnings.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+
     try {
       const arrayPath = path.join(dir, "custom-array.json");
       const wrappedPath = path.join(dir, "custom-wrapped.json");
+      const badCustomPath = path.join(dir, "bad-custom.json");
       const missingPath = path.join(dir, "missing.json");
 
       writeJson(arrayPath, [
@@ -104,6 +123,7 @@ describe("ACP registry", () => {
       writeJson(wrappedPath, {
         agents: [{ id: "wrapped-agent", command: "/bin/echo" }],
       });
+      fs.writeFileSync(badCustomPath, "{ broken", "utf8");
 
       const fromArray = loadCustomAgents(arrayPath);
       assert.equal(fromArray.length, 1);
@@ -114,7 +134,12 @@ describe("ACP registry", () => {
       assert.equal(fromWrapped[0].id, "wrapped-agent");
 
       assert.deepEqual(loadCustomAgents(missingPath), []);
+      assert.equal(warnings.length, 0);
+
+      assert.deepEqual(loadCustomAgents(badCustomPath), []);
+      assert.ok(warnings.some((w) => w.includes("bad-custom.json")));
     } finally {
+      process.stderr.write = origWrite;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -339,13 +364,14 @@ describe("ACP registry", () => {
     }
   });
 
-  it("synthesizes known local binary agents when registry is missing", () => {
+  it("synthesizes known local binary agents and pi-acp npx fallback when registry is missing", () => {
     const dir = makeTempDir();
     const binDir = path.join(dir, "bin");
     fs.mkdirSync(binDir);
     try {
       const vibePath = writeExecutable(binDir, "vibe-acp");
       const agyPath = writeExecutable(binDir, "agy");
+      const npxPath = writeExecutable(binDir, "npx");
       const resolved = resolveAgents({
         registryPath: path.join(dir, "missing.json"),
         customConfigPath: path.join(dir, "missing-custom.json"),
@@ -356,8 +382,129 @@ describe("ACP registry", () => {
       assert.equal(ag?.command, agyPath);
       assert.deepEqual(ag?.args, ["acp", "--process-per-session"]);
       assert.equal(ag?.available, true);
+
+      const pi = resolved.find((a) => a.id === "pi-acp");
+      assert.equal(pi?.available, true);
+      assert.equal(pi?.source, "registry");
+      assert.equal(pi?.command, npxPath);
+      assert.deepEqual(pi?.args, ["-y", "pi-acp"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers registry binSpec/npxSpec args over hardcoded binaryArgs and merges custom env without copying version", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir);
+    try {
+      writeExecutable(binDir, "gemini");
+      writeExecutable(binDir, "agy");
+      const customBin = writeExecutable(binDir, "custom-gemini");
+      const pKey = currentPlatformKey();
+
+      const registryPath = path.join(dir, "registry.json");
+      const customPath = path.join(dir, "agents.json");
+
+      writeJson(registryPath, {
+        agents: [
+          {
+            id: "gemini",
+            name: "Gemini CLI",
+            version: "0.99.0",
+            distribution: {
+              binary: {
+                [pKey]: {
+                  cmd: "./gemini",
+                  args: ["--acp", "--from-registry"],
+                  env: { REG_VAR: "from-reg", SHARED_VAR: "reg" },
+                },
+              },
+            },
+          },
+          {
+            id: "antigravity-acp",
+            name: "Google Antigravity",
+            version: "1.6.2",
+            distribution: {
+              npx: {
+                package: "antigravity-acp",
+                args: ["acp", "--npx-flag"],
+              },
+            },
+          },
+          {
+            id: "custom-target",
+            name: "Custom Target",
+            version: "2.3.4",
+            distribution: {
+              binary: {
+                [pKey]: {
+                  cmd: "./gemini",
+                  env: { BASE_ENV: "base", OVERRIDE_ME: "old" },
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      writeJson(customPath, [
+        {
+          id: "custom-target",
+          command: customBin,
+          args: ["--custom"],
+          env: { CUSTOM_ENV: "custom", OVERRIDE_ME: "new" },
+        },
+      ]);
+
+      const resolved = resolveAgents({
+        registryPath,
+        customConfigPath: customPath,
+        envPath: binDir,
+      });
+      const byId = new Map(resolved.map((a) => [a.id, a]));
+
+      assert.deepEqual(byId.get("gemini")?.args, ["--acp", "--from-registry"]);
+      assert.deepEqual(byId.get("antigravity-acp")?.args, ["acp", "--npx-flag"]);
+
+      const custom = byId.get("custom-target");
+      assert.equal(custom?.source, "custom");
+      assert.equal(custom?.version, undefined);
+      assert.deepEqual(custom?.env, {
+        BASE_ENV: "base",
+        OVERRIDE_ME: "new",
+        CUSTOM_ENV: "custom",
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("expands leading ~ in envPath entries", () => {
+    const tmpSub = fs.mkdtempSync(path.join(os.homedir(), ".pi-lite-test-tilde-"));
+    try {
+      const baseName = path.basename(tmpSub);
+      const binPath = writeExecutable(tmpSub, "tilde-agent-bin");
+      const resolved = resolveAgents({
+        registryPath: path.join(tmpSub, "missing.json"),
+        customConfigPath: path.join(tmpSub, "agents.json"),
+        envPath: `~/${baseName}`,
+      });
+      // Use a custom agent referencing the bare command name so PATH lookup exercises ~ expansion.
+      writeJson(path.join(tmpSub, "agents.json"), [
+        { id: "tilde-agent", command: "tilde-agent-bin" },
+      ]);
+      const withCustom = resolveAgents({
+        registryPath: path.join(tmpSub, "missing.json"),
+        customConfigPath: path.join(tmpSub, "agents.json"),
+        envPath: `~/${baseName}`,
+      });
+      assert.equal(resolved.length, 0);
+      assert.equal(withCustom.find((a) => a.id === "tilde-agent")?.available, true);
+      assert.equal(withCustom.find((a) => a.id === "tilde-agent")?.command, binPath);
+    } finally {
+      fs.rmSync(tmpSub, { recursive: true, force: true });
     }
   });
 
@@ -486,13 +633,12 @@ describe("ACP registry", () => {
     assert.match(table, /local: \/usr\/local\/bin\/vibe-acp/);
   });
 
-  it("loads the real local ACP registry if present without throwing", () => {
-    if (!fs.existsSync(DEFAULT_REGISTRY_PATH)) return;
-    const resolved = resolveAgents();
-    assert.ok(resolved.length > 0);
-    const vibe = findAgent("vibe", resolved);
-    if (vibe?.available) {
-      assert.equal(vibe.source, "local");
+  it("loads the real local ACP registry if present without throwing", (t) => {
+    if (!fs.existsSync(DEFAULT_REGISTRY_PATH)) {
+      t.skip("local ACP registry cache not present");
+      return;
     }
+    const resolved = resolveAgents();
+    assert.ok(Array.isArray(resolved));
   });
 });

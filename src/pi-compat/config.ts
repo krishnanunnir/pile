@@ -6,6 +6,7 @@ import { listThemeNames } from "./theme.js";
 
 const MAX_SECTION_CHARS = 6_000;
 const MAX_SYSTEM_PROMPT_CHARS = 16_000;
+const MAX_READ_BYTES = 256 * 1024;
 
 function expandHome(p: string): string {
   if (p === "~") return homedir();
@@ -31,9 +32,10 @@ export function findPiLiteDir(): string {
   return join(homedir(), ".pi-lite");
 }
 
-function readTextIfExists(filePath: string): string | undefined {
-  if (!existsSync(filePath)) return undefined;
+function readTextIfExists(filePath: string, maxBytes = MAX_READ_BYTES): string | undefined {
   try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > maxBytes) return undefined;
     const content = readFileSync(filePath, "utf8").trim();
     return content.length > 0 ? content : undefined;
   } catch {
@@ -57,24 +59,35 @@ function truncateText(text: string, maxChars: number): string {
   return text.slice(0, Math.max(0, maxChars - suffix.length)).trimEnd() + suffix;
 }
 
-interface ParsedFrontmatter {
+export interface ParsedFrontmatter {
   fields: Record<string, string | string[]>;
   body: string;
 }
 
 function stripYamlQuotes(value: string): string {
   const trimmed = value.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
-    return trimmed.slice(1, -1);
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1);
+    return inner.replace(/\\(["\\nrt])/g, (_m, ch: string) => {
+      switch (ch) {
+        case "n":
+          return "\n";
+        case "r":
+          return "\r";
+        case "t":
+          return "\t";
+        default:
+          return ch;
+      }
+    });
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
   }
   return trimmed;
 }
 
-function parseFrontmatter(content: string): ParsedFrontmatter {
+export function parseFrontmatter(content: string): ParsedFrontmatter {
   const normalized = content.replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) {
     return { fields: {}, body: normalized.trim() };
@@ -89,34 +102,105 @@ function parseFrontmatter(content: string): ParsedFrontmatter {
   const body = normalized.slice(endIdx === -1 ? normalized.length : endIdx + 5).trim();
   const fields: Record<string, string | string[]> = {};
 
-  let currentListKey: string | undefined;
-  for (const rawLine of header.split("\n")) {
-    const line = rawLine.trimEnd();
-    if (!line.trim() || line.trim().startsWith("#")) continue;
+  const lines = header.split("\n");
+  let i = 0;
 
-    if (currentListKey && /^\s*-\s+/.test(line)) {
-      const item = stripYamlQuotes(line.replace(/^\s*-\s+/, ""));
-      const existing = fields[currentListKey];
-      if (Array.isArray(existing)) existing.push(item);
-      else fields[currentListKey] = [item];
+  while (i < lines.length) {
+    const line = lines[i].trimEnd();
+    if (!line.trim() || line.trim().startsWith("#")) {
+      i++;
       continue;
     }
 
     const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
     if (!match) {
-      currentListKey = undefined;
+      i++;
       continue;
     }
     const key = match[1].toLowerCase();
     const rawVal = match[2].trim();
+    i++;
 
-    if (!rawVal) {
-      fields[key] = [];
-      currentListKey = key;
+    const blockMatch = /^([>|])([+-])?$/.exec(rawVal);
+    if (blockMatch) {
+      const style = blockMatch[1];
+      const chomp = blockMatch[2] ?? "";
+      let baseIndent: number | undefined;
+      const contentLines: string[] = [];
+      let pendingBlanks = 0;
+
+      while (i < lines.length) {
+        const nextRaw = lines[i];
+        if (nextRaw.trim() === "") {
+          pendingBlanks++;
+          i++;
+          continue;
+        }
+        const indentMatch = /^([ \t]+)/.exec(nextRaw);
+        const indentLen = indentMatch ? indentMatch[1].length : 0;
+        if (indentLen === 0) break;
+        if (baseIndent === undefined) baseIndent = indentLen;
+        if (indentLen < baseIndent) break;
+
+        while (pendingBlanks > 0) {
+          contentLines.push("");
+          pendingBlanks--;
+        }
+        const sliced = nextRaw.slice(baseIndent);
+        contentLines.push(style === "|" ? sliced : sliced.trimEnd());
+        i++;
+      }
+
+      let value: string;
+      if (style === "|") {
+        value = contentLines.join("\n");
+      } else {
+        const out: string[] = [];
+        for (let idx = 0; idx < contentLines.length; idx++) {
+          const cur = contentLines[idx];
+          if (cur === "") {
+            out.push("\n");
+            continue;
+          }
+          if (idx > 0 && contentLines[idx - 1] !== "") {
+            out.push(" ");
+          }
+          out.push(cur);
+        }
+        value = out.join("");
+      }
+
+      if (contentLines.length === 0) {
+        fields[key] = chomp === "+" && pendingBlanks > 0 ? "\n".repeat(pendingBlanks) : "";
+      } else if (chomp === "-") {
+        fields[key] = value;
+      } else if (chomp === "+") {
+        fields[key] = value + "\n" + "\n".repeat(pendingBlanks);
+      } else {
+        fields[key] = value + "\n";
+      }
       continue;
     }
 
-    currentListKey = undefined;
+    if (!rawVal) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const nextLine = lines[i].trimEnd();
+        if (!nextLine.trim() || nextLine.trim().startsWith("#")) {
+          i++;
+          continue;
+        }
+        if (/^\s*-\s+/.test(nextLine)) {
+          items.push(stripYamlQuotes(nextLine.replace(/^\s*-\s+/, "")));
+          i++;
+          continue;
+        }
+        break;
+      }
+      fields[key] = items;
+      continue;
+    }
+
     if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
       const items = rawVal
         .slice(1, -1)

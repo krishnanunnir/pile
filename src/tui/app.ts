@@ -8,12 +8,15 @@ import {
   type Component,
   Container,
   Editor,
+  type EditorOptions,
   type EditorTheme,
   Key,
   Loader,
   Markdown,
   type MarkdownTheme,
   ProcessTerminal,
+  type Terminal,
+  type TUI,
   TuiMainScreen,
   matchesKey,
   truncateToWidth,
@@ -21,10 +24,11 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { AcpClient } from "../acp/client.js";
+import { isPathDeniedRead } from "../acp/handlers.js";
 import { findAgent } from "../acp/registry.js";
 import type { FileIndex } from "../pi-compat/files.js";
 import { TabTitleController, notifyTurnComplete, sessionEmoji } from "../pi-compat/notify.js";
-import { loadTheme } from "../pi-compat/theme.js";
+import { listThemeNames, loadTheme } from "../pi-compat/theme.js";
 import type {
   AcpEvent,
   PermissionRequestEvent,
@@ -45,6 +49,7 @@ import {
   formatDuration,
   renderPermissionPrompt,
   renderToolLine,
+  sanitizeTerminalText,
 } from "./tool-view.js";
 
 export interface PiLiteAppOptions {
@@ -54,44 +59,94 @@ export interface PiLiteAppOptions {
   theme: ThemeFns;
   fileIndex: FileIndex;
   availableAgents: ResolvedAgent[];
-  onSwitchAgent?: (agent: ResolvedAgent) => Promise<{ client: AcpClient; session: SessionState }>;
+  needsPromptPrefix?: boolean;
+  systemPromptAppend?: string;
+  onSwitchAgent?: (
+    agent: ResolvedAgent,
+  ) => Promise<{ client: AcpClient; session: SessionState; needsPromptPrefix?: boolean }>;
   onQuit?: () => void;
+  terminal?: Terminal;
 }
 
 const MAX_ATTACH_BYTES = 200 * 1024;
+const BINARY_SNIFF_BYTES = 8192;
 const DOUBLE_CTRL_C_MS = 1500;
+const TITLE_SPINNER_MS = 120;
 
-function makeMarkdownTheme(theme: ThemeFns): MarkdownTheme {
+function makeMarkdownTheme(getTheme: () => ThemeFns): MarkdownTheme {
   return {
-    heading: (s) => theme.bold(theme.accent(s)),
-    link: (s) => theme.accent(s),
-    linkUrl: (s) => theme.dim(s),
-    code: (s) => theme.accent(s),
-    codeBlock: (s) => theme.text(s),
-    codeBlockBorder: (s) => theme.border(s),
-    quote: (s) => theme.muted(s),
-    quoteBorder: (s) => theme.border(s),
-    hr: (s) => theme.dim(s),
-    listBullet: (s) => theme.accent(s),
-    bold: (s) => theme.bold(s),
-    italic: (s) => theme.italic(s),
-    strikethrough: (s) => theme.dim(s),
+    heading: (s) => getTheme().bold(getTheme().accent(s)),
+    link: (s) => getTheme().accent(s),
+    linkUrl: (s) => getTheme().dim(s),
+    code: (s) => getTheme().accent(s),
+    codeBlock: (s) => getTheme().text(s),
+    codeBlockBorder: (s) => getTheme().border(s),
+    quote: (s) => getTheme().muted(s),
+    quoteBorder: (s) => getTheme().border(s),
+    hr: (s) => getTheme().dim(s),
+    listBullet: (s) => getTheme().accent(s),
+    bold: (s) => getTheme().bold(s),
+    italic: (s) => getTheme().italic(s),
+    strikethrough: (s) => getTheme().dim(s),
     underline: (s) => s,
     codeBlockIndent: "  ",
   };
 }
 
-function makeEditorTheme(theme: ThemeFns): EditorTheme {
+function makeEditorTheme(getTheme: () => ThemeFns): EditorTheme {
   return {
-    borderColor: (s) => theme.border(s),
+    borderColor: (s) => getTheme().border(s),
     selectList: {
-      selectedPrefix: (s) => theme.accent(s),
-      selectedText: (s) => theme.bold(theme.accent(s)),
-      description: (s) => theme.muted(s),
-      scrollInfo: (s) => theme.dim(s),
-      noMatch: (s) => theme.dim(s),
+      selectedPrefix: (s) => getTheme().accent(s),
+      selectedText: (s) => getTheme().bold(getTheme().accent(s)),
+      description: (s) => getTheme().muted(s),
+      scrollInfo: (s) => getTheme().dim(s),
+      noMatch: (s) => getTheme().dim(s),
     },
   };
+}
+
+function realpathBest(p: string): string {
+  return typeof fs.realpathSync.native === "function"
+    ? fs.realpathSync.native(p)
+    : fs.realpathSync(p);
+}
+
+function normalizeForCase(p: string): string {
+  return process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function isPathInsideRoot(target: string, root: string): boolean {
+  const normTarget = normalizeForCase(target);
+  const normRoot = normalizeForCase(root);
+  const withSep = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normTarget === normRoot || normTarget.startsWith(withSep);
+}
+
+class PiLiteEditor extends Editor {
+  private requiresArg: (cmdName: string) => boolean;
+
+  constructor(
+    tui: TUI,
+    theme: EditorTheme,
+    options: EditorOptions,
+    requiresArg: (cmdName: string) => boolean,
+  ) {
+    super(tui, theme, options);
+    this.requiresArg = requiresArg;
+  }
+
+  protected override confirmAutocomplete(): "none" | "applied" | "submit" {
+    const result = super.confirmAutocomplete();
+    if (result === "submit") {
+      const parsed = parseSlashCommand(this.getText());
+      if (parsed && !parsed.args && this.requiresArg(parsed.name)) {
+        this.onChange?.(this.getText());
+        return "applied";
+      }
+    }
+    return result;
+  }
 }
 
 function getConfigOptionValue(options: SessionConfigOption[], kind: "model" | "thinking"): string | undefined {
@@ -299,10 +354,12 @@ export class PiLiteApp {
   private theme: ThemeFns;
   private fileIndex: FileIndex;
   private availableAgents: ResolvedAgent[];
-  private onSwitchAgent?: (agent: ResolvedAgent) => Promise<{ client: AcpClient; session: SessionState }>;
+  private onSwitchAgent?: (
+    agent: ResolvedAgent,
+  ) => Promise<{ client: AcpClient; session: SessionState; needsPromptPrefix?: boolean }>;
   private onQuit?: () => void;
 
-  private terminal: ProcessTerminal;
+  private terminal: Terminal;
   private tui: TuiMainScreen;
   private transcript: Container;
   private header: PlainLinesComponent;
@@ -321,10 +378,15 @@ export class PiLiteApp {
   private activeMarkdown: Markdown | null = null;
   private activeMarkdownText = "";
   private toolComponents = new Map<string, ToolCallComponent>();
-  private pendingPermission: PermissionRequestEvent | null = null;
+  private permissionQueue: PermissionRequestEvent[] = [];
   private permissionIndex = 0;
   private lastCtrlCAt = 0;
-  private turnStartedAt: number | null = null;
+  private turnToken = 0;
+  private loadingSessionId: string | null = null;
+  private systemPromptAppend: string;
+  private needsPromptPrefix: boolean;
+  private promptPrefixPending: boolean;
+  private titleSpinnerTimer?: ReturnType<typeof setInterval>;
   private resolveDone?: () => void;
 
   constructor(opts: PiLiteAppOptions) {
@@ -336,13 +398,21 @@ export class PiLiteApp {
     this.availableAgents = opts.availableAgents;
     this.onSwitchAgent = opts.onSwitchAgent;
     this.onQuit = opts.onQuit;
+    this.systemPromptAppend =
+      opts.systemPromptAppend !== undefined
+        ? opts.systemPromptAppend
+        : opts.compat.systemPromptAppend;
+    this.needsPromptPrefix = opts.needsPromptPrefix ?? false;
+    this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
 
-    this.terminal = new ProcessTerminal();
+    this.terminal = opts.terminal ?? new ProcessTerminal();
     this.tui = new TuiMainScreen(this.terminal);
 
     this.tabTitle = new TabTitleController(
       this.session.sessionId,
-      this.session.title ?? path.basename(this.session.cwd),
+      sanitizeTerminalText(this.session.title ?? path.basename(this.session.cwd), {
+        multiline: false,
+      }),
     );
 
     this.header = new PlainLinesComponent((width) => this.renderHeader(width));
@@ -357,10 +427,15 @@ export class PiLiteApp {
       "thinking…",
     );
 
-    this.editor = new Editor(this.tui, makeEditorTheme(this.theme), {
-      paddingX: 1,
-      autocompleteMaxVisible: 8,
-    });
+    this.editor = new PiLiteEditor(
+      this.tui,
+      makeEditorTheme(() => this.theme),
+      {
+        paddingX: 1,
+        autocompleteMaxVisible: 8,
+      },
+      (cmdName) => this.commandRequiresArg(cmdName),
+    );
     this.editor.setAutocompleteProvider(
       new PiLiteAutocompleteProvider(this.fileIndex, () => this.session),
     );
@@ -382,18 +457,36 @@ export class PiLiteApp {
 
     this.permissionContainer.addChild(
       new PlainLinesComponent((width) => {
-        if (!this.pendingPermission) return [];
+        const active = this.permissionQueue[0];
+        if (!active) return [];
         return renderPermissionPrompt(
-          this.pendingPermission,
+          active,
           this.permissionIndex,
           this.theme,
           width,
+          this.permissionQueue.length,
         );
       }),
     );
 
     this.bindClientEvents();
     this.removeInputListener = this.tui.addInputListener((data) => this.handleGlobalInput(data));
+  }
+
+  private commandRequiresArg(cmdName: string): boolean {
+    const normalized = cmdName.toLowerCase();
+    const builtin = BUILTIN_COMMANDS.find((c) => c.name.toLowerCase() === normalized);
+    if (builtin) {
+      return Boolean(builtin.hint && !builtin.hint.trim().startsWith("["));
+    }
+    const extra = this.session.availableCommands.find(
+      (c) => c.name.replace(/^\/+/, "").toLowerCase() === normalized,
+    );
+    const hint =
+      extra?.input && typeof extra.input === "object" && "hint" in extra.input && typeof extra.input.hint === "string"
+        ? extra.input.hint.trim()
+        : undefined;
+    return Boolean(hint && !hint.startsWith("["));
   }
 
   private buildFooterInfo() {
@@ -418,19 +511,26 @@ export class PiLiteApp {
   }
 
   private renderHeader(width: number): string[] {
-    const version = this.session.agentVersion ? ` v${this.session.agentVersion}` : "";
-    const model = getConfigOptionValue(this.session.configOptions, "model");
-    const mode = this.session.currentModeId;
+    const version = this.session.agentVersion
+      ? ` v${sanitizeTerminalText(this.session.agentVersion, { multiline: false })}`
+      : "";
+    const agentName = sanitizeTerminalText(this.session.agentName, { multiline: false });
+    const rawModel = getConfigOptionValue(this.session.configOptions, "model");
+    const model = rawModel ? sanitizeTerminalText(rawModel, { multiline: false }) : undefined;
+    const mode = this.session.currentModeId
+      ? sanitizeTerminalText(this.session.currentModeId, { multiline: false })
+      : undefined;
+    const cwd = sanitizeTerminalText(this.session.cwd, { multiline: false });
     const skillsCount = this.compat.skills.length;
 
     const line1Parts = [
-      `${this.theme.bold(this.theme.accent("pi-lite"))} ${this.theme.dim("·")} ${this.theme.text(this.session.agentName + version)}`,
+      `${this.theme.bold(this.theme.accent("pi-lite"))} ${this.theme.dim("·")} ${this.theme.text(agentName + version)}`,
     ];
     if (model) line1Parts.push(this.theme.muted(model));
     if (mode) line1Parts.push(this.theme.dim(`mode:${mode}`));
 
     const line2Parts = [
-      this.theme.dim(this.session.cwd),
+      this.theme.dim(cwd),
       this.theme.dim(`${skillsCount} skill${skillsCount === 1 ? "" : "s"}`),
       this.theme.dim("/help · @file · Ctrl+O expand"),
     ];
@@ -444,16 +544,20 @@ export class PiLiteApp {
   }
 
   private appendNotice(text: string, style: "dim" | "warning" | "error" | "success" = "dim"): void {
-    const styled = () => this.theme[style](text);
+    const safe = sanitizeTerminalText(text, { multiline: true });
+    if (!safe) return;
+    const styled = () => this.theme[style](safe);
     this.transcript.addChild(new PlainLinesComponent((width) => wrapLines(styled(), width)));
     this.tui.requestRender();
   }
 
   private appendUserMessage(text: string): void {
+    const safe = sanitizeTerminalText(text, { multiline: true });
+    if (!safe) return;
     this.transcript.addChild(
       new PlainLinesComponent((width) => {
         const prefix = this.theme.accent("› ");
-        const wrapped = wrapTextWithAnsi(text, Math.max(1, width - 2));
+        const wrapped = wrapTextWithAnsi(safe, Math.max(1, width - 2));
         return wrapped.map((line, i) => (i === 0 ? `${prefix}${this.theme.bold(line)}` : `  ${this.theme.bold(line)}`));
       }),
     );
@@ -466,6 +570,28 @@ export class PiLiteApp {
     this.activeMarkdownText = "";
   }
 
+  private startTitleSpinner(): void {
+    if (this.stopped || this.titleSpinnerTimer !== undefined) return;
+    this.titleSpinnerTimer = setInterval(() => {
+      if (this.stopped || !this.session.busy || this.permissionQueue.length > 0) {
+        this.stopTitleSpinner();
+        return;
+      }
+      this.tabTitle.setState("busy");
+      this.tabTitle.write();
+    }, TITLE_SPINNER_MS);
+    if (typeof this.titleSpinnerTimer.unref === "function") {
+      this.titleSpinnerTimer.unref();
+    }
+  }
+
+  private stopTitleSpinner(): void {
+    if (this.titleSpinnerTimer !== undefined) {
+      clearInterval(this.titleSpinnerTimer);
+      this.titleSpinnerTimer = undefined;
+    }
+  }
+
   private setBusy(busy: boolean, message?: string): void {
     this.session.busy = busy;
     if (busy) {
@@ -473,14 +599,28 @@ export class PiLiteApp {
       this.loader.setMessage(message ?? "thinking…");
       this.loader.start();
       this.statusContainer.addChild(this.loader);
-      this.tabTitle.setState(this.pendingPermission ? "blocked" : "busy");
+      if (this.permissionQueue.length > 0) {
+        this.stopTitleSpinner();
+        this.tabTitle.setState("blocked");
+      } else {
+        this.tabTitle.setState("busy");
+        this.startTitleSpinner();
+      }
     } else {
+      this.stopTitleSpinner();
       this.loader.stop();
       this.statusContainer.clear();
-      this.tabTitle.setState(this.pendingPermission ? "blocked" : "idle");
+      this.tabTitle.setState(this.permissionQueue.length > 0 ? "blocked" : "idle");
     }
     this.tabTitle.write();
     this.syncFooter();
+  }
+
+  private matchesActiveSession(sessionId: string): boolean {
+    if (this.loadingSessionId !== null) {
+      return sessionId === this.loadingSessionId;
+    }
+    return sessionId === this.session.sessionId;
   }
 
   private bindClientEvents(): void {
@@ -496,19 +636,21 @@ export class PiLiteApp {
 
     switch (ev.type) {
       case "agent_chunk": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
+        const safe = sanitizeTerminalText(ev.text, { multiline: true });
+        if (!safe) return;
         this.activeThought = null;
         if (!this.activeMarkdown) {
-          this.activeMarkdownText = ev.text;
+          this.activeMarkdownText = safe;
           this.activeMarkdown = new Markdown(
             this.activeMarkdownText,
             0,
             0,
-            makeMarkdownTheme(this.theme),
+            makeMarkdownTheme(() => this.theme),
           );
           this.transcript.addChild(this.activeMarkdown);
         } else {
-          this.activeMarkdownText += ev.text;
+          this.activeMarkdownText += safe;
           this.activeMarkdown.setText(this.activeMarkdownText);
         }
         this.tui.requestRender();
@@ -516,7 +658,9 @@ export class PiLiteApp {
       }
 
       case "thought_chunk": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
+        const safe = sanitizeTerminalText(ev.text, { multiline: true });
+        if (!safe) return;
         if (!this.activeThought) {
           this.activeThought = new ThoughtComponent(
             () => this.theme,
@@ -524,14 +668,24 @@ export class PiLiteApp {
           );
           this.transcript.addChild(this.activeThought);
         }
-        this.activeThought.append(ev.text);
+        this.activeThought.append(safe);
         this.tui.requestRender();
         break;
       }
 
+      case "user_chunk": {
+        // Only render user_chunk during session history replay (/resume) so live turns aren't doubled.
+        if (this.loadingSessionId === null || ev.sessionId !== this.loadingSessionId) return;
+        this.endCurrentAssistantBlocks();
+        this.appendUserMessage(ev.text);
+        break;
+      }
+
       case "tool_call": {
-        if (ev.sessionId !== this.session.sessionId) return;
-        this.session.tools.set(ev.tool.toolCallId, ev.tool);
+        if (!this.matchesActiveSession(ev.sessionId)) return;
+        if (ev.sessionId === this.session.sessionId) {
+          this.session.tools.set(ev.tool.toolCallId, ev.tool);
+        }
         const existing = this.toolComponents.get(ev.tool.toolCallId);
         if (existing) {
           existing.tool = ev.tool;
@@ -550,54 +704,68 @@ export class PiLiteApp {
       }
 
       case "usage": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
         this.session.usage = ev.usage;
         this.syncFooter();
         break;
       }
 
       case "mode": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
         this.session.currentModeId = ev.modeId;
         this.syncFooter();
         break;
       }
 
       case "config_options": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
         this.session.configOptions = ev.options;
         this.syncFooter();
         break;
       }
 
       case "commands": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
         this.session.availableCommands = ev.commands;
         break;
       }
 
       case "session_info": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
         if (ev.title) {
-          this.session.title = ev.title;
-          this.tabTitle.setName(ev.title);
-          this.tabTitle.write();
+          const safeTitle = sanitizeTerminalText(ev.title, { multiline: false });
+          if (safeTitle) {
+            this.session.title = safeTitle;
+            this.tabTitle.setName(safeTitle);
+            this.tabTitle.write();
+          }
         }
         break;
       }
 
       case "notice": {
-        if (ev.sessionId !== this.session.sessionId) return;
+        if (!this.matchesActiveSession(ev.sessionId)) return;
         const style =
           ev.severity === "error" ? "error" : ev.severity === "warning" ? "warning" : "dim";
-        const msg = ev.description ? `${ev.title}: ${ev.description}` : ev.title;
+        const safeTitle = sanitizeTerminalText(ev.title, { multiline: false });
+        const safeDesc = ev.description
+          ? sanitizeTerminalText(ev.description, { multiline: true })
+          : "";
+        const msg = safeDesc ? `${safeTitle}: ${safeDesc}` : safeTitle;
         this.appendNotice(msg, style);
         break;
       }
 
       case "permission_request": {
-        this.pendingPermission = ev.request;
-        this.permissionIndex = 0;
+        if (ev.request.sessionId !== this.session.sessionId) {
+          ev.request.resolve(null);
+          return;
+        }
+        this.permissionQueue.push(ev.request);
+        if (this.permissionQueue.length === 1) {
+          this.permissionIndex = 0;
+        }
+        this.stopTitleSpinner();
         this.tabTitle.setState("blocked");
         this.tabTitle.write();
         this.tui.requestRender();
@@ -612,6 +780,7 @@ export class PiLiteApp {
       case "exit": {
         if (!this.stopped) {
           const detail = ev.signal ? `signal ${ev.signal}` : `code ${ev.code ?? 0}`;
+          this.drainPermissionQueue("agent exited");
           this.appendNotice(`agent exited (${detail})`, "warning");
           this.setBusy(false);
         }
@@ -623,12 +792,35 @@ export class PiLiteApp {
     }
   }
 
-  private resolvePermission(optionId: string | null): void {
-    const req = this.pendingPermission;
-    if (!req) return;
-    this.pendingPermission = null;
+  private drainPermissionQueue(reason?: string): void {
+    if (this.permissionQueue.length === 0) return;
+    const pending = this.permissionQueue.splice(0, this.permissionQueue.length);
     this.permissionIndex = 0;
-    this.tabTitle.setState(this.session.busy ? "busy" : "idle");
+    for (const req of pending) {
+      req.resolve(null);
+    }
+    if (reason) {
+      this.appendNotice(
+        `cancelled ${pending.length} pending permission request${pending.length === 1 ? "" : "s"} (${reason})`,
+        "warning",
+      );
+    }
+  }
+
+  private resolvePermission(optionId: string | null): void {
+    const req = this.permissionQueue.shift();
+    if (!req) return;
+    this.permissionIndex = 0;
+    if (this.permissionQueue.length > 0) {
+      this.stopTitleSpinner();
+      this.tabTitle.setState("blocked");
+    } else if (this.session.busy) {
+      this.tabTitle.setState("busy");
+      this.startTitleSpinner();
+    } else {
+      this.stopTitleSpinner();
+      this.tabTitle.setState("idle");
+    }
     this.tabTitle.write();
     req.resolve(optionId);
     const chosen = optionId ? req.options.find((o) => o.optionId === optionId)?.name : "cancelled";
@@ -636,10 +828,24 @@ export class PiLiteApp {
     this.tui.requestRender();
   }
 
+  private matchesExpandKey(data: string): boolean {
+    if (matchesKey(data, Key.ctrl("o"))) return true;
+    const mapped = this.compat.keybindings?.["app.tools.expand"];
+    if (!mapped || mapped.length === 0) return false;
+    return mapped.some((k) => {
+      try {
+        return matchesKey(data, k as Parameters<typeof matchesKey>[1]);
+      } catch {
+        return false;
+      }
+    });
+  }
+
   private handleGlobalInput(data: string): { consume?: boolean } | undefined {
     // 1. Permission modal captures all keyboard input when active.
-    if (this.pendingPermission) {
-      const opts = this.pendingPermission.options;
+    const activePermission = this.permissionQueue[0];
+    if (activePermission) {
+      const opts = activePermission.options;
       if (matchesKey(data, Key.up) || data === "k") {
         this.permissionIndex = (this.permissionIndex - 1 + opts.length) % Math.max(1, opts.length);
         this.tui.requestRender();
@@ -684,8 +890,8 @@ export class PiLiteApp {
       return { consume: true };
     }
 
-    // 2. Ctrl+O toggles expand/collapse of tool details and thoughts.
-    if (matchesKey(data, Key.ctrl("o"))) {
+    // 2. Ctrl+O (or configured app.tools.expand) toggles expand/collapse of tool details and thoughts.
+    if (this.matchesExpandKey(data)) {
       this.setExpanded(!this.toolsExpanded);
       return { consume: true };
     }
@@ -716,21 +922,85 @@ export class PiLiteApp {
     const resources: Array<{ uri: string; text: string; mimeType?: string }> = [];
     const seen = new Set<string>();
     const cwdResolved = path.resolve(this.session.cwd);
+    let cwdReal = cwdResolved;
+    try {
+      cwdReal = realpathBest(cwdResolved);
+    } catch {
+      // Fall back to resolved path if cwd itself cannot be realpath'd.
+    }
+
     const matches = text.matchAll(/(?:^|\s)@([^\s]+)/g);
 
     for (const m of matches) {
       const rel = m[1];
       if (!rel || seen.has(rel)) continue;
       seen.add(rel);
+
       const abs = path.resolve(cwdResolved, rel);
-      if (abs !== cwdResolved && !abs.startsWith(cwdResolved + path.sep)) continue;
+      if (!isPathInsideRoot(abs, cwdResolved)) {
+        this.appendNotice(`skipped @${rel}: path is outside workspace`, "warning");
+        continue;
+      }
+
+      if (isPathDeniedRead(abs)) {
+        this.appendNotice(`skipped @${rel}: access denied for sensitive path`, "warning");
+        continue;
+      }
+
+      let realTarget: string;
       try {
-        const stat = fs.statSync(abs);
-        if (!stat.isFile() || stat.size > MAX_ATTACH_BYTES) continue;
-        const content = fs.readFileSync(abs, "utf8");
-        resources.push({ uri: pathToFileURL(abs).href, text: content });
+        realTarget = realpathBest(abs);
       } catch {
-        // Ignore non-existent or unreadable @tokens
+        // Distinguish dangling symlinks (warn) from plain non-file @tokens (ignore).
+        try {
+          if (fs.lstatSync(abs).isSymbolicLink()) {
+            this.appendNotice(`skipped @${rel}: broken or unresolvable symlink`, "warning");
+          }
+        } catch {
+          // Non-existent token such as @username; ignore silently.
+        }
+        continue;
+      }
+
+      if (!isPathInsideRoot(realTarget, cwdReal)) {
+        this.appendNotice(`skipped @${rel}: symlink escapes workspace`, "warning");
+        continue;
+      }
+
+      if (isPathDeniedRead(realTarget)) {
+        this.appendNotice(`skipped @${rel}: access denied for sensitive path`, "warning");
+        continue;
+      }
+
+      try {
+        const stat = fs.statSync(realTarget);
+        if (!stat.isFile()) {
+          this.appendNotice(`skipped @${rel}: not a regular file`, "warning");
+          continue;
+        }
+        if (stat.size > MAX_ATTACH_BYTES) {
+          this.appendNotice(
+            `skipped @${rel}: exceeds ${Math.round(MAX_ATTACH_BYTES / 1024)} KB attachment limit`,
+            "warning",
+          );
+          continue;
+        }
+        const buf = fs.readFileSync(realTarget);
+        if (buf.length > MAX_ATTACH_BYTES) {
+          this.appendNotice(
+            `skipped @${rel}: exceeds ${Math.round(MAX_ATTACH_BYTES / 1024)} KB attachment limit`,
+            "warning",
+          );
+          continue;
+        }
+        const sample = buf.subarray(0, Math.min(buf.length, BINARY_SNIFF_BYTES));
+        if (sample.includes(0)) {
+          this.appendNotice(`skipped @${rel}: binary file not attached`, "warning");
+          continue;
+        }
+        resources.push({ uri: pathToFileURL(realTarget).href, text: buf.toString("utf8") });
+      } catch {
+        this.appendNotice(`skipped @${rel}: failed to read file`, "warning");
       }
     }
     return resources;
@@ -763,28 +1033,39 @@ export class PiLiteApp {
     text: string,
     resources?: Array<{ uri: string; text: string; mimeType?: string }>,
   ): Promise<void> {
-    this.turnStartedAt = Date.now();
+    const myToken = ++this.turnToken;
+    const mySessionId = this.session.sessionId;
+    const startedAt = Date.now();
+    let wireText = text;
+    if (this.promptPrefixPending && this.systemPromptAppend) {
+      wireText = `${this.systemPromptAppend}\n\n---\n\n${text}`;
+      this.promptPrefixPending = false;
+    }
+
     this.setBusy(true, "thinking…");
     try {
-      await this.client.prompt(this.session.sessionId, text, resources);
+      await this.client.prompt(mySessionId, wireText, resources);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.appendNotice(`prompt failed: ${msg}`, "error");
-    } finally {
-      const elapsed = this.turnStartedAt != null ? Date.now() - this.turnStartedAt : 0;
-      this.turnStartedAt = null;
-      this.endCurrentAssistantBlocks();
-      this.setBusy(false);
-
-      if (elapsed >= 60_000) {
-        notifyTurnComplete({
-          emoji: sessionEmoji(this.session.sessionId),
-          sessionName: this.session.title ?? path.basename(this.session.cwd),
-          elapsedMs: elapsed,
-        });
+      if (myToken === this.turnToken && !this.stopped) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.appendNotice(`prompt failed: ${msg}`, "error");
       }
-      if (elapsed >= 1000) {
-        this.appendNotice(`done in ${formatDuration(elapsed)}`, "dim");
+    } finally {
+      if (myToken === this.turnToken && !this.stopped) {
+        const elapsed = Date.now() - startedAt;
+        this.endCurrentAssistantBlocks();
+        this.setBusy(false);
+
+        if (elapsed >= 60_000) {
+          notifyTurnComplete({
+            emoji: sessionEmoji(this.session.sessionId),
+            sessionName: this.session.title ?? path.basename(this.session.cwd),
+            elapsedMs: elapsed,
+          });
+        }
+        if (elapsed >= 1000) {
+          this.appendNotice(`done in ${formatDuration(elapsed)}`, "dim");
+        }
       }
     }
   }
@@ -833,23 +1114,34 @@ export class PiLiteApp {
           this.appendNotice(`agent unavailable: ${target.launchHint}`, "error");
           return true;
         }
-        if (this.session.busy) {
-          await this.client.cancel(this.session.sessionId).catch(() => {});
-        }
         this.appendNotice(`switching to ${target.name}…`, "dim");
         try {
           const prevClient = this.client;
+          const prevSessionId = this.session.sessionId;
+          const wasBusy = this.session.busy;
           const next = await this.onSwitchAgent(target);
+
+          this.turnToken++;
+          if (wasBusy) {
+            await prevClient.cancel(prevSessionId).catch(() => {});
+          }
+          this.drainPermissionQueue("switched agent");
           this.unsubscribeClient?.();
           await prevClient.close().catch(() => {});
+
           this.client = next.client;
           this.session = next.session;
+          this.needsPromptPrefix = next.needsPromptPrefix ?? !next.client.supportsSystemPrompt();
+          this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
           this.toolComponents.clear();
           this.endCurrentAssistantBlocks();
+          this.setBusy(false);
           this.bindClientEvents();
           this.tabTitle = new TabTitleController(
             this.session.sessionId,
-            this.session.title ?? path.basename(this.session.cwd),
+            sanitizeTerminalText(this.session.title ?? path.basename(this.session.cwd), {
+              multiline: false,
+            }),
           );
           this.tabTitle.write();
           this.syncFooter();
@@ -942,6 +1234,11 @@ export class PiLiteApp {
 
       case "sessions": {
         try {
+          const caps = this.client.getCapabilities?.();
+          if (caps !== undefined && caps.sessionCapabilities?.list == null) {
+            this.appendNotice("agent does not support listing sessions", "dim");
+            return true;
+          }
           const sessions = await this.client.listSessions(this.session.cwd);
           if (sessions.length === 0) {
             this.appendNotice("no saved sessions", "dim");
@@ -960,38 +1257,71 @@ export class PiLiteApp {
           this.appendNotice("usage: /resume <sessionId>", "warning");
           return true;
         }
+        const caps = this.client.getCapabilities?.();
+        if (caps !== undefined && caps.loadSession === false) {
+          this.appendNotice("agent does not support resuming sessions", "warning");
+          return true;
+        }
+
+        const prevSessionId = this.session.sessionId;
+        const wasBusy = this.session.busy;
+        this.turnToken++;
+        if (wasBusy) {
+          await this.client.cancel(prevSessionId).catch(() => {});
+        }
+        this.drainPermissionQueue("resuming session");
+        this.setBusy(false);
+        this.toolComponents.clear();
+        this.transcript.clear();
+        this.endCurrentAssistantBlocks();
+        this.loadingSessionId = args;
         try {
           const next = await this.client.loadSession({ sessionId: args, cwd: this.session.cwd });
           this.session = next;
-          this.toolComponents.clear();
-          this.transcript.clear();
-          this.endCurrentAssistantBlocks();
+          this.needsPromptPrefix = !this.client.supportsSystemPrompt();
+          this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
           this.tabTitle = new TabTitleController(
             this.session.sessionId,
-            this.session.title ?? path.basename(this.session.cwd),
+            sanitizeTerminalText(this.session.title ?? path.basename(this.session.cwd), {
+              multiline: false,
+            }),
           );
           this.tabTitle.write();
           this.syncFooter();
           this.appendNotice(`resumed session ${next.sessionId}`, "success");
         } catch (err) {
           this.appendNotice(`resume failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+        } finally {
+          this.loadingSessionId = null;
         }
         return true;
       }
 
       case "new": {
         try {
+          const prevSessionId = this.session.sessionId;
+          const wasBusy = this.session.busy;
           const next = await this.client.newSession({
             cwd: this.session.cwd,
-            systemPromptAppend: this.compat.systemPromptAppend || undefined,
+            systemPromptAppend: this.systemPromptAppend || undefined,
           });
+          this.turnToken++;
+          if (wasBusy) {
+            await this.client.cancel(prevSessionId).catch(() => {});
+          }
+          this.drainPermissionQueue("new session");
           this.session = next;
+          this.needsPromptPrefix = !this.client.supportsSystemPrompt();
+          this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
           this.toolComponents.clear();
           this.transcript.clear();
           this.endCurrentAssistantBlocks();
+          this.setBusy(false);
           this.tabTitle = new TabTitleController(
             this.session.sessionId,
-            this.session.title ?? path.basename(this.session.cwd),
+            sanitizeTerminalText(this.session.title ?? path.basename(this.session.cwd), {
+              multiline: false,
+            }),
           );
           this.tabTitle.write();
           this.syncFooter();
@@ -1007,12 +1337,17 @@ export class PiLiteApp {
           this.appendNotice("usage: /rename <title>", "warning");
           return true;
         }
+        const safeTitle = sanitizeTerminalText(args, { multiline: false }).trim();
+        if (!safeTitle) {
+          this.appendNotice("usage: /rename <title>", "warning");
+          return true;
+        }
         try {
-          await this.client.setTitle(this.session.sessionId, args);
-          this.session.title = args;
-          this.tabTitle.setName(args);
+          await this.client.setTitle(this.session.sessionId, safeTitle);
+          this.session.title = safeTitle;
+          this.tabTitle.setName(safeTitle);
           this.tabTitle.write();
-          this.appendNotice(`renamed to "${args}"`, "success");
+          this.appendNotice(`renamed to "${safeTitle}"`, "success");
         } catch (err) {
           this.appendNotice(`rename failed: ${err instanceof Error ? err.message : String(err)}`, "error");
         }
@@ -1020,17 +1355,28 @@ export class PiLiteApp {
       }
 
       case "theme": {
+        const available = listThemeNames(this.compat.piAgentDir, this.compat.piLiteDir);
+        this.compat.themes = available;
         if (!args) {
-          const list = this.compat.themes
+          const list = available
             .map((t) => `${t === this.theme.name ? "▸" : " "} ${t}`)
             .join("\n");
           this.appendNotice(`themes:\n${list}`, "dim");
           return true;
         }
-        const nextTheme = loadTheme(args, this.compat.piAgentDir, this.compat.piLiteDir);
+        const matched = available.find((t) => t === args) ??
+          available.find((t) => t.toLowerCase() === args.toLowerCase());
+        if (!matched) {
+          this.appendNotice(
+            `unknown theme: ${args} (available: ${available.join(", ")})`,
+            "error",
+          );
+          return true;
+        }
+        const nextTheme = loadTheme(matched, this.compat.piAgentDir, this.compat.piLiteDir);
         this.theme = nextTheme;
+        this.compat.themeName = nextTheme.name;
         this.footer.setTheme(nextTheme);
-        this.editor.borderColor = (s) => nextTheme.border(s);
         this.tui.invalidate();
         this.tui.requestRender();
         this.appendNotice(`theme set to ${nextTheme.name}`, "success");
@@ -1052,11 +1398,17 @@ export class PiLiteApp {
           this.appendNotice("no tool calls yet", "dim");
           return true;
         }
-        const lines: string[] = [];
-        for (const tool of this.session.tools.values()) {
-          lines.push(...renderToolLine(tool, this.theme, 100, false));
-        }
-        this.appendNotice(lines.join("\n"), "dim");
+        const snapshot = Array.from(this.session.tools.values());
+        this.transcript.addChild(
+          new PlainLinesComponent((width) => {
+            const lines: string[] = [];
+            for (const tool of snapshot) {
+              lines.push(...renderToolLine(tool, this.theme, width, false));
+            }
+            return lines;
+          }),
+        );
+        this.tui.requestRender();
         return true;
       }
 
@@ -1109,12 +1461,12 @@ export class PiLiteApp {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.turnToken++;
 
-    if (this.pendingPermission) {
-      const req = this.pendingPermission;
-      this.pendingPermission = null;
-      req.resolve(null);
-    }
+    this.stopTitleSpinner();
+    this.drainPermissionQueue();
+    this.tabTitle.setState("idle");
+    this.tabTitle.write();
 
     this.loader.stop();
     this.footer.dispose();

@@ -76,7 +76,7 @@ export class TabTitleController {
     if (this.state === "blocked") {
       return `❓ awaiting input · ${this.emoji} ${scope}`;
     }
-    return `pi · ${this.emoji} ${scope}`;
+    return `pi-lite · ${this.emoji} ${scope}`;
   }
 
   write(stream: NodeJS.WriteStream = process.stdout): void {
@@ -84,6 +84,16 @@ export class TabTitleController {
     const title = sanitizeOsc(this.render());
     try {
       stream.write(`\x1b]0;${title}\x07`);
+    } catch {
+      // Ignore closed/non-writable streams.
+    }
+  }
+
+  reset(stream: NodeJS.WriteStream = process.stdout): void {
+    this.state = "idle";
+    if (!stream.isTTY) return;
+    try {
+      stream.write("\x1b]0;\x07");
     } catch {
       // Ignore closed/non-writable streams.
     }

@@ -2,7 +2,12 @@
   "name": "pi-lite",
   "version": "0.1.0",
   "description": "Lightweight Pi-like terminal coding agent powered by ACP (Agent Client Protocol)",
+  "license": "MIT",
   "type": "module",
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
   "bin": {
     "pi-lite": "./dist/src/cli.js"
   },
@@ -10,6 +15,8 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "typecheck": "tsc --noEmit",
+    "prepack": "npm run build",
+    "pretest": "npm run build",
     "test": "node --test dist/tests/*.test.js",
     "start": "node ./dist/src/cli.js"
   },

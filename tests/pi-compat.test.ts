@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -8,8 +8,9 @@ import {
   findPiAgentDir,
   findPiLiteDir,
   loadPiCompatContext,
+  parseFrontmatter,
 } from "../src/pi-compat/config.js";
-import { FileIndex } from "../src/pi-compat/files.js";
+import { FileIndex, parseNullDelimitedBuffer } from "../src/pi-compat/files.js";
 import { notifyTurnComplete, sessionEmoji, TabTitleController } from "../src/pi-compat/notify.js";
 import { DEFAULT_PALETTES, listThemeNames, loadTheme } from "../src/pi-compat/theme.js";
 
@@ -102,7 +103,7 @@ describe("theme", () => {
       }),
     );
 
-    withEnv({ NO_COLOR: undefined }, () => {
+    withEnv({ NO_COLOR: undefined, COLORTERM: "truecolor", TERM: "xterm-256color" }, () => {
       const theme = loadTheme("mix", piDir);
       assert.equal(theme.name, "mix");
       assert.equal(theme.palette.accent, "#00ff00");
@@ -110,17 +111,26 @@ describe("theme", () => {
       assert.equal(theme.palette.success, "42");
       assert.equal(theme.palette.warning, "214");
       assert.equal(theme.palette.muted, "#123456");
-      assert.equal(theme.accent("hi"), "\x1b[38;2;0;255;0mhi\x1b[0m");
-      assert.equal(theme.error("bad"), "\x1b[38;5;196mbad\x1b[0m");
+      assert.equal(theme.accent("hi"), "\x1b[38;2;0;255;0mhi\x1b[39m");
+      assert.equal(theme.error("bad"), "\x1b[38;5;196mbad\x1b[39m");
       assert.equal(theme.bold("B"), "\x1b[1mB\x1b[22m");
       assert.equal(theme.italic("I"), "\x1b[3mI\x1b[23m");
-      assert.equal(theme.diffAdd("+a"), "\x1b[38;2;0;255;0m+a\x1b[0m");
-      assert.equal(theme.diffRemove("-b"), "\x1b[38;2;255;0;0m-b\x1b[0m");
+      assert.equal(theme.bold(theme.accent("hi")), "\x1b[1m\x1b[38;2;0;255;0mhi\x1b[39m\x1b[22m");
+      assert.equal(theme.diffAdd("+a"), "\x1b[38;2;0;255;0m+a\x1b[39m");
+      assert.equal(theme.diffRemove("-b"), "\x1b[38;2;255;0;0m-b\x1b[39m");
     });
   });
 
-  it("respects NO_COLOR", () => {
-    withEnv({ NO_COLOR: "1" }, () => {
+  it("degrades hex colors to 256-color when TERM is xterm-256color without truecolor COLORTERM", () => {
+    withEnv({ NO_COLOR: undefined, COLORTERM: undefined, TERM: "xterm-256color" }, () => {
+      const theme = loadTheme("minimal");
+      const out = theme.accent("hi");
+      assert.match(out, /^\x1b\[38;5;\d+mhi\x1b\[39m$/);
+    });
+  });
+
+  it("respects NO_COLOR and TERM=dumb", () => {
+    withEnv({ NO_COLOR: "1", COLORTERM: "truecolor", TERM: "xterm-256color" }, () => {
       const theme = loadTheme("tokyonight");
       assert.equal(theme.accent("hello"), "hello");
       assert.equal(theme.error("err"), "err");
@@ -129,6 +139,61 @@ describe("theme", () => {
       assert.equal(theme.diffAdd("+x"), "+x");
       assert.equal(theme.diffRemove("-x"), "-x");
     });
+
+    withEnv({ NO_COLOR: undefined, COLORTERM: "truecolor", TERM: "dumb" }, () => {
+      const theme = loadTheme("tokyonight");
+      assert.equal(theme.accent("hello"), "hello");
+      assert.equal(theme.bold("bold"), "bold");
+      assert.equal(theme.italic("italic"), "italic");
+    });
+  });
+
+  it("rejects path traversal names and does not read files outside themes/", () => {
+    const parent = makeTmp("pi-theme-trav-");
+    const piDir = join(parent, "agent");
+    mkdirSync(join(piDir, "themes"), { recursive: true });
+    writeFileSync(
+      join(parent, "secret.json"),
+      JSON.stringify({ name: "leaked", colors: { accent: "#ff00ff" } }),
+    );
+    writeFileSync(
+      join(piDir, "secret.json"),
+      JSON.stringify({ name: "leaked-inner", colors: { accent: "#ff00ff" } }),
+    );
+
+    for (const bad of ["../../etc/passwd", "../secret", "../../secret", "a/b", "a\\b", ".."]) {
+      const theme = loadTheme(bad, piDir);
+      assert.equal(theme.name, "minimal");
+      assert.equal(theme.palette.name, "minimal");
+      assert.equal(theme.palette.accent, DEFAULT_PALETTES.minimal.accent);
+    }
+  });
+
+  it("falls back honestly to name 'minimal' when requested theme is missing", () => {
+    const piDir = makeTmp("pi-theme-missing-");
+    mkdirSync(join(piDir, "themes"), { recursive: true });
+    const theme = loadTheme("dark", piDir);
+    assert.equal(theme.name, "minimal");
+    assert.equal(theme.palette.name, "minimal");
+    assert.equal(theme.palette.accent, DEFAULT_PALETTES.minimal.accent);
+  });
+
+  it("discovers and loads symlinked theme JSON files", () => {
+    const piDir = makeTmp("pi-theme-symlink-agent-");
+    const external = makeTmp("pi-theme-symlink-ext-");
+    mkdirSync(join(piDir, "themes"), { recursive: true });
+    const extFile = join(external, "linked.json");
+    writeFileSync(
+      extFile,
+      JSON.stringify({ name: "linked", colors: { accent: "#112233" } }),
+    );
+    symlinkSync(extFile, join(piDir, "themes", "linked.json"));
+
+    const names = listThemeNames(piDir);
+    assert.ok(names.includes("linked"));
+    const theme = loadTheme("linked", piDir);
+    assert.equal(theme.name, "linked");
+    assert.equal(theme.palette.accent, "#112233");
   });
 });
 
@@ -265,6 +330,79 @@ describe("config", () => {
       assert.equal(tn.palette.accent, "#bb9af7");
     });
   });
+
+  it("parses YAML block scalars (>, >-, >+, |, |-, |+) and escaped quotes", () => {
+    const doc = [
+      "---",
+      'title: "Hello \\"world\\"\\\\end"',
+      "folded_strip: >-",
+      "  line one",
+      "  line two",
+      "",
+      "  para two",
+      "folded_clip: >",
+      "  alpha",
+      "  beta",
+      "folded_keep: >+",
+      "  one",
+      "  two",
+      "",
+      "literal_clip: |",
+      "  first",
+      "  second",
+      "literal_strip: |-",
+      "  keep",
+      "    indented",
+      "literal_keep: |+",
+      "  top",
+      "  bottom",
+      "",
+      "---",
+      "",
+      "Body text.",
+    ].join("\n");
+
+    const parsed = parseFrontmatter(doc);
+    assert.equal(parsed.fields.title, 'Hello "world"\\end');
+    assert.equal(parsed.fields.folded_strip, "line one line two\npara two");
+    assert.equal(parsed.fields.folded_clip, "alpha beta\n");
+    assert.equal(parsed.fields.folded_keep, "one two\n\n");
+    assert.equal(parsed.fields.literal_clip, "first\nsecond\n");
+    assert.equal(parsed.fields.literal_strip, "keep\n  indented");
+    assert.equal(parsed.fields.literal_keep, "top\nbottom\n\n");
+    assert.equal(parsed.body, "Body text.");
+  });
+
+  it("parses real ~/pi/agent/skills/investigate/SKILL.md description when present", () => {
+    const skillPath = join(homedir(), "pi", "agent", "skills", "investigate", "SKILL.md");
+    if (!existsSync(skillPath)) return;
+
+    const raw = readFileSync(skillPath, "utf8");
+    const parsed = parseFrontmatter(raw);
+    assert.equal(parsed.fields.name, "investigate");
+    assert.equal(typeof parsed.fields.description, "string");
+    const desc = parsed.fields.description as string;
+    assert.ok(!desc.startsWith(">-"));
+    assert.ok(desc.startsWith("Evidence-first investigation"));
+    assert.ok(desc.length > 100);
+  });
+
+  it("skips oversized AGENTS.md / TOOLS.md files (> 256 KiB)", () => {
+    const home = makeTmp("pi-huge-home-");
+    const piDir = join(home, "pi-agent");
+    const cwd = makeTmp("pi-huge-cwd-");
+    mkdirSync(piDir, { recursive: true });
+    writeFileSync(join(piDir, "AGENTS.md"), "A".repeat(300 * 1024));
+    writeFileSync(join(piDir, "TOOLS.md"), "T".repeat(300 * 1024));
+    writeFileSync(join(cwd, "AGENTS.md"), "Small project rule");
+
+    withEnv({ PI_CODING_AGENT_DIR: piDir, HOME: home }, () => {
+      const ctx = loadPiCompatContext({ cwd });
+      assert.deepEqual(ctx.agentsMd, ["Small project rule"]);
+      assert.equal(ctx.toolsMd, undefined);
+      assert.match(ctx.systemPromptAppend, /Small project rule/);
+    });
+  });
 });
 
 describe("FileIndex", () => {
@@ -310,6 +448,36 @@ describe("FileIndex", () => {
     assert.ok(all.includes("untracked.ts"));
     assert.ok(!all.includes("ignored.log"));
   });
+
+  it("truncates null-delimited git output cleanly at the last NUL boundary", () => {
+    // Trailing partial UTF-8 sequence for "é" (0xc3 0xa9) must be dropped cleanly.
+    const partial = Buffer.concat([
+      Buffer.from("a.ts\0dir/b.ts\0dir/caf", "utf8"),
+      Buffer.from([0xc3]),
+    ]);
+    assert.deepEqual(parseNullDelimitedBuffer(partial, true), ["a.ts", "dir/b.ts"]);
+    assert.deepEqual(parseNullDelimitedBuffer(Buffer.from("only-partial", "utf8"), true), []);
+    assert.deepEqual(
+      parseNullDelimitedBuffer(Buffer.from("a.ts\0b.ts\0", "utf8"), true),
+      ["a.ts", "b.ts"],
+    );
+  });
+
+  it("handles symlinked files without recursing into symlinked directory cycles", async () => {
+    const dir = makeTmp("pi-files-symlink-");
+    const ext = makeTmp("pi-files-symlink-ext-");
+    const extFile = join(ext, "external.ts");
+    writeFileSync(extFile, "export const x = 1;");
+    writeFileSync(join(dir, "local.ts"), "export const y = 2;");
+    symlinkSync(extFile, join(dir, "linked.ts"));
+    symlinkSync(dir, join(dir, "loop"));
+    symlinkSync(join(ext, "does-not-exist.ts"), join(dir, "broken.ts"));
+
+    const index = new FileIndex(dir);
+    await index.refresh();
+
+    assert.deepEqual(index.search("", 20), ["linked.ts", "local.ts"]);
+  });
 });
 
 describe("notify", () => {
@@ -323,11 +491,11 @@ describe("notify", () => {
     assert.equal(sessionEmoji(""), "🤖");
   });
 
-  it("renders TabTitleController idle, busy spinner, and blocked states without tool names", () => {
+  it("renders TabTitleController idle, busy spinner, blocked, and reset states without tool names", () => {
     const ctrl = new TabTitleController("sess-abc", "my-proj");
     const emoji = sessionEmoji("sess-abc");
 
-    assert.equal(ctrl.render(), `pi · ${emoji} my-proj`);
+    assert.equal(ctrl.render(), `pi-lite · ${emoji} my-proj`);
 
     ctrl.setState("busy");
     const busy1 = ctrl.render();
@@ -346,10 +514,16 @@ describe("notify", () => {
     ctrl.setState("idle");
     const { stream, writes } = makeFakeStream(true);
     ctrl.write(stream);
-    assert.deepEqual(writes, [`\x1b]0;pi · ${emoji} renamed\x07`]);
+    assert.deepEqual(writes, [`\x1b]0;pi-lite · ${emoji} renamed\x07`]);
+
+    ctrl.setState("busy");
+    ctrl.reset(stream);
+    assert.deepEqual(writes, [`\x1b]0;pi-lite · ${emoji} renamed\x07`, "\x1b]0;\x07"]);
+    assert.equal(ctrl.render(), `pi-lite · ${emoji} renamed`);
 
     const nonTty = makeFakeStream(false);
     ctrl.write(nonTty.stream);
+    ctrl.reset(nonTty.stream);
     assert.deepEqual(nonTty.writes, []);
   });
 

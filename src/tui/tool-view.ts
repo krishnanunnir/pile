@@ -20,13 +20,59 @@ export function formatDuration(ms: number): string {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
+// Match 7-bit ESC and 8-bit C1 terminal escape sequences:
+// 1. OSC (ESC ] or 0x9d) terminated by BEL, ST (ESC \ or 0x9c), or end of string.
+// 2. DCS/SOS/PM/APC (ESC P/X/^/_ or 0x90/0x98/0x9e/0x9f) terminated by ST, BEL, or end of string.
+// 3. CSI (ESC [ or 0x9b).
+// 4. Charset designators and 2-byte ESC sequences.
+const OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g;
+const STRING_SEQ_RE = /(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[\s\S]*?(?:\x1b\\|\x9c|\x07|$)/g;
+const CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const ESC_SEQ_RE = /\x1b(?:[()#%*+./][0-9A-Za-z]|[@-Z\\-_])/g;
+// eslint-disable-next-line no-control-regex
+const CTRL_MULTILINE_RE = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/g;
+// eslint-disable-next-line no-control-regex
+const CTRL_SINGLELINE_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+/**
+ * Strip ANSI/VT escape sequences (CSI, OSC, DCS, APC, PM, SOS, 2-byte ESC, C1)
+ * and C0/C1 control characters from untrusted terminal text.
+ * Normalizes `\r\n?` -> `\n` first. Preserves `\n` when `multiline: true`.
+ */
+export function sanitizeTerminalText(
+  text: string,
+  opts?: { multiline?: boolean },
+): string {
+  const multiline = opts?.multiline ?? false;
+  let out = text.replace(/\r\n?/g, "\n");
+  out = out.replace(OSC_RE, "");
+  out = out.replace(STRING_SEQ_RE, "");
+  out = out.replace(CSI_RE, "");
+  out = out.replace(ESC_SEQ_RE, "");
+  if (multiline) {
+    out = out.replace(/\t/g, "  ");
+    out = out.replace(CTRL_MULTILINE_RE, "");
+  } else {
+    out = out.replace(/[\n\t]+/g, " ");
+    out = out.replace(CTRL_SINGLELINE_RE, "");
+  }
+  return out;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function cleanSingleLine(text: string): string {
-  return text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  return sanitizeTerminalText(text, { multiline: false })
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 function shortenPath(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  if (parts.length <= 3) return p;
+  const clean = cleanSingleLine(p);
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  if (parts.length <= 3) return clean;
   return `…/${parts.slice(-3).join("/")}`;
 }
 
@@ -86,7 +132,9 @@ function extractTarget(tool: ToolCallState, verb: string): string {
   if (!title) return tool.toolCallId;
 
   // Strip redundant leading verb word from title when present (e.g. "Read src/a.ts")
-  const stripped = title.replace(new RegExp(`^${verb}[:\\s]+`, "i"), "").trim();
+  const stripped = verb
+    ? title.replace(new RegExp(`^${escapeRegExp(verb)}[:\\s]+`, "i"), "").trim()
+    : title;
   return stripped || title;
 }
 
@@ -127,24 +175,7 @@ interface DiffOp {
 }
 
 function computeLineDiff(oldLines: string[], newLines: string[]): DiffOp[] {
-  // Fast fallback for very large files to keep TUI rendering snappy.
-  if (oldLines.length * newLines.length > 40_000) {
-    const ops: DiffOp[] = [];
-    const maxLen = Math.max(oldLines.length, newLines.length);
-    for (let i = 0; i < maxLen; i++) {
-      const a = oldLines[i];
-      const b = newLines[i];
-      if (a === b && a !== undefined) {
-        ops.push({ type: "ctx", text: a });
-      } else {
-        if (a !== undefined) ops.push({ type: "del", text: a });
-        if (b !== undefined) ops.push({ type: "add", text: b });
-      }
-    }
-    return ops;
-  }
-
-  // Trim common prefix & suffix for efficiency.
+  // Trim common prefix & suffix FIRST so large files with small edits still get real minimal diffs.
   let start = 0;
   while (
     start < oldLines.length &&
@@ -177,37 +208,52 @@ function computeLineDiff(oldLines: string[], newLines: string[]): DiffOp[] {
   } else if (n === 0 && m > 0) {
     for (const line of aSlice) ops.push({ type: "del", text: line });
   } else if (m > 0 && n > 0) {
-    // Standard LCS DP table
-    const cols = n + 1;
-    const dp = new Int32Array((m + 1) * cols);
-    for (let i = m - 1; i >= 0; i--) {
-      for (let j = n - 1; j >= 0; j--) {
-        if (aSlice[i] === bSlice[j]) {
-          dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+    if (m * n > 40_000) {
+      // Fast fallback for huge changed middle slices to keep TUI rendering snappy.
+      const maxLen = Math.max(m, n);
+      for (let k = 0; k < maxLen; k++) {
+        const a = aSlice[k];
+        const b = bSlice[k];
+        if (a === b && a !== undefined) {
+          ops.push({ type: "ctx", text: a });
         } else {
-          const down = dp[(i + 1) * cols + j];
-          const right = dp[i * cols + (j + 1)];
-          dp[i * cols + j] = down >= right ? down : right;
+          if (a !== undefined) ops.push({ type: "del", text: a });
+          if (b !== undefined) ops.push({ type: "add", text: b });
         }
       }
-    }
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (aSlice[i] === bSlice[j]) {
-        ops.push({ type: "ctx", text: aSlice[i] });
-        i++;
-        j++;
-      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-        ops.push({ type: "del", text: aSlice[i] });
-        i++;
-      } else {
-        ops.push({ type: "add", text: bSlice[j] });
-        j++;
+    } else {
+      // Standard LCS DP table
+      const cols = n + 1;
+      const dp = new Int32Array((m + 1) * cols);
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          if (aSlice[i] === bSlice[j]) {
+            dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+          } else {
+            const down = dp[(i + 1) * cols + j];
+            const right = dp[i * cols + (j + 1)];
+            dp[i * cols + j] = down >= right ? down : right;
+          }
+        }
       }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (aSlice[i] === bSlice[j]) {
+          ops.push({ type: "ctx", text: aSlice[i] });
+          i++;
+          j++;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+          ops.push({ type: "del", text: aSlice[i] });
+          i++;
+        } else {
+          ops.push({ type: "add", text: bSlice[j] });
+          j++;
+        }
+      }
+      while (i < m) ops.push({ type: "del", text: aSlice[i++] });
+      while (j < n) ops.push({ type: "add", text: bSlice[j++] });
     }
-    while (i < m) ops.push({ type: "del", text: aSlice[i++] });
-    while (j < n) ops.push({ type: "add", text: bSlice[j++] });
   }
 
   for (let i = oldEnd; i < oldLines.length; i++) ops.push({ type: "ctx", text: oldLines[i] });
@@ -225,16 +271,14 @@ export function renderDiffLines(
   maxLines = 16,
 ): string[] {
   if (width <= 0 || maxLines <= 0) return [];
-  const safeNew = newText.replace(/\r\n/g, "\n");
+  const safeNew = sanitizeTerminalText(newText, { multiline: true });
   const newLines = safeNew.length === 0 ? [] : safeNew.split("\n");
+  const safeOld = oldText == null ? null : sanitizeTerminalText(oldText, { multiline: true });
 
   const ops: DiffOp[] =
-    oldText == null
+    safeOld == null
       ? newLines.map((text) => ({ type: "add", text }))
-      : computeLineDiff(
-          oldText.replace(/\r\n/g, "\n").length === 0 ? [] : oldText.replace(/\r\n/g, "\n").split("\n"),
-          newLines,
-        );
+      : computeLineDiff(safeOld.length === 0 ? [] : safeOld.split("\n"), newLines);
 
   const hasChanges = ops.some((op) => op.type !== "ctx");
   if (!hasChanges) {
@@ -289,25 +333,25 @@ function extractTextFromContent(items: ToolCallContent[]): string[] {
     if (item.type === "content") {
       const block = item.content;
       if (block.type === "text" && block.text) {
-        lines.push(...block.text.replace(/\r\n/g, "\n").split("\n"));
+        lines.push(...sanitizeTerminalText(block.text, { multiline: true }).split("\n"));
       } else if (block.type === "resource_link") {
-        lines.push(block.name || block.uri);
+        lines.push(cleanSingleLine(block.name || block.uri));
       } else if (block.type === "image") {
-        lines.push(`[image: ${block.mimeType}]`);
+        lines.push(`[image: ${cleanSingleLine(block.mimeType)}]`);
       } else if (block.type === "audio") {
-        lines.push(`[audio: ${block.mimeType}]`);
+        lines.push(`[audio: ${cleanSingleLine(block.mimeType)}]`);
       } else if (block.type === "resource") {
         const res = block.resource;
         if ("text" in res && typeof res.text === "string") {
-          lines.push(...res.text.replace(/\r\n/g, "\n").split("\n"));
+          lines.push(...sanitizeTerminalText(res.text, { multiline: true }).split("\n"));
         } else {
-          lines.push(`[resource: ${res.uri}]`);
+          lines.push(`[resource: ${cleanSingleLine(res.uri)}]`);
         }
       }
     } else if (item.type === "terminal") {
-      lines.push(`[terminal: ${item.terminalId}]`);
+      lines.push(`[terminal: ${cleanSingleLine(item.terminalId)}]`);
     } else if (item.type === "session") {
-      lines.push(`[session: ${item.sessionId}]`);
+      lines.push(`[session: ${cleanSingleLine(item.sessionId)}]`);
     }
   }
   return lines;
@@ -316,12 +360,12 @@ function extractTextFromContent(items: ToolCallContent[]): string[] {
 function extractRawOutputLines(rawOutput: unknown): string[] {
   if (rawOutput == null) return [];
   if (typeof rawOutput === "string") {
-    return rawOutput.replace(/\r\n/g, "\n").split("\n");
+    return sanitizeTerminalText(rawOutput, { multiline: true }).split("\n");
   }
   try {
-    return JSON.stringify(rawOutput, null, 2).split("\n");
+    return sanitizeTerminalText(JSON.stringify(rawOutput, null, 2), { multiline: true }).split("\n");
   } catch {
-    return [String(rawOutput)];
+    return sanitizeTerminalText(String(rawOutput), { multiline: true }).split("\n");
   }
 }
 
@@ -424,7 +468,8 @@ export function renderToolLine(
 }
 
 function optionTag(kind: string, theme: ThemeFns): string {
-  switch (kind) {
+  const cleanKind = cleanSingleLine(kind);
+  switch (cleanKind) {
     case "allow_once":
       return theme.success("allow");
     case "allow_always":
@@ -434,7 +479,7 @@ function optionTag(kind: string, theme: ThemeFns): string {
     case "reject_always":
       return theme.error("never");
     default:
-      return theme.dim(kind);
+      return theme.dim(cleanKind);
   }
 }
 
@@ -446,13 +491,30 @@ export function renderPermissionPrompt(
   selectedIndex: number,
   theme: ThemeFns,
   width: number,
+  queueCount?: number,
 ): string[] {
   if (width <= 0) return [];
-  const innerWidth = Math.max(10, width - 4);
+  const safeKind = req.kind ? cleanSingleLine(req.kind) : "";
+  const safeTitle = cleanSingleLine(req.title);
+  const queueTag = queueCount && queueCount > 1 ? ` [1/${queueCount}]` : "";
+  const rawTopLabel = safeKind
+    ? ` Permission (${safeKind})${queueTag} `
+    : ` Permission${queueTag} `;
+
+  if (width <= 2) {
+    return [clampLine(theme.border("─".repeat(width)), width)];
+  }
+
+  const sidePad = width >= 4 ? " " : "";
+  const innerWidth = width >= 4 ? width - 4 : 1;
   const lines: string[] = [];
 
   const borderChar = "─";
-  const topLabel = req.kind ? ` Permission (${req.kind}) ` : " Permission ";
+  const maxLabelWidth = Math.max(0, width - 2);
+  const topLabel =
+    visibleWidth(rawTopLabel) > maxLabelWidth
+      ? truncateToWidth(rawTopLabel, maxLabelWidth, "…")
+      : rawTopLabel;
   const remTop = Math.max(0, width - visibleWidth(topLabel) - 2);
   lines.push(
     clampLine(
@@ -465,12 +527,12 @@ export function renderPermissionPrompt(
     const fitted = clampLine(content, innerWidth);
     const pad = Math.max(0, innerWidth - visibleWidth(fitted));
     return clampLine(
-      `${theme.border("│")} ${fitted}${" ".repeat(pad)} ${theme.border("│")}`,
+      `${theme.border("│")}${sidePad}${fitted}${" ".repeat(pad)}${sidePad}${theme.border("│")}`,
       width,
     );
   };
 
-  lines.push(boxRow(theme.bold(cleanSingleLine(req.title))));
+  lines.push(boxRow(theme.bold(safeTitle)));
 
   if (req.locations && req.locations.length > 0) {
     const loc = req.locations[0];
@@ -483,10 +545,11 @@ export function renderPermissionPrompt(
 
   for (let i = 0; i < req.options.length; i++) {
     const opt = req.options[i];
+    const optName = cleanSingleLine(opt.name);
     const active = i === clampedIdx;
     const pointer = active ? theme.accent("▸") : " ";
     const num = theme.dim(`${i + 1}.`);
-    const label = active ? theme.bold(theme.accent(opt.name)) : theme.text(opt.name);
+    const label = active ? theme.bold(theme.accent(optName)) : theme.text(optName);
     const tag = theme.dim("[") + optionTag(opt.kind, theme) + theme.dim("]");
     lines.push(boxRow(`${pointer} ${num} ${label} ${tag}`));
   }

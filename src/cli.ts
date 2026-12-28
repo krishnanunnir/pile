@@ -20,6 +20,14 @@ function getVersion(): string {
   }
 }
 
+function requireValue(argv: string[], index: number, flag: string): string {
+  const val = argv[index];
+  if (index >= argv.length || val === undefined) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return val;
+}
+
 function parseArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
     cwd: process.cwd(),
@@ -32,39 +40,78 @@ function parseArgs(argv: string[]): CliOptions {
   };
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+    const rawArg = argv[i];
+    if (rawArg === "--") {
+      const rest = argv.slice(i + 1);
+      if (rest.length > 0 && opts.prompt === undefined) {
+        opts.prompt = rest.join(" ");
+      }
+      break;
+    }
+
+    let arg = rawArg;
+    let inlineValue: string | undefined;
+    if (rawArg.startsWith("--")) {
+      const eqIdx = rawArg.indexOf("=");
+      if (eqIdx !== -1) {
+        arg = rawArg.slice(0, eqIdx);
+        inlineValue = rawArg.slice(eqIdx + 1);
+      }
+    }
+
+    const takeValue = (flag: string): string => {
+      if (inlineValue !== undefined) {
+        if (inlineValue === "" && flag !== "--prompt" && flag !== "-p" && flag !== "--print") {
+          throw new Error(`Missing value for ${flag}`);
+        }
+        return inlineValue;
+      }
+      return requireValue(argv, ++i, flag);
+    };
+
+    const rejectInlineValue = (flag: string): void => {
+      if (inlineValue !== undefined) {
+        throw new Error(`Unexpected value for ${flag}`);
+      }
+    };
+
     if (arg === "-h" || arg === "--help") {
+      rejectInlineValue(arg);
       opts.showHelp = true;
     } else if (arg === "-v" || arg === "--version") {
+      rejectInlineValue(arg);
       opts.showVersion = true;
     } else if (arg === "--list-agents" || arg === "--agents") {
+      rejectInlineValue(arg);
       opts.listAgents = true;
     } else if (arg === "-a" || arg === "--agent") {
-      opts.agent = argv[++i];
+      opts.agent = takeValue(arg);
     } else if (arg === "--cwd" || arg === "-C") {
-      const val = argv[++i];
-      if (val) opts.cwd = path.resolve(val);
+      opts.cwd = path.resolve(takeValue(arg));
     } else if (arg === "-m" || arg === "--model") {
-      opts.model = argv[++i];
+      opts.model = takeValue(arg);
     } else if (arg === "--mode") {
-      opts.mode = argv[++i];
+      opts.mode = takeValue(arg);
     } else if (arg === "--theme") {
-      opts.theme = argv[++i];
+      opts.theme = takeValue(arg);
     } else if (arg === "-p" || arg === "--prompt" || arg === "--print") {
-      opts.prompt = argv[++i];
+      opts.prompt = takeValue(arg);
     } else if (arg === "-r" || arg === "--resume") {
-      opts.resume = argv[++i];
+      opts.resume = takeValue(arg);
     } else if (arg === "--no-sandbox") {
+      rejectInlineValue(arg);
       opts.noSandbox = true;
     } else if (arg === "--no-system-prompt") {
+      rejectInlineValue(arg);
       opts.noSystemPrompt = true;
     } else if (arg === "--yes" || arg === "--auto-approve" || arg === "-y") {
+      rejectInlineValue(arg);
       opts.autoApprove = true;
-    } else if (!arg.startsWith("-") && opts.prompt === undefined) {
+    } else if (!rawArg.startsWith("-") && opts.prompt === undefined) {
       opts.prompt = argv.slice(i).join(" ");
       break;
-    } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown flag: ${arg}`);
+    } else if (rawArg.startsWith("-")) {
+      throw new Error(`Unknown flag: ${rawArg}`);
     }
   }
 
@@ -124,6 +171,22 @@ async function applyInitialOptions(
   }
 }
 
+function validateCwd(cwd: string): string | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(cwd);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "ENOENT"
+      ? `Working directory does not exist: ${cwd}`
+      : `Cannot access working directory '${cwd}': ${(err as Error).message}`;
+  }
+  if (!stat.isDirectory()) {
+    return `Working directory is not a directory: ${cwd}`;
+  }
+  return null;
+}
+
 async function runHeadless(
   client: AcpClient,
   session: SessionState,
@@ -131,6 +194,8 @@ async function runHeadless(
   systemPromptPrefix?: string,
 ): Promise<number> {
   let exitCode = 0;
+  let terminating = false;
+
   const unsub = client.onEvent((ev) => {
     switch (ev.type) {
       case "agent_chunk":
@@ -146,6 +211,14 @@ async function runHeadless(
           process.stderr.write(`\n[${ev.severity}] ${ev.title}${ev.description ? `: ${ev.description}` : ""}\n`);
         }
         break;
+      case "permission_request":
+        if (ev.request.sessionId === session.sessionId) {
+          process.stderr.write(
+            `\n[permission denied] ${ev.request.title} (pass -y/--auto-approve to allow)\n`,
+          );
+        }
+        ev.request.resolve(null);
+        break;
       case "error":
         exitCode = 1;
         process.stderr.write(`\n[error] ${ev.error.message}\n`);
@@ -158,7 +231,31 @@ async function runHeadless(
   const onSigint = () => {
     void client.cancel(session.sessionId);
   };
+
+  const cleanupSignals = () => {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+    process.off("SIGHUP", onSighup);
+  };
+
+  const handleFatalSignal = (_sig: "SIGTERM" | "SIGHUP", code: number) => {
+    if (terminating) return;
+    terminating = true;
+    exitCode = code;
+    cleanupSignals();
+    unsub();
+    void client.cancel(session.sessionId).catch(() => {});
+    void client.close().catch(() => {}).finally(() => {
+      process.exit(code);
+    });
+  };
+
+  const onSigterm = () => handleFatalSignal("SIGTERM", 143);
+  const onSighup = () => handleFatalSignal("SIGHUP", 129);
+
   process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  process.on("SIGHUP", onSighup);
 
   try {
     const finalPrompt = systemPromptPrefix
@@ -169,7 +266,7 @@ async function runHeadless(
     if (res.stopReason === "cancelled") exitCode = 130;
     return exitCode;
   } finally {
-    process.off("SIGINT", onSigint);
+    cleanupSignals();
     unsub();
     await client.close();
   }
@@ -184,30 +281,40 @@ async function createConnectedSession(
   const client = new AcpClientImpl(
     agent,
     { cwd: opts.cwd, enabled: !opts.noSandbox },
-    { autoApprove: opts.autoApprove || Boolean(opts.prompt) },
+    { autoApprove: opts.autoApprove },
   );
 
-  await client.start();
+  try {
+    await client.start();
 
-  const shouldAppend = Boolean(systemPromptAppend && !opts.noSystemPrompt);
-  let session: SessionState;
-  let needsPromptPrefix = false;
+    const shouldAppend = Boolean(systemPromptAppend && !opts.noSystemPrompt);
+    let session: SessionState;
+    let needsPromptPrefix = false;
 
-  if (opts.resume) {
-    session = await client.loadSession({ sessionId: opts.resume, cwd: opts.cwd });
-  } else {
-    if (shouldAppend && !client.supportsSystemPrompt()) {
-      needsPromptPrefix = true;
+    if (opts.resume) {
+      if (client.getCapabilities()?.loadSession !== true) {
+        throw new Error(
+          `Agent '${agent.id}' does not support resuming sessions (loadSession capability missing).`,
+        );
+      }
+      session = await client.loadSession({ sessionId: opts.resume, cwd: opts.cwd });
+    } else {
+      if (shouldAppend && !client.supportsSystemPrompt()) {
+        needsPromptPrefix = true;
+      }
+      session = await client.newSession({
+        cwd: opts.cwd,
+        systemPromptAppend: shouldAppend && client.supportsSystemPrompt() ? systemPromptAppend : undefined,
+        mcpServers: [],
+      });
     }
-    session = await client.newSession({
-      cwd: opts.cwd,
-      systemPromptAppend: shouldAppend && client.supportsSystemPrompt() ? systemPromptAppend : undefined,
-      mcpServers: [],
-    });
-  }
 
-  await applyInitialOptions(client, session, opts);
-  return { client, session, needsPromptPrefix };
+    await applyInitialOptions(client, session, opts);
+    return { client, session, needsPromptPrefix };
+  } catch (err) {
+    await client.close().catch(() => {});
+    throw err;
+  }
 }
 
 async function main(): Promise<void> {
@@ -243,6 +350,13 @@ async function main(): Promise<void> {
     return;
   }
 
+  const cwdError = validateCwd(opts.cwd);
+  if (cwdError) {
+    process.stderr.write(`${cwdError}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
   const selected = opts.agent ? findAgent(opts.agent, agents) : pickDefaultAgent(agents);
   if (!selected) {
     const msg = opts.agent
@@ -259,6 +373,22 @@ async function main(): Promise<void> {
     );
     process.exitCode = 1;
     return;
+  }
+
+  const isHeadless = opts.prompt !== undefined || !process.stdin.isTTY || !process.stdout.isTTY;
+  let headlessPrompt = opts.prompt;
+  if (isHeadless && headlessPrompt === undefined) {
+    let stdinText = "";
+    for await (const chunk of process.stdin) {
+      stdinText += chunk.toString();
+    }
+    const trimmed = stdinText.trim();
+    if (!trimmed) {
+      process.stderr.write("No prompt provided on stdin and terminal is not interactive.\n");
+      process.exitCode = 1;
+      return;
+    }
+    headlessPrompt = trimmed;
   }
 
   const [{ loadPiCompatContext }, { loadTheme }] = await Promise.all([
@@ -278,28 +408,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Headless one-shot mode (or non-TTY stdin)
-  if (opts.prompt !== undefined) {
+  if (isHeadless) {
     const prefix = connected.needsPromptPrefix ? sysAppend : undefined;
-    const code = await runHeadless(connected.client, connected.session, opts.prompt, prefix);
-    process.exitCode = code;
-    return;
-  }
-
-  if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    let stdinText = "";
-    for await (const chunk of process.stdin) {
-      stdinText += chunk.toString();
-    }
-    const trimmed = stdinText.trim();
-    if (!trimmed) {
-      await connected.client.close();
-      process.stderr.write("No prompt provided on stdin and terminal is not interactive.\n");
-      process.exitCode = 1;
-      return;
-    }
-    const prefix = connected.needsPromptPrefix ? sysAppend : undefined;
-    const code = await runHeadless(connected.client, connected.session, trimmed, prefix);
+    const code = await runHeadless(
+      connected.client,
+      connected.session,
+      headlessPrompt ?? "",
+      prefix,
+    );
     process.exitCode = code;
     return;
   }
@@ -319,20 +435,51 @@ async function main(): Promise<void> {
     theme,
     fileIndex,
     availableAgents: agents,
+    needsPromptPrefix: connected.needsPromptPrefix,
+    systemPromptAppend: opts.noSystemPrompt ? "" : sysAppend,
     onSwitchAgent: async (nextAgent) => {
-      await activeClient.close();
-      const next = await createConnectedSession(nextAgent, { ...opts, resume: undefined }, sysAppend);
+      const prevClient = activeClient;
+      const next = await createConnectedSession(
+        nextAgent,
+        { ...opts, mode: undefined, model: undefined, resume: undefined },
+        sysAppend,
+      );
       activeClient = next.client;
-      return { client: next.client, session: next.session };
-    },
-    onQuit: () => {
-      void activeClient.close();
+      await prevClient.close().catch(() => {});
+      return {
+        client: next.client,
+        session: next.session,
+        needsPromptPrefix: next.needsPromptPrefix,
+      };
     },
   });
+
+  let shuttingDown = false;
+  const handleFatalSignal = (code: number) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    cleanupSignals();
+    void app
+      .stop()
+      .catch(() => {})
+      .then(() => activeClient.close().catch(() => {}))
+      .finally(() => {
+        process.exit(code);
+      });
+  };
+  const onSigterm = () => handleFatalSignal(143);
+  const onSighup = () => handleFatalSignal(129);
+  const cleanupSignals = () => {
+    process.off("SIGTERM", onSigterm);
+    process.off("SIGHUP", onSighup);
+  };
+  process.on("SIGTERM", onSigterm);
+  process.on("SIGHUP", onSighup);
 
   try {
     await app.start();
   } finally {
+    cleanupSignals();
     await app.stop();
     await activeClient.close();
   }

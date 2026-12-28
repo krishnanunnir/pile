@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -19,8 +19,83 @@ export interface FooterInfo {
   busy?: boolean;
 }
 
+type GitStatusResult =
+  | { kind: "ok"; branch?: string; dirty: boolean }
+  | { kind: "not_repo" }
+  | { kind: "error" };
+
+function parseGitStatusOutput(out: string): { branch?: string; dirty: boolean } {
+  const lines = out.split(/\r?\n/).filter((l) => l.length > 0);
+  if (lines.length === 0) return { dirty: false };
+
+  let branch: string | undefined;
+  const header = lines[0];
+  if (header.startsWith("## ")) {
+    const rest = header.slice(3).trim();
+    const noCommits = rest.match(/^No commits yet on (.+)$/i);
+    const initial = rest.match(/^Initial commit on (.+)$/i);
+    if (noCommits) {
+      branch = noCommits[1].trim();
+    } else if (initial) {
+      branch = initial[1].trim();
+    } else if (rest.startsWith("HEAD (no branch)")) {
+      branch = "HEAD";
+    } else {
+      branch = rest.split("...")[0]?.trim() || undefined;
+    }
+  }
+
+  const dirty = lines.slice(1).some((l) => l.trim().length > 0);
+  return { branch, dirty };
+}
+
+function isNotGitRepoError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: number | string; status?: number };
+  return e.code === 128 || e.status === 128;
+}
+
+function fetchGitStatusAsync(cwd: string): Promise<GitStatusResult> {
+  return new Promise<GitStatusResult>((resolve) => {
+    try {
+      execFile(
+        "git",
+        ["status", "--porcelain", "-b"],
+        {
+          cwd,
+          encoding: "utf8",
+          timeout: 1000,
+          windowsHide: true,
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve(isNotGitRepoError(err) ? { kind: "not_repo" } : { kind: "error" });
+            return;
+          }
+          const parsed = parseGitStatusOutput(stdout);
+          resolve({ kind: "ok", branch: parsed.branch, dirty: parsed.dirty });
+        },
+      );
+    } catch (err) {
+      resolve(isNotGitRepoError(err) ? { kind: "not_repo" } : { kind: "error" });
+    }
+  });
+}
+
 /**
- * Fast, non-throwing git status check returning branch name and dirty flag.
+ * Non-blocking async git status check returning branch name and dirty flag.
+ */
+export async function getGitStatusAsync(cwd: string): Promise<{ branch?: string; dirty: boolean }> {
+  const res = await fetchGitStatusAsync(cwd);
+  if (res.kind === "ok") {
+    return { branch: res.branch, dirty: res.dirty };
+  }
+  return { dirty: false };
+}
+
+/**
+ * Fast, non-throwing synchronous git status check returning branch name and dirty flag.
+ * Kept for backward compatibility; prefer `getGitStatusAsync` in event-loop code.
  */
 export function getGitStatus(cwd: string): { branch?: string; dirty: boolean } {
   try {
@@ -30,28 +105,7 @@ export function getGitStatus(cwd: string): { branch?: string; dirty: boolean } {
       timeout: 1000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const lines = out.split(/\r?\n/).filter((l) => l.length > 0);
-    if (lines.length === 0) return { dirty: false };
-
-    let branch: string | undefined;
-    const header = lines[0];
-    if (header.startsWith("## ")) {
-      const rest = header.slice(3).trim();
-      const noCommits = rest.match(/^No commits yet on (.+)$/i);
-      const initial = rest.match(/^Initial commit on (.+)$/i);
-      if (noCommits) {
-        branch = noCommits[1].trim();
-      } else if (initial) {
-        branch = initial[1].trim();
-      } else if (rest.startsWith("HEAD (no branch)")) {
-        branch = "HEAD";
-      } else {
-        branch = rest.split("...")[0]?.trim() || undefined;
-      }
-    }
-
-    const dirty = lines.slice(1).some((l) => l.trim().length > 0);
-    return { branch, dirty };
+    return parseGitStatusOutput(out);
   } catch {
     return { dirty: false };
   }
@@ -64,14 +118,24 @@ function formatFolder(cwd: string): string {
   return path.basename(resolved) || resolved;
 }
 
-function formatCost(amount: number, currency?: string): string {
+function formatCost(amount: number, currency?: string): string | undefined {
+  if (!Number.isFinite(amount) || amount < 0) return undefined;
   const sym = !currency || currency.toUpperCase() === "USD" ? "$" : `${currency} `;
   if (amount > 0 && amount < 0.01) return `${sym}${amount.toFixed(4)}`;
   return `${sym}${amount.toFixed(2)}`;
 }
 
 function formatContext(info: FooterInfo, theme: ThemeFns): string | undefined {
-  if (info.usedTokens == null || !info.maxTokens || info.maxTokens <= 0) return undefined;
+  if (
+    info.usedTokens == null ||
+    info.maxTokens == null ||
+    !Number.isFinite(info.usedTokens) ||
+    !Number.isFinite(info.maxTokens) ||
+    info.usedTokens < 0 ||
+    info.maxTokens <= 0
+  ) {
+    return undefined;
+  }
   const pct = Math.min(999, Math.max(0, Math.round((info.usedTokens / info.maxTokens) * 100)));
   const label = `ctx ${pct}%`;
   if (pct >= 90) return theme.error(label);
@@ -104,7 +168,9 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
   const agentOnly = info.agentId ? theme.dim(info.agentId) : undefined;
   const thinking = info.thinking ? theme.dim(info.thinking) : undefined;
   const ctx = formatContext(info, theme);
-  const cost = info.costAmount != null ? theme.dim(formatCost(info.costAmount, info.costCurrency)) : undefined;
+  const formattedCost =
+    info.costAmount != null ? formatCost(info.costAmount, info.costCurrency) : undefined;
+  const cost = formattedCost !== undefined ? theme.dim(formattedCost) : undefined;
 
   const candidates: Array<Array<string | undefined>> = [
     // Full
@@ -137,7 +203,7 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
 }
 
 /**
- * FooterBar component polling git status every 5 seconds via an unref'd timer.
+ * FooterBar component polling git status asynchronously every 5 seconds via an unref'd timer.
  */
 export class FooterBar implements Component {
   private info: FooterInfo;
@@ -145,6 +211,8 @@ export class FooterBar implements Component {
   private onChange?: () => void;
   private timer?: ReturnType<typeof setInterval>;
   private disposed = false;
+  private gitInFlight = false;
+  private gitPending = false;
 
   constructor(initialInfo: FooterInfo, theme: ThemeFns, onChange?: () => void) {
     this.info = { ...initialInfo };
@@ -164,7 +232,11 @@ export class FooterBar implements Component {
 
   update(partial: Partial<FooterInfo>): void {
     const cwdChanged = partial.cwd !== undefined && partial.cwd !== this.info.cwd;
-    this.info = { ...this.info, ...partial };
+    this.info = {
+      ...this.info,
+      ...partial,
+      ...(cwdChanged && partial.branch === undefined ? { branch: undefined, dirty: false } : {}),
+    };
     if (cwdChanged) {
       this.refreshGit();
     }
@@ -179,12 +251,36 @@ export class FooterBar implements Component {
   }
 
   refreshGit(): void {
-    const status = getGitStatus(this.info.cwd);
-    const changed = status.branch !== this.info.branch || status.dirty !== this.info.dirty;
-    this.info = { ...this.info, branch: status.branch, dirty: status.dirty };
-    if (changed && this.onChange) {
-      this.onChange();
+    if (this.disposed) return;
+    if (this.gitInFlight) {
+      this.gitPending = true;
+      return;
     }
+
+    const targetCwd = this.info.cwd;
+    this.gitInFlight = true;
+    void fetchGitStatusAsync(targetCwd)
+      .then((res) => {
+        if (this.disposed || this.info.cwd !== targetCwd) return;
+        if (res.kind === "error") {
+          // Preserve last known branch/dirty on timeout or transient errors.
+          return;
+        }
+        const nextBranch = res.kind === "not_repo" ? undefined : res.branch;
+        const nextDirty = res.kind === "not_repo" ? false : res.dirty;
+        const changed = nextBranch !== this.info.branch || nextDirty !== this.info.dirty;
+        this.info = { ...this.info, branch: nextBranch, dirty: nextDirty };
+        if (changed && this.onChange) {
+          this.onChange();
+        }
+      })
+      .finally(() => {
+        this.gitInFlight = false;
+        if (!this.disposed && (this.gitPending || this.info.cwd !== targetCwd)) {
+          this.gitPending = false;
+          this.refreshGit();
+        }
+      });
   }
 
   dispose(): void {

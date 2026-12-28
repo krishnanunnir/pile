@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import * as acp from "@agentclientprotocol/sdk";
 import {
   createFsHandlers,
   isPathAllowedWrite,
@@ -36,6 +38,25 @@ describe("sandbox path guards", () => {
     assert.equal(isPathDeniedRead(path.join(home, ".gnupg", "secring.gpg")), true);
   });
 
+  it("isPathDeniedRead and isPathAllowedWrite block uppercase sensitive home dirs on case-insensitive FS", (t) => {
+    if (process.platform !== "darwin" && process.platform !== "win32") {
+      t.skip("case-insensitive FS check applies on darwin/win32");
+      return;
+    }
+    const home = os.homedir();
+    assert.equal(isPathDeniedRead(path.join(home, ".SSH", "config")), true);
+    assert.equal(isPathDeniedRead(path.join(home, ".SSH", "nonexistent_key")), true);
+    assert.equal(isPathDeniedRead(path.join(home, ".AWS", "credentials")), true);
+    assert.equal(isPathDeniedRead(path.join(home, ".GNUPG", "pubring.kbx")), true);
+    assert.equal(
+      isPathAllowedWrite(path.join(home, ".SSH", "authorized_keys"), {
+        cwd: workspace,
+        enabled: false,
+      }),
+      false,
+    );
+  });
+
   it("isPathDeniedRead denies sensitive basenames case-insensitively and allows example/sample", () => {
     assert.equal(isPathDeniedRead(path.join(workspace, ".env")), true);
     assert.equal(isPathDeniedRead(path.join(workspace, ".ENV")), true);
@@ -60,6 +81,40 @@ describe("sandbox path guards", () => {
 
     assert.equal(isPathDeniedRead(path.join(workspace, "sub", "..", ".env")), true);
     assert.equal(isPathDeniedRead(linkPath), true);
+  });
+
+  it("fails closed for dangling symlink chains deeper than 16 hops and symlink loops", () => {
+    const opts = { cwd: workspace, enabled: true };
+    const chainDir = path.join(workspace, "deep-chain");
+    fs.mkdirSync(chainDir, { recursive: true });
+
+    // Build an 18-hop dangling symlink chain ending at ~/.ssh/new_evil_key
+    let target = path.join(os.homedir(), ".ssh", "new_evil_key");
+    for (let i = 0; i < 18; i++) {
+      const link = path.join(chainDir, `hop-${i}`);
+      fs.symlinkSync(target, link);
+      target = link;
+    }
+    assert.equal(isPathDeniedRead(target), true);
+    assert.equal(isPathAllowedWrite(target, opts), false);
+
+    // Build an 18-hop dangling symlink chain ending outside workspace
+    let outsideTarget = path.join(os.homedir(), "pi-lite-deep-outside-nonexistent.txt");
+    for (let i = 0; i < 18; i++) {
+      const link = path.join(chainDir, `out-${i}`);
+      fs.symlinkSync(outsideTarget, link);
+      outsideTarget = link;
+    }
+    assert.equal(isPathDeniedRead(outsideTarget), true);
+    assert.equal(isPathAllowedWrite(outsideTarget, opts), false);
+
+    // Direct 2-node symlink loop: a -> b -> a
+    const loopA = path.join(chainDir, "loop-a");
+    const loopB = path.join(chainDir, "loop-b");
+    fs.symlinkSync(loopB, loopA);
+    fs.symlinkSync(loopA, loopB);
+    assert.equal(isPathDeniedRead(loopA), true);
+    assert.equal(isPathAllowedWrite(loopA, opts), false);
   });
 
   it("isPathAllowedWrite enforces cwd, tmp, extraWritableDirs, and sensitive denies", () => {
@@ -141,19 +196,69 @@ describe("createFsHandlers", () => {
     assert.equal(zeroLimit.content, "");
   });
 
-  it("denies reading and writing sensitive files with clear errors", async () => {
+  it("denies reading and writing sensitive files with structured RequestError", async () => {
     const envPath = path.join(tmpDir, ".env");
     fs.writeFileSync(envPath, "API_KEY=secret\n");
     const fsHandlers = createFsHandlers({ cwd: tmpDir, enabled: true });
 
     await assert.rejects(
       () => fsHandlers.readTextFile({ sessionId: "s1", path: envPath }),
-      /denied reading/i,
+      (err: unknown) =>
+        err instanceof acp.RequestError &&
+        err.code === -32602 &&
+        /denied reading/i.test(err.message),
     );
     await assert.rejects(
       () => fsHandlers.writeTextFile({ sessionId: "s1", path: envPath, content: "NEW=1" }),
-      /denied writing/i,
+      (err: unknown) =>
+        err instanceof acp.RequestError &&
+        err.code === -32602 &&
+        /denied writing/i.test(err.message),
     );
+  });
+
+  it("rejects files exceeding the 10 MiB read size cap", async () => {
+    const bigFile = path.join(tmpDir, "huge.txt");
+    const fh = fs.openSync(bigFile, "w");
+    fs.ftruncateSync(fh, 10 * 1024 * 1024 + 10);
+    fs.closeSync(fh);
+
+    const fsHandlers = createFsHandlers({ cwd: tmpDir, enabled: true });
+    await assert.rejects(
+      () => fsHandlers.readTextFile({ sessionId: "s1", path: bigFile }),
+      (err: unknown) =>
+        err instanceof acp.RequestError &&
+        err.code === -32602 &&
+        /maximum readable size/i.test(err.message),
+    );
+  });
+
+  it("rejects directories and FIFOs without hanging", async () => {
+    const fsHandlers = createFsHandlers({ cwd: tmpDir, enabled: true });
+    const subDir = path.join(tmpDir, "a-dir");
+    fs.mkdirSync(subDir, { recursive: true });
+
+    await assert.rejects(
+      () => fsHandlers.readTextFile({ sessionId: "s1", path: subDir }),
+      (err: unknown) =>
+        err instanceof acp.RequestError &&
+        err.code === -32602 &&
+        /non-regular file/i.test(err.message),
+    );
+
+    if (process.platform !== "win32") {
+      const fifoPath = path.join(tmpDir, "test.fifo");
+      const mk = spawnSync("mkfifo", [fifoPath]);
+      if (mk.status === 0) {
+        await assert.rejects(
+          () => fsHandlers.readTextFile({ sessionId: "s1", path: fifoPath }),
+          (err: unknown) =>
+            err instanceof acp.RequestError &&
+            err.code === -32602 &&
+            /non-regular file/i.test(err.message),
+        );
+      }
+    }
   });
 
   it("writes files inside cwd (creating parent directories) and blocks outside writes", async () => {
@@ -170,87 +275,233 @@ describe("createFsHandlers", () => {
           path: path.join(os.homedir(), "pi-lite-blocked-write.txt"),
           content: "nope",
         }),
-      /denied writing/i,
+      (err: unknown) =>
+        err instanceof acp.RequestError &&
+        err.code === -32602 &&
+        /denied writing/i.test(err.message),
     );
   });
 });
 
 describe("TerminalManager", () => {
-  const manager = new TerminalManager();
-
-  after(() => {
-    manager.cleanup();
-  });
-
   it("creates, reads output, waits for exit, and releases a terminal", async () => {
-    const { terminalId } = await manager.create({
-      sessionId: "s1",
-      command: process.execPath,
-      args: ["-e", 'console.log("out"); console.error("err");'],
-    });
+    const manager = new TerminalManager();
+    try {
+      const { terminalId } = await manager.create({
+        sessionId: "s1",
+        command: process.execPath,
+        args: ["-e", 'console.log("out"); console.error("err");'],
+      });
 
-    const exit = await manager.waitForExit({ sessionId: "s1", terminalId });
-    assert.equal(exit.exitCode, 0);
-    assert.equal(exit.signal, null);
+      const exit = await manager.waitForExit({ sessionId: "s1", terminalId });
+      assert.equal(exit.exitCode, 0);
+      assert.equal(exit.signal, null);
 
-    const out = await manager.output({ sessionId: "s1", terminalId });
-    assert.match(out.output, /out/);
-    assert.match(out.output, /err/);
-    assert.equal(out.truncated, false);
-    assert.equal(out.exitStatus?.exitCode, 0);
+      const out = await manager.output({ sessionId: "s1", terminalId });
+      assert.match(out.output, /out/);
+      assert.match(out.output, /err/);
+      assert.equal(out.truncated, false);
+      assert.equal(out.exitStatus?.exitCode, 0);
 
-    await manager.release({ sessionId: "s1", terminalId });
-    await assert.rejects(
-      () => manager.output({ sessionId: "s1", terminalId }),
-      /unknown terminal/i,
-    );
+      await manager.release({ sessionId: "s1", terminalId });
+      await assert.rejects(
+        () => manager.output({ sessionId: "s1", terminalId }),
+        (err: unknown) =>
+          err instanceof acp.RequestError &&
+          err.code === -32602 &&
+          /unknown terminal/i.test(err.message),
+      );
+    } finally {
+      await manager.cleanupAndWait();
+    }
   });
 
-  it("truncates output from the front on a valid UTF-8 boundary", async () => {
-    // Each emoji is 4 UTF-8 bytes. Writing 20 emojis = 80 bytes; limit 18 bytes keeps tail cleanly.
-    const { terminalId } = await manager.create({
-      sessionId: "s1",
-      command: process.execPath,
-      args: ["-e", 'process.stdout.write("😀".repeat(20))'],
-      outputByteLimit: 18,
-    });
+  it("truncates multi-chunk output from the front on a valid UTF-8 boundary", async () => {
+    const manager = new TerminalManager();
+    try {
+      // Emit 4-byte emojis split across separate writes to exercise chunked truncation.
+      const script = [
+        'const buf = Buffer.from("😀".repeat(20), "utf8");',
+        'for (let i = 0; i < buf.length; i += 3) { process.stdout.write(buf.subarray(i, i + 3)); }',
+      ].join("\n");
+      const { terminalId } = await manager.create({
+        sessionId: "s1",
+        command: process.execPath,
+        args: ["-e", script],
+        outputByteLimit: 18,
+      });
 
-    await manager.waitForExit({ sessionId: "s1", terminalId });
-    const out = await manager.output({ sessionId: "s1", terminalId });
+      await manager.waitForExit({ sessionId: "s1", terminalId });
+      const out = await manager.output({ sessionId: "s1", terminalId });
 
-    assert.equal(out.truncated, true);
-    assert.ok(Buffer.byteLength(out.output, "utf8") <= 18);
-    assert.equal(out.output.includes("\uFFFD"), false);
-    assert.equal(out.output, "😀".repeat(4));
+      assert.equal(out.truncated, true);
+      assert.ok(Buffer.byteLength(out.output, "utf8") <= 18);
+      assert.equal(out.output.includes("\uFFFD"), false);
+      assert.equal(out.output, "😀".repeat(4));
 
-    await manager.release({ sessionId: "s1", terminalId });
+      await manager.release({ sessionId: "s1", terminalId });
+    } finally {
+      await manager.cleanupAndWait();
+    }
+  });
+
+  it("resolves relative cwd against defaultCwd and validates cwd against sandbox", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-term-cwd-"));
+    const sub = path.join(root, "sub");
+    fs.mkdirSync(sub, { recursive: true });
+    const manager = new TerminalManager(root, { cwd: root, enabled: true });
+
+    try {
+      const { terminalId } = await manager.create({
+        sessionId: "s1",
+        cwd: "sub",
+        command: process.execPath,
+        args: ["-e", "process.stdout.write(process.cwd())"],
+      });
+      await manager.waitForExit({ sessionId: "s1", terminalId });
+      const out = await manager.output({ sessionId: "s1", terminalId });
+      assert.equal(fs.realpathSync(out.output), fs.realpathSync(sub));
+
+      await assert.rejects(
+        () =>
+          manager.create({
+            sessionId: "s1",
+            cwd: path.join(os.homedir(), ".ssh"),
+            command: process.execPath,
+            args: ["-e", "process.exit(0)"],
+          }),
+        (err: unknown) => err instanceof acp.RequestError && /denied terminal cwd/i.test(err.message),
+      );
+
+      await assert.rejects(
+        () =>
+          manager.create({
+            sessionId: "s1",
+            cwd: os.homedir(),
+            command: process.execPath,
+            args: ["-e", "process.exit(0)"],
+          }),
+        (err: unknown) => err instanceof acp.RequestError && /denied terminal cwd/i.test(err.message),
+      );
+    } finally {
+      await manager.cleanupAndWait();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("filters secret env vars from inherited process.env unless explicitly provided", async () => {
+    const manager = new TerminalManager();
+    const prev = {
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+      PI_LITE_CUSTOM_SECRET: process.env.PI_LITE_CUSTOM_SECRET,
+      PI_LITE_SAFE_VAR: process.env.PI_LITE_SAFE_VAR,
+    };
+    process.env.AWS_SECRET_ACCESS_KEY = "aws-secret";
+    process.env.OPENAI_API_KEY = "openai-secret";
+    process.env.GITHUB_TOKEN = "gh-secret";
+    process.env.SSH_AUTH_SOCK = "/tmp/ssh-agent.sock";
+    process.env.PI_LITE_CUSTOM_SECRET = "custom-secret";
+    process.env.PI_LITE_SAFE_VAR = "safe-value";
+
+    try {
+      const { terminalId } = await manager.create({
+        sessionId: "s1",
+        command: process.execPath,
+        args: ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+        env: [{ name: "GITHUB_TOKEN", value: "explicit-override" }],
+      });
+      await manager.waitForExit({ sessionId: "s1", terminalId });
+      const out = await manager.output({ sessionId: "s1", terminalId });
+      const childEnv = JSON.parse(out.output) as Record<string, string | undefined>;
+
+      assert.equal(childEnv.AWS_SECRET_ACCESS_KEY, undefined);
+      assert.equal(childEnv.OPENAI_API_KEY, undefined);
+      assert.equal(childEnv.SSH_AUTH_SOCK, undefined);
+      assert.equal(childEnv.PI_LITE_CUSTOM_SECRET, undefined);
+      assert.equal(childEnv.PI_LITE_SAFE_VAR, "safe-value");
+      assert.equal(childEnv.GITHUB_TOKEN, "explicit-override");
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await manager.cleanupAndWait();
+    }
   });
 
   it("kills a long-running process cleanly", async () => {
+    const manager = new TerminalManager();
+    try {
+      const { terminalId } = await manager.create({
+        sessionId: "s1",
+        command: process.execPath,
+        args: ["-e", "setInterval(() => {}, 1000)"],
+      });
+
+      await manager.kill({ sessionId: "s1", terminalId });
+      const exit = await manager.waitForExit({ sessionId: "s1", terminalId });
+      assert.ok(exit.signal === "SIGTERM" || exit.signal === "SIGKILL" || exit.exitCode !== 0);
+
+      await manager.release({ sessionId: "s1", terminalId });
+    } finally {
+      await manager.cleanupAndWait();
+    }
+  });
+
+  it("cleanupAndWait escalates to SIGKILL when a terminal ignores SIGTERM", async () => {
+    const manager = new TerminalManager();
     const { terminalId } = await manager.create({
       sessionId: "s1",
       command: process.execPath,
-      args: ["-e", "setInterval(() => {}, 1000)"],
+      args: [
+        "-e",
+        'process.on("SIGTERM", () => {}); console.log("PID=" + process.pid); setInterval(() => {}, 1000);',
+      ],
     });
 
-    await manager.kill({ sessionId: "s1", terminalId });
-    const exit = await manager.waitForExit({ sessionId: "s1", terminalId });
-    assert.ok(exit.signal === "SIGTERM" || exit.signal === "SIGKILL" || exit.exitCode !== 0);
+    // Wait until the SIGTERM trap is installed and PID printed.
+    let pid = 0;
+    for (let i = 0; i < 40; i++) {
+      const out = await manager.output({ sessionId: "s1", terminalId });
+      const m = out.output.match(/PID=(\d+)/);
+      if (m) {
+        pid = Number(m[1]);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(pid > 0, "expected child PID output");
 
-    await manager.release({ sessionId: "s1", terminalId });
+    await manager.cleanupAndWait(150);
+
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, "process ignoring SIGTERM should be SIGKILLed");
   });
 
   it("handles spawn errors gracefully without crashing", async () => {
-    const { terminalId } = await manager.create({
-      sessionId: "s1",
-      command: "pi-lite-definitely-nonexistent-binary-xyz",
-    });
+    const manager = new TerminalManager();
+    try {
+      const { terminalId } = await manager.create({
+        sessionId: "s1",
+        command: "pi-lite-definitely-nonexistent-binary-xyz",
+      });
 
-    const exit = await manager.waitForExit({ sessionId: "s1", terminalId });
-    assert.equal(exit.exitCode, -1);
+      const exit = await manager.waitForExit({ sessionId: "s1", terminalId });
+      assert.equal(exit.exitCode, -1);
 
-    const out = await manager.output({ sessionId: "s1", terminalId });
-    assert.ok(out.output.length > 0);
-    await manager.release({ sessionId: "s1", terminalId });
+      const out = await manager.output({ sessionId: "s1", terminalId });
+      assert.ok(out.output.length > 0);
+      await manager.release({ sessionId: "s1", terminalId });
+    } finally {
+      await manager.cleanupAndWait();
+    }
   });
 });
