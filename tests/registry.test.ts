@@ -1,0 +1,498 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, it } from "node:test";
+import {
+  DEFAULT_CUSTOM_AGENTS_PATH,
+  DEFAULT_REGISTRY_PATH,
+  findAgent,
+  formatAgentTable,
+  loadCustomAgents,
+  loadRegistry,
+  pickDefaultAgent,
+  resolveAgents,
+} from "../src/acp/registry.js";
+import type { RegistryAgent, ResolvedAgent } from "../src/types.js";
+
+function makeTempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "pi-lite-registry-test-"));
+}
+
+function writeExecutable(dir: string, name: string): string {
+  const fullPath = path.join(dir, name);
+  fs.writeFileSync(fullPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.chmodSync(fullPath, 0o755);
+  return fullPath;
+}
+
+function writeNonExecutable(dir: string, name: string): string {
+  const fullPath = path.join(dir, name);
+  fs.writeFileSync(fullPath, "not executable\n", { mode: 0o644 });
+  fs.chmodSync(fullPath, 0o644);
+  return fullPath;
+}
+
+function writeJson(filePath: string, data: unknown): void {
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+}
+
+function currentPlatformKey(): string {
+  const platform =
+    process.platform === "win32"
+      ? "windows"
+      : process.platform === "darwin"
+        ? "darwin"
+        : "linux";
+  const arch =
+    process.arch === "arm64"
+      ? "aarch64"
+      : process.arch === "x64"
+        ? "x86_64"
+        : process.arch;
+  return `${platform}-${arch}`;
+}
+
+describe("ACP registry", () => {
+  it("exports expected default paths", () => {
+    assert.equal(
+      DEFAULT_REGISTRY_PATH,
+      path.join(os.homedir(), ".t3", "caches", "acp-registry", "registry.json"),
+    );
+    assert.equal(
+      DEFAULT_CUSTOM_AGENTS_PATH,
+      path.join(os.homedir(), ".pi-lite", "agents.json"),
+    );
+  });
+
+  it("loads registry JSON (wrapped object and array) and handles missing/malformed files", () => {
+    const dir = makeTempDir();
+    try {
+      const wrappedPath = path.join(dir, "wrapped.json");
+      const arrayPath = path.join(dir, "array.json");
+      const badPath = path.join(dir, "bad.json");
+      const missingPath = path.join(dir, "missing.json");
+
+      const sample: RegistryAgent[] = [
+        { id: "mistral-vibe", name: "Mistral Vibe", version: "3.2.8" },
+      ];
+      writeJson(wrappedPath, { version: 1, agents: sample });
+      writeJson(arrayPath, sample);
+      fs.writeFileSync(badPath, "{ not json", "utf8");
+
+      assert.equal(loadRegistry(wrappedPath).length, 1);
+      assert.equal(loadRegistry(arrayPath).length, 1);
+      assert.deepEqual(loadRegistry(badPath), []);
+      assert.deepEqual(loadRegistry(missingPath), []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads custom agents (array and wrapped) and ignores invalid entries", () => {
+    const dir = makeTempDir();
+    try {
+      const arrayPath = path.join(dir, "custom-array.json");
+      const wrappedPath = path.join(dir, "custom-wrapped.json");
+      const missingPath = path.join(dir, "missing.json");
+
+      writeJson(arrayPath, [
+        { id: "my-agent", command: "my-bin", args: ["--acp"] },
+        { id: "", command: "bad" },
+        { id: "missing-cmd" },
+      ]);
+      writeJson(wrappedPath, {
+        agents: [{ id: "wrapped-agent", command: "/bin/echo" }],
+      });
+
+      const fromArray = loadCustomAgents(arrayPath);
+      assert.equal(fromArray.length, 1);
+      assert.equal(fromArray[0].id, "my-agent");
+
+      const fromWrapped = loadCustomAgents(wrappedPath);
+      assert.equal(fromWrapped.length, 1);
+      assert.equal(fromWrapped[0].id, "wrapped-agent");
+
+      assert.deepEqual(loadCustomAgents(missingPath), []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves local binaries, npx, uvx, unavailable agents, and sorts properly", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir);
+    try {
+      const vibePath = writeExecutable(binDir, "vibe-acp");
+      const geminiPath = writeExecutable(binDir, "gemini");
+      const npxPath = writeExecutable(binDir, "npx");
+      const uvxPath = writeExecutable(binDir, "uvx");
+      const customBin = writeExecutable(binDir, "my-custom-acp");
+      const platformBin = writeExecutable(binDir, "custom-plat-bin");
+      writeNonExecutable(binDir, "antigravity");
+      writeExecutable(binDir, "claude");
+
+      const pKey = currentPlatformKey();
+      const registryPath = path.join(dir, "registry.json");
+      const customPath = path.join(dir, "agents.json");
+
+      const registry: RegistryAgent[] = [
+        {
+          id: "mistral-vibe",
+          name: "Mistral Vibe",
+          version: "3.2.8",
+          distribution: {
+            binary: { [pKey]: { cmd: "./vibe-acp" } },
+          },
+        },
+        {
+          id: "gemini",
+          name: "Gemini CLI",
+          version: "0.74.1",
+          distribution: {
+            npx: { package: "@google/gemini-cli@0.74.1", args: ["--acp"] },
+          },
+        },
+        {
+          id: "claude-acp",
+          name: "Claude Agent",
+          version: "0.120.1",
+          distribution: {
+            npx: { package: "@agentclientprotocol/claude-agent-acp@0.120.1" },
+          },
+        },
+        {
+          id: "pi-acp",
+          name: "pi ACP",
+          version: "0.0.36",
+          distribution: {
+            npx: { package: "pi-acp@0.0.36" },
+          },
+        },
+        {
+          id: "fast-agent",
+          name: "Fast Agent",
+          version: "0.10.66",
+          distribution: {
+            uvx: {
+              package: "fast-agent-acp==0.10.66",
+              args: ["--stdio"],
+              env: { FAST_AGENT: "1" },
+            },
+          },
+        },
+        {
+          id: "plat-agent",
+          name: "Platform Agent",
+          distribution: {
+            binary: {
+              [pKey]: { cmd: "./sub/custom-plat-bin", args: ["acp"] },
+            },
+          },
+        },
+        {
+          id: "antigravity-acp",
+          name: "Google Antigravity",
+          version: "1.6.2",
+          distribution: {
+            binary: {
+              [pKey]: { cmd: "./antigravity", args: ["acp", "--process-per-session"] },
+            },
+          },
+        },
+        {
+          id: "ghost-agent",
+          name: "Ghost Agent",
+          distribution: {
+            binary: {
+              [pKey]: { cmd: "./does-not-exist" },
+            },
+          },
+        },
+      ];
+
+      writeJson(registryPath, { agents: registry });
+      writeJson(customPath, [
+        {
+          id: "alpha-custom",
+          name: "Alpha Custom",
+          command: "my-custom-acp",
+          args: ["--stdio"],
+        },
+        {
+          id: "ghost-agent",
+          name: "Ghost Override",
+          command: customBin,
+          args: ["--override"],
+        },
+        {
+          id: "broken-custom",
+          name: "Broken Custom",
+          command: path.join(dir, "missing-custom-bin"),
+        },
+      ]);
+
+      const resolved = resolveAgents({
+        registryPath,
+        customConfigPath: customPath,
+        envPath: binDir,
+      });
+
+      const byId = new Map(resolved.map((a) => [a.id, a]));
+
+      // Local known binaries
+      assert.equal(byId.get("mistral-vibe")?.available, true);
+      assert.equal(byId.get("mistral-vibe")?.source, "local");
+      assert.equal(byId.get("mistral-vibe")?.command, vibePath);
+
+      assert.equal(byId.get("gemini")?.available, true);
+      assert.equal(byId.get("gemini")?.source, "local");
+      assert.equal(byId.get("gemini")?.command, geminiPath);
+      assert.deepEqual(byId.get("gemini")?.args, ["--acp"]);
+
+      // Registry platform binary resolved via PATH basename
+      assert.equal(byId.get("plat-agent")?.available, true);
+      assert.equal(byId.get("plat-agent")?.source, "local");
+      assert.equal(byId.get("plat-agent")?.command, platformBin);
+      assert.deepEqual(byId.get("plat-agent")?.args, ["acp"]);
+
+      // Non-executable antigravity must NOT be marked available
+      assert.equal(byId.get("antigravity-acp")?.available, false);
+
+      // npx fallback + claude CLI note
+      assert.equal(byId.get("claude-acp")?.available, true);
+      assert.equal(byId.get("claude-acp")?.source, "registry");
+      assert.equal(byId.get("claude-acp")?.command, npxPath);
+      assert.deepEqual(byId.get("claude-acp")?.args, [
+        "-y",
+        "@agentclientprotocol/claude-agent-acp@0.120.1",
+      ]);
+      assert.match(byId.get("claude-acp")?.launchHint ?? "", /claude CLI found/);
+
+      assert.equal(byId.get("pi-acp")?.available, true);
+      assert.equal(byId.get("pi-acp")?.command, npxPath);
+      assert.deepEqual(byId.get("pi-acp")?.args, ["-y", "pi-acp@0.0.36"]);
+
+      // uvx fallback with env
+      assert.equal(byId.get("fast-agent")?.available, true);
+      assert.equal(byId.get("fast-agent")?.source, "registry");
+      assert.equal(byId.get("fast-agent")?.command, uvxPath);
+      assert.deepEqual(byId.get("fast-agent")?.args, [
+        "fast-agent-acp==0.10.66",
+        "--stdio",
+      ]);
+      assert.deepEqual(byId.get("fast-agent")?.env, { FAST_AGENT: "1" });
+
+      // Custom overrides same-id registry entry
+      assert.equal(byId.get("ghost-agent")?.source, "custom");
+      assert.equal(byId.get("ghost-agent")?.available, true);
+      assert.equal(byId.get("ghost-agent")?.command, customBin);
+      assert.deepEqual(byId.get("ghost-agent")?.args, ["--override"]);
+      assert.equal(byId.get("ghost-agent")?.name, "Ghost Override");
+
+      assert.equal(byId.get("broken-custom")?.available, false);
+      assert.equal(byId.get("broken-custom")?.source, "custom");
+
+      // Sort order: available local -> available custom -> available registry -> unavailable
+      const orderGroups = resolved.map((a) =>
+        !a.available ? 3 : a.source === "local" ? 0 : a.source === "custom" ? 1 : 2,
+      );
+      const sortedGroups = [...orderGroups].sort((a, b) => a - b);
+      assert.deepEqual(orderGroups, sortedGroups);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks npx/uvx agents unavailable when npx/uvx are not on PATH", () => {
+    const dir = makeTempDir();
+    const emptyBin = path.join(dir, "empty-bin");
+    fs.mkdirSync(emptyBin);
+    try {
+      const registryPath = path.join(dir, "registry.json");
+      writeJson(registryPath, {
+        agents: [
+          {
+            id: "codex-acp",
+            name: "Codex",
+            distribution: { npx: { package: "@agentclientprotocol/codex-acp" } },
+          },
+          {
+            id: "fast-agent",
+            name: "Fast Agent",
+            distribution: { uvx: { package: "fast-agent-acp" } },
+          },
+        ],
+      });
+      const resolved = resolveAgents({
+        registryPath,
+        customConfigPath: path.join(dir, "none.json"),
+        envPath: emptyBin,
+      });
+      assert.equal(resolved.find((a) => a.id === "codex-acp")?.available, false);
+      assert.match(resolved.find((a) => a.id === "codex-acp")?.launchHint ?? "", /npx/);
+      assert.equal(resolved.find((a) => a.id === "fast-agent")?.available, false);
+      assert.match(resolved.find((a) => a.id === "fast-agent")?.launchHint ?? "", /uvx/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("synthesizes known local binary agents when registry is missing", () => {
+    const dir = makeTempDir();
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir);
+    try {
+      const vibePath = writeExecutable(binDir, "vibe-acp");
+      const agyPath = writeExecutable(binDir, "agy");
+      const resolved = resolveAgents({
+        registryPath: path.join(dir, "missing.json"),
+        customConfigPath: path.join(dir, "missing-custom.json"),
+        envPath: binDir,
+      });
+      assert.equal(resolved.find((a) => a.id === "mistral-vibe")?.command, vibePath);
+      const ag = resolved.find((a) => a.id === "antigravity-acp");
+      assert.equal(ag?.command, agyPath);
+      assert.deepEqual(ag?.args, ["acp", "--process-per-session"]);
+      assert.equal(ag?.available, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves aliases in findAgent and prefers exact ID", () => {
+    const agents: ResolvedAgent[] = [
+      {
+        id: "mistral-vibe",
+        name: "Mistral Vibe",
+        command: "/bin/vibe-acp",
+        args: [],
+        source: "local",
+        available: true,
+        launchHint: "local",
+      },
+      {
+        id: "claude-acp",
+        name: "Claude Agent",
+        command: "claude-agent-acp",
+        args: [],
+        source: "local",
+        available: true,
+        launchHint: "local",
+      },
+      {
+        id: "codex-acp",
+        name: "Codex",
+        command: "npx",
+        args: ["-y", "@agentclientprotocol/codex-acp"],
+        source: "registry",
+        available: true,
+        launchHint: "npx",
+      },
+      {
+        id: "pi-acp",
+        name: "pi ACP",
+        command: "npx",
+        args: ["-y", "pi-acp"],
+        source: "registry",
+        available: true,
+        launchHint: "npx",
+      },
+      {
+        id: "antigravity-acp",
+        name: "Google Antigravity",
+        command: "agy",
+        args: ["acp", "--process-per-session"],
+        source: "local",
+        available: true,
+        launchHint: "local",
+      },
+    ];
+
+    assert.equal(findAgent("vibe", agents)?.id, "mistral-vibe");
+    assert.equal(findAgent("mistral", agents)?.id, "mistral-vibe");
+    assert.equal(findAgent("claude", agents)?.id, "claude-acp");
+    assert.equal(findAgent("codex", agents)?.id, "codex-acp");
+    assert.equal(findAgent("pi", agents)?.id, "pi-acp");
+    assert.equal(findAgent("antigravity", agents)?.id, "antigravity-acp");
+    assert.equal(findAgent("agy", agents)?.id, "antigravity-acp");
+    assert.equal(findAgent("nonexistent", agents), undefined);
+  });
+
+  it("picks default agent according to preference order", () => {
+    const make = (
+      id: string,
+      source: ResolvedAgent["source"],
+      available: boolean,
+    ): ResolvedAgent => ({
+      id,
+      name: id,
+      command: id,
+      args: [],
+      source,
+      available,
+      launchHint: id,
+    });
+
+    assert.equal(
+      pickDefaultAgent([make("claude-acp", "registry", true), make("mistral-vibe", "local", true)])?.id,
+      "mistral-vibe",
+    );
+    assert.equal(
+      pickDefaultAgent([make("pi-acp", "registry", true), make("claude-acp", "registry", true)])?.id,
+      "claude-acp",
+    );
+    assert.equal(
+      pickDefaultAgent([make("gemini", "local", true), make("codex-acp", "registry", true)])?.id,
+      "codex-acp",
+    );
+    assert.equal(
+      pickDefaultAgent([make("custom-only", "custom", true), make("claude-acp", "registry", false)])?.id,
+      "custom-only",
+    );
+    assert.equal(pickDefaultAgent([make("claude-acp", "registry", false)]), undefined);
+  });
+
+  it("formats agent table cleanly", () => {
+    assert.equal(formatAgentTable([]), "No agents found.");
+
+    const table = formatAgentTable([
+      {
+        id: "mistral-vibe",
+        name: "Mistral Vibe",
+        version: "3.2.8",
+        command: "/usr/local/bin/vibe-acp",
+        args: [],
+        source: "local",
+        available: true,
+        launchHint: "local: /usr/local/bin/vibe-acp",
+      },
+      {
+        id: "ghost",
+        name: "Ghost",
+        command: "ghost",
+        args: [],
+        source: "registry",
+        available: false,
+        launchHint: "unavailable: not found",
+      },
+    ]);
+
+    assert.match(table, /ID/);
+    assert.match(table, /✓\s+mistral-vibe/);
+    assert.match(table, /✗\s+ghost/);
+    assert.match(table, /3\.2\.8/);
+    assert.match(table, /local: \/usr\/local\/bin\/vibe-acp/);
+  });
+
+  it("loads the real local ACP registry if present without throwing", () => {
+    if (!fs.existsSync(DEFAULT_REGISTRY_PATH)) return;
+    const resolved = resolveAgents();
+    assert.ok(resolved.length > 0);
+    const vibe = findAgent("vibe", resolved);
+    if (vibe?.available) {
+      assert.equal(vibe.source, "local");
+    }
+  });
+});

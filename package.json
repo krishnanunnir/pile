@@ -1,0 +1,27 @@
+{
+  "name": "pi-lite",
+  "version": "0.1.0",
+  "description": "Lightweight Pi-like terminal coding agent powered by ACP (Agent Client Protocol)",
+  "type": "module",
+  "bin": {
+    "pi-lite": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/tests/*.test.js",
+    "start": "node ./dist/src/cli.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.16.1",
+    "@earendil-works/pi-tui": "^1.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
