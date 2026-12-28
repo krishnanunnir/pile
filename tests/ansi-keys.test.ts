@@ -83,6 +83,27 @@ describe("visibleWidth", () => {
     assert.equal(visibleWidth("\uFEFF"), 0);
     assert.equal(visibleWidth("a\u200Bb\uFEFFc"), 3);
   });
+
+  it("counts unterminated OSC/DCS/APC/PM/SOS/CSI as zero width and handles unpaired regional indicators", () => {
+    assert.equal(visibleWidth("\x1b]52;c;AAAA"), 0);
+    assert.equal(visibleWidth("\x1bPfoo"), 0);
+    assert.equal(visibleWidth("\x1b_Gabc"), 0);
+    assert.equal(visibleWidth("\x1b^pm"), 0);
+    assert.equal(visibleWidth("\x1bXsos"), 0);
+    assert.equal(visibleWidth("\x1b[31"), 0);
+    assert.equal(visibleWidth("hi\x1b]52;c;AAAA"), 2);
+
+    // Single regional indicator = 1, flag pair = 2, pair + single = 3
+    assert.equal(visibleWidth("🇺"), 1);
+    assert.equal(visibleWidth("🇺🇸"), 2);
+    assert.equal(visibleWidth("🇺🇸🇺"), 3);
+  });
+});
+
+describe("sanitizeControl bidi overrides", () => {
+  it("strips bidi embedding/override/isolate characters", () => {
+    assert.equal(sanitizeControl("a\u202Ab\u202Ec\u2066d\u2069e"), "abcde");
+  });
 });
 
 describe("truncateToWidth", () => {
@@ -124,6 +145,12 @@ describe("truncateToWidth", () => {
     assert.equal(truncateToWidth("👨‍👩‍👧‍👦abc", 3, "…"), "👨‍👩‍👧‍👦…");
     assert.equal(truncateToWidth("a🇺🇸b", 3, "…"), "a…");
     assert.ok(visibleWidth(truncateToWidth("a🇺🇸b", 4, "…")) <= 4);
+  });
+
+  it("never slices inside an unterminated OSC 52 and guards NaN width", () => {
+    const openOsc = "\x1b]52;c;AAAA";
+    assert.equal(truncateToWidth(openOsc, 5), openOsc);
+    assert.equal(truncateToWidth("hello world", Number.NaN), "");
   });
 });
 
@@ -170,6 +197,16 @@ describe("wrapTextWithAnsi", () => {
     assert.ok(wrappedLink[1].endsWith("\x1b]8;;\x07"));
     assert.equal(stripTerminalSequences(wrappedLink[0]), "hello");
     assert.equal(stripTerminalSequences(wrappedLink[1]), "world");
+  });
+
+  it("consumes ISO-8613-6 semicolon truecolor (38/48;2;;r;g;b) without leaking blue byte and guards NaN width", () => {
+    const fg = wrapTextWithAnsi("\x1b[38;2;;255;0;128ma \x1b[39mb c", 3);
+    assert.deepEqual(fg, ["\x1b[38;2;;255;0;128ma \x1b[39mb", "c"]);
+
+    const bg = wrapTextWithAnsi("\x1b[48;2;;10;20;30ma \x1b[49mb c", 3);
+    assert.deepEqual(bg, ["\x1b[48;2;;10;20;30ma \x1b[49mb", "c"]);
+
+    assert.deepEqual(wrapTextWithAnsi("ab", Number.NaN), ["a", "b"]);
   });
 });
 
@@ -274,6 +311,17 @@ describe("Key and matchesKey", () => {
     assert.equal(matchesKey("\x1b[13;2:3u", Key.shift("enter")), false);
     assert.equal(matchesKey("\x1b[1;2:3D", Key.shift("left")), false);
     assert.equal(matchesKey("\x1b[27;2;13~", Key.shift("enter")), true);
+
+    // CPR (\x1b[row;colR) with row !== 1 must NOT parse as F3
+    assert.equal(matchesKey("\x1b[24;5R", "ctrl+f3"), false);
+    assert.equal(matchesKey("\x1b[1;5R", "ctrl+f3"), true);
+    assert.equal(matchesKey("\x1b[R", "f3"), true);
+
+    // Kitty CSI u with optional 3rd associated text param
+    assert.equal(matchesKey("\x1b[97;1;97u", "a"), true);
+
+    // 8-bit C1 CSI
+    assert.equal(matchesKey("\x9bA", Key.up), true);
   });
 });
 
@@ -379,6 +427,75 @@ describe("InputDecoder", () => {
       "S-enter",
       "C-enter",
     ]);
+    decoder.dispose();
+  });
+
+  it("handles Alt+]/_/Shift+P without swallowing typing, skips CPR, Kitty 3rd param & PUA, Alt+emoji, shift modifyOtherKeys, and C1 CSI", async () => {
+    const decoder = new InputDecoder({ escTimeoutMs: 10 });
+
+    // HIGH #3: Alt+]/_/Shift+P followed by normal typing must not be swallowed
+    assert.deepEqual(
+      decoder.push("\x1b]hi").map((e) => (e.type === "key" ? `${e.alt ? "A-" : ""}${e.name}` : "paste")),
+      ["A-]", "h", "i"],
+    );
+    assert.deepEqual(
+      decoder.push("\x1b_ab").map((e) => (e.type === "key" ? `${e.alt ? "A-" : ""}${e.name}` : "paste")),
+      ["A-_", "a", "b"],
+    );
+    assert.deepEqual(
+      decoder.push("\x1bPab").map((e) => (e.type === "key" ? `${e.alt ? "A-" : ""}${e.shift ? "S-" : ""}${e.name}` : "paste")),
+      ["A-S-p", "a", "b"],
+    );
+
+    // Terminated OSC/DCS/APC stdin responses are still skipped cleanly
+    assert.deepEqual(decoder.push("\x1b]10;rgb:ffff/ffff/ffff\x07\x1bP>|kitty\x1b\\\x1b_GOK\x1b\\"), []);
+
+    // Unterminated plausible OSC flushes as Alt+] + remaining keys on timeout instead of dropping buffer
+    const flushedEvents: InputEvent[] = [];
+    const timerDecoder = new InputDecoder({ escTimeoutMs: 10, onEvent: (e) => flushedEvents.push(e) });
+    timerDecoder.push("\x1b]52;c");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(flushedEvents[0]?.type === "key" && flushedEvents[0].name === "]" && flushedEvents[0].alt, true);
+    assert.equal(
+      flushedEvents
+        .slice(1)
+        .map((e) => (e.type === "key" ? e.text : ""))
+        .join(""),
+      "52;c",
+    );
+    timerDecoder.dispose();
+
+    // HIGH #7: CPR ignored
+    assert.deepEqual(decoder.push("\x1b[24;5R"), []);
+
+    // HIGH #8: Kitty CSI u with associated text (3rd param)
+    assert.deepEqual(decoder.push("\x1b[97;1;97u"), [
+      { type: "key", data: "\x1b[97;1;97u", name: "a", text: "a" },
+    ]);
+
+    // HIGH #9: Kitty PUA functional key emits no printable text
+    const pua = decoder.push("\x1b[57441u");
+    assert.equal(pua.length, 1);
+    assert.equal(pua[0].type, "key");
+    assert.equal((pua[0] as Extract<InputEvent, { type: "key" }>).text, undefined);
+
+    // MEDIUM #10: Alt+emoji keeps surrogate pair intact
+    assert.deepEqual(decoder.push("\x1b😀"), [
+      { type: "key", data: "\x1b😀", name: "😀", alt: true },
+    ]);
+
+    // MEDIUM #11: modifyOtherKeys uppercases a-z when shift is true
+    assert.deepEqual(decoder.push("\x1b[27;2;97~"), [
+      { type: "key", data: "\x1b[27;2;97~", name: "a", shift: true, text: "A" },
+    ]);
+
+    // LOW #20: 8-bit C1 CSI
+    assert.deepEqual(decoder.push("x\x9bAy"), [
+      { type: "key", data: "x", name: "x", text: "x" },
+      { type: "key", data: "\x9bA", name: "up" },
+      { type: "key", data: "y", name: "y", text: "y" },
+    ]);
+
     decoder.dispose();
   });
 });

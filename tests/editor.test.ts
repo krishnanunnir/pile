@@ -275,6 +275,108 @@ describe("Editor bracketed paste collapsing", () => {
     editor.handlePaste("a\tb\r\nc\r\nd");
     assert.equal(editor.getText(), "a\tb\nc\nd");
   });
+
+  it("exits paste mode when PASTE_END is split across chunks and supports resetPaste()", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    const submitted: string[] = [];
+    editor.onSubmit = (t) => submitted.push(t);
+
+    editor.handleInput("\x1b[200~hello\x1b[20");
+    editor.handleInput("1~world");
+    editor.handleInput("!");
+    assert.equal(editor.getText(), "helloworld!");
+    editor.handleInput("\r");
+    assert.deepEqual(submitted, ["helloworld!"]);
+
+    // resetPaste() clears stuck bracketed paste state
+    editor.handleInput("\x1b[200~unterminated");
+    editor.resetPaste();
+    editor.handleInput("fresh");
+    assert.equal(editor.getText(), "fresh");
+  });
+
+  it("never collides with literal paste token text and keeps paste spans atomic for movement/delete/kill", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    const submitted: string[] = [];
+    editor.onSubmit = (t) => submitted.push(t);
+
+    const secret = "SECRET\nL2\nL3\nL4\nL5";
+    editor.handlePaste(secret);
+    editor.handleInput(" ");
+    editor.handlePaste("quote: [Pasted #1 · +5 lines]");
+
+    assert.equal(editor.getExpandedText(), `${secret} quote: [Pasted #1 · +5 lines]`);
+
+    // DeleteForward at index 0 deletes the real paste token atomically; literal copy stays unexpanded
+    editor.handleInput("\x01"); // Home
+    editor.handleInput("\x1b[3~"); // Delete
+    assert.equal(editor.getText(), " quote: [Pasted #1 · +5 lines]");
+    assert.equal(editor.getExpandedText(), " quote: [Pasted #1 · +5 lines]");
+
+    // Left / Right hop over token atomically, Left + Ctrl+K removes entire token cleanly
+    editor.setText("");
+    editor.handlePaste(secret);
+    editor.handleInput("\x1b[D"); // hops to start (0)
+    editor.handleInput("\x0b"); // Ctrl+K kills whole token
+    assert.equal(editor.getText(), "");
+    assert.equal(editor.getExpandedText(), "");
+
+    editor.handlePaste(secret);
+    editor.handleInput("\x01"); // Home
+    editor.handleInput("\x1b[C"); // Right hops to end
+    editor.handleInput("X");
+    assert.equal(editor.getText(), "[Pasted #3 · +5 lines]X");
+    assert.equal(editor.getExpandedText(), `${secret}X`);
+
+    // Ctrl+U after token deletes whole token
+    editor.handleInput("\x15");
+    assert.equal(editor.getText(), "");
+    assert.equal(editor.getExpandedText(), "");
+  });
+
+  it("expands tabs in display/wrapping so pasted tabs never overflow render(width)", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    editor.handlePaste("\t\t\t\thello");
+    const rendered = editor.render(20);
+    for (const line of rendered) {
+      assert.ok(!line.includes("\t"), `literal tab leaked into rendered line: ${JSON.stringify(line)}`);
+      assert.ok(
+        visibleWidth(line) <= 20,
+        `tabbed line exceeded width 20: visibleWidth=${visibleWidth(line)}`,
+      );
+    }
+    assert.equal(editor.getText(), "\t\t\t\thello");
+  });
+
+  it("preserves CRLF newlines, tokenizes coalesced chunks, ignores alternate-key Kitty releases, and guards NaN width", () => {
+    const { tui } = createStubTui();
+    const editor = new Editor(tui, makeTheme());
+    const submitted: string[] = [];
+    editor.onSubmit = (t) => submitted.push(t);
+
+    // Non-bracketed multiline CRLF
+    editor.handleInput("line1\r\nline2");
+    assert.equal(editor.getText(), "line1\nline2");
+
+    // Coalesced arrows move up from line 1 to line 0 then back down
+    editor.handleInput("\x1b[A\x1b[B");
+    assert.equal(editor.getText(), "line1\nline2");
+
+    // Alternate-key Kitty release is ignored
+    editor.handleInput("\x1b[97:65;2:3u");
+    assert.equal(editor.getText(), "line1\nline2");
+
+    // Coalesced text + Enter submits cleanly
+    editor.setText("");
+    editor.handleInput("hi\r");
+    assert.deepEqual(submitted, ["hi"]);
+
+    // NaN width returns empty array
+    assert.deepEqual(editor.render(Number.NaN), []);
+  });
 });
 
 describe("Editor inline autocomplete popup", () => {

@@ -52,8 +52,8 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 const PASTE_COLLAPSE_LINES = 4;
 const PASTE_COLLAPSE_CHARS = 400;
-const PASTE_TOKEN_RE = /\[Pasted #\d+ · \+\d+ lines\]/g;
-const PASTE_TOKEN_END_RE = /\[Pasted #\d+ · \+\d+ lines\]$/;
+const TAB_DISPLAY_WIDTH = 4;
+const TAB_DISPLAY = " ".repeat(TAB_DISPLAY_WIDTH);
 const PROMPT_TEXT = "› ";
 const CONTINUATION_TEXT = "  ";
 const DEFAULT_AUTOCOMPLETE_MAX_VISIBLE = 6;
@@ -172,8 +172,121 @@ function isEscapeSequence(data: string): boolean {
   return data.startsWith("\x1b") || data.startsWith("\x9b") || data.startsWith("\x9d");
 }
 
+function expandTabsForDisplay(text: string): string {
+  return text.includes("\t") ? text.replace(/\t/g, TAB_DISPLAY) : text;
+}
+
 function isKittyReleaseEvent(data: string): boolean {
-  return /^\x1b\[[0-9;]*:3u$/.test(data) || /^\x1b\[[0-9;]*:3[~A-Za-z]$/.test(data);
+  return /^\x1b\[[0-9:]*;[0-9]*:3(?:;[0-9:]*)?[uA-Z~]$/.test(data);
+}
+
+function tokenizeKeyData(data: string): string[] {
+  if (data.length <= 1) return data ? [data] : [];
+  if (!/[\x00-\x1f\x7f-\x9f]/.test(data)) return [data];
+
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < data.length) {
+    const ch = data[i];
+    const code = ch.charCodeAt(0);
+
+    if (code === 0x1b) {
+      if (i + 1 >= data.length) {
+        tokens.push("\x1b");
+        i += 1;
+        continue;
+      }
+      const next = data[i + 1];
+      if (next === "\x1b" && data[i + 2] === "[") {
+        const m = /^\x1b\x1b\[[0-?]*[ -/]*[@-~]/.exec(data.slice(i));
+        if (m) {
+          tokens.push(m[0]);
+          i += m[0].length;
+          continue;
+        }
+      }
+      if (next === "[") {
+        const m = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(data.slice(i));
+        if (m) {
+          tokens.push(m[0]);
+          i += m[0].length;
+          continue;
+        }
+        tokens.push("\x1b");
+        i += 1;
+        continue;
+      }
+      if (next === "]" || next === "P" || next === "_" || next === "^" || next === "X") {
+        const termRe =
+          next === "]"
+            ? /^\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c)/
+            : /^\x1b[P_^X][\s\S]*?(?:\x1b\\|\x9c)/;
+        const m = termRe.exec(data.slice(i));
+        if (m) {
+          // Drop embedded terminated OSC/DCS/APC/PM/SOS sequences cleanly.
+          i += m[0].length;
+          continue;
+        }
+      }
+      if (next === "O" && i + 2 < data.length) {
+        tokens.push(data.slice(i, i + 3));
+        i += 3;
+        continue;
+      }
+      const cp = data.codePointAt(i + 1);
+      const len = cp !== undefined && cp > 0xffff ? 3 : 2;
+      tokens.push(data.slice(i, i + len));
+      i += len;
+      continue;
+    }
+
+    if (code === 0x9b) {
+      const m = /^\x9b[0-?]*[ -/]*[@-~]/.exec(data.slice(i));
+      if (m) {
+        tokens.push(m[0]);
+        i += m[0].length;
+        continue;
+      }
+      tokens.push(ch);
+      i += 1;
+      continue;
+    }
+
+    // Preserve CRLF line endings from non-bracketed multiline chunks as newlines (not Enter submit).
+    if (code === 0x0d && data[i + 1] === "\n") {
+      tokens.push("\n");
+      i += 2;
+      continue;
+    }
+
+    if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      tokens.push(ch);
+      i += 1;
+      continue;
+    }
+
+    let j = i;
+    while (j < data.length) {
+      const c = data.charCodeAt(j);
+      if (c === 0x09) {
+        j += 1;
+        continue;
+      }
+      if (c < 0x20 || c === 0x7f || (c >= 0x80 && c <= 0x9f)) break;
+      j += 1;
+    }
+    tokens.push(data.slice(i, j));
+    i = j;
+  }
+  return tokens;
+}
+
+interface PasteSpan {
+  id: number;
+  line: number;
+  start: number;
+  end: number;
+  content: string;
 }
 
 interface VisualRow {
@@ -213,7 +326,7 @@ function wrapLogicalLine(
 
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
-    const segW = visibleWidth(seg.segment);
+    const segW = seg.segment === "\t" ? TAB_DISPLAY_WIDTH : visibleWidth(seg.segment);
     const colStart = seg.index;
     const colEnd = seg.index + seg.segment.length;
 
@@ -268,13 +381,14 @@ function wrapLogicalLine(
 
 function renderRowWithCursor(text: string, startCol: number, cursorCol: number): string {
   const relCol = Math.max(0, Math.min(text.length, cursorCol - startCol));
+  const before = expandTabsForDisplay(text.slice(0, relCol));
   if (relCol >= text.length) {
-    return `${text}\x1b[7m \x1b[27m`;
+    return `${before}\x1b[7m \x1b[27m`;
   }
   const nextCol = nextGraphemeOffset(text, relCol);
-  const before = text.slice(0, relCol);
-  const at = text.slice(relCol, nextCol);
-  const after = text.slice(nextCol);
+  const atRaw = text.slice(relCol, nextCol);
+  const at = atRaw === "\t" ? TAB_DISPLAY : atRaw;
+  const after = expandTabsForDisplay(text.slice(nextCol));
   return `${before}\x1b[7m${at}\x1b[27m${after}`;
 }
 
@@ -298,9 +412,9 @@ export class Editor implements Component {
   private draft = "";
 
   private stashedText: string | null = null;
-  private stashedPastes: Map<string, string> | null = null;
+  private stashedPasteSpans: PasteSpan[] | null = null;
 
-  private pastes = new Map<string, string>();
+  private pasteSpans: PasteSpan[] = [];
   private pasteCounter = 0;
   private inBracketedPaste = false;
   private pasteBuffer = "";
@@ -352,7 +466,7 @@ export class Editor implements Component {
     this.preferredCol = null;
     this.historyIndex = -1;
     this.draft = "";
-    this.pruneOrphanPastes();
+    this.pasteSpans = [];
     this.updateAutocomplete();
     this.onChange?.(this.getText());
     this.tui.requestRender();
@@ -363,9 +477,34 @@ export class Editor implements Component {
   }
 
   getExpandedText(): string {
-    const raw = this.getText();
-    if (this.pastes.size === 0) return raw;
-    return raw.replace(PASTE_TOKEN_RE, (token) => this.pastes.get(token) ?? token);
+    if (this.pasteSpans.length === 0) return this.getText();
+    const outLines: string[] = [];
+    for (let li = 0; li < this.lines.length; li++) {
+      const line = this.lines[li];
+      const spans = this.pasteSpans
+        .filter((s) => s.line === li)
+        .sort((a, b) => a.start - b.start);
+      if (spans.length === 0) {
+        outLines.push(line);
+        continue;
+      }
+      let expanded = "";
+      let pos = 0;
+      for (const span of spans) {
+        if (span.start < pos || span.end > line.length) continue;
+        expanded += line.slice(pos, span.start);
+        expanded += span.content;
+        pos = span.end;
+      }
+      expanded += line.slice(pos);
+      outLines.push(expanded);
+    }
+    return outLines.join("\n");
+  }
+
+  resetPaste(): void {
+    this.inBracketedPaste = false;
+    this.pasteBuffer = "";
   }
 
   addToHistory(text: string): void {
@@ -396,8 +535,16 @@ export class Editor implements Component {
     if (lineCount > PASTE_COLLAPSE_LINES || sanitized.length > PASTE_COLLAPSE_CHARS) {
       this.pasteCounter += 1;
       const token = `[Pasted #${this.pasteCounter} · +${lineCount} lines]`;
-      this.pastes.set(token, sanitized);
+      const spanLine = this.cursorLine;
+      const spanStart = this.cursorCol;
       this.insertText(token);
+      this.pasteSpans.push({
+        id: this.pasteCounter,
+        line: spanLine,
+        start: spanStart,
+        end: spanStart + token.length,
+        content: sanitized,
+      });
     } else {
       this.insertText(sanitized);
     }
@@ -416,17 +563,17 @@ export class Editor implements Component {
     let remaining = data;
     while (remaining.length > 0) {
       if (this.inBracketedPaste) {
-        const endIdx = remaining.indexOf(PASTE_END);
+        this.pasteBuffer += remaining;
+        const endIdx = this.pasteBuffer.indexOf(PASTE_END);
         if (endIdx === -1) {
-          this.pasteBuffer += remaining;
           return;
         }
-        this.pasteBuffer += remaining.slice(0, endIdx);
-        const content = this.pasteBuffer;
+        const content = this.pasteBuffer.slice(0, endIdx);
+        const after = this.pasteBuffer.slice(endIdx + PASTE_END.length);
         this.pasteBuffer = "";
         this.inBracketedPaste = false;
         this.handlePaste(content);
-        remaining = remaining.slice(endIdx + PASTE_END.length);
+        remaining = after;
         continue;
       }
 
@@ -447,6 +594,14 @@ export class Editor implements Component {
   }
 
   private processKeyData(data: string): void {
+    if (!data) return;
+    const tokens = tokenizeKeyData(data);
+    for (const tok of tokens) {
+      this.processSingleKey(tok);
+    }
+  }
+
+  private processSingleKey(data: string): void {
     if (!data) return;
     if (isKittyReleaseEvent(data)) return;
 
@@ -498,7 +653,7 @@ export class Editor implements Component {
       const line = this.lines[this.cursorLine] ?? "";
       const before = line.slice(0, this.cursorCol);
       if (before.endsWith("\\")) {
-        this.lines[this.cursorLine] = `${before.slice(0, -1)}${line.slice(this.cursorCol)}`;
+        this.replaceRangeInLine(this.cursorLine, this.cursorCol - 1, this.cursorCol, "");
         this.cursorCol -= 1;
         this.insertNewline();
         return;
@@ -624,23 +779,133 @@ export class Editor implements Component {
 
   private insertText(text: string): void {
     const parts = text.split("\n");
-    const line = this.lines[this.cursorLine] ?? "";
-    const before = line.slice(0, this.cursorCol);
-    const after = line.slice(this.cursorCol);
+    const lineIdx = this.cursorLine;
+    const col = this.cursorCol;
+    const line = this.lines[lineIdx] ?? "";
+    const before = line.slice(0, col);
+    const after = line.slice(col);
 
     if (parts.length === 1) {
-      this.lines[this.cursorLine] = `${before}${parts[0]}${after}`;
-      this.cursorCol = before.length + parts[0].length;
+      const insertLen = parts[0].length;
+      this.lines[lineIdx] = `${before}${parts[0]}${after}`;
+      for (const span of this.pasteSpans) {
+        if (span.line === lineIdx && span.start >= col) {
+          span.start += insertLen;
+          span.end += insertLen;
+        } else if (span.line === lineIdx && span.start < col && col < span.end) {
+          // Should not occur while cursor hops over spans, but drop torn span defensively.
+          span.end = -1;
+        }
+      }
+      this.pasteSpans = this.pasteSpans.filter((s) => s.end >= 0);
+      this.cursorCol = before.length + insertLen;
     } else {
+      const lineDelta = parts.length - 1;
+      const tailOffset = parts[parts.length - 1].length;
       const inserted = [
         `${before}${parts[0]}`,
         ...parts.slice(1, -1),
         `${parts[parts.length - 1]}${after}`,
       ];
-      this.lines.splice(this.cursorLine, 1, ...inserted);
-      this.cursorLine += parts.length - 1;
-      this.cursorCol = parts[parts.length - 1].length;
+      this.lines.splice(lineIdx, 1, ...inserted);
+      for (const span of this.pasteSpans) {
+        if (span.line > lineIdx) {
+          span.line += lineDelta;
+        } else if (span.line === lineIdx && span.start >= col) {
+          const shift = tailOffset - col;
+          span.line = lineIdx + lineDelta;
+          span.start += shift;
+          span.end += shift;
+        } else if (span.line === lineIdx && span.start < col && col < span.end) {
+          span.end = -1;
+        }
+      }
+      this.pasteSpans = this.pasteSpans.filter((s) => s.end >= 0);
+      this.cursorLine += lineDelta;
+      this.cursorCol = tailOffset;
     }
+  }
+
+  private replaceRangeInLine(
+    lineIdx: number,
+    delStart: number,
+    delEnd: number,
+    replacement: string,
+  ): void {
+    const line = this.lines[lineIdx] ?? "";
+    const start = Math.max(0, Math.min(line.length, delStart));
+    const end = Math.max(start, Math.min(line.length, delEnd));
+    this.lines[lineIdx] = `${line.slice(0, start)}${replacement}${line.slice(end)}`;
+    const delta = replacement.length - (end - start);
+
+    const surviving: PasteSpan[] = [];
+    for (const span of this.pasteSpans) {
+      if (span.line !== lineIdx) {
+        surviving.push(span);
+        continue;
+      }
+      if (span.end <= start) {
+        surviving.push(span);
+      } else if (span.start >= end) {
+        span.start += delta;
+        span.end += delta;
+        surviving.push(span);
+      }
+      // Spans overlapping [start, end) are removed atomically with the range.
+    }
+    this.pasteSpans = surviving;
+  }
+
+  private mergeWithPrevLine(lineIdx: number): void {
+    const prevLine = this.lines[lineIdx - 1] ?? "";
+    const curLine = this.lines[lineIdx] ?? "";
+    const joinCol = prevLine.length;
+    this.lines[lineIdx - 1] = `${prevLine}${curLine}`;
+    this.lines.splice(lineIdx, 1);
+    for (const span of this.pasteSpans) {
+      if (span.line === lineIdx) {
+        span.line = lineIdx - 1;
+        span.start += joinCol;
+        span.end += joinCol;
+      } else if (span.line > lineIdx) {
+        span.line -= 1;
+      }
+    }
+    this.cursorLine = lineIdx - 1;
+    this.cursorCol = joinCol;
+  }
+
+  private findSpanBefore(lineIdx: number, col: number): PasteSpan | null {
+    for (const span of this.pasteSpans) {
+      if (span.line === lineIdx && col > span.start && col <= span.end) {
+        return span;
+      }
+    }
+    return null;
+  }
+
+  private findSpanAtOrInside(lineIdx: number, col: number): PasteSpan | null {
+    for (const span of this.pasteSpans) {
+      if (span.line === lineIdx && col >= span.start && col < span.end) {
+        return span;
+      }
+    }
+    return null;
+  }
+
+  private findSpanStrictlyContaining(lineIdx: number, col: number): PasteSpan | null {
+    for (const span of this.pasteSpans) {
+      if (span.line === lineIdx && col > span.start && col < span.end) {
+        return span;
+      }
+    }
+    return null;
+  }
+
+  private snapCursorOutsideSpan(lineIdx: number, col: number): number {
+    const span = this.findSpanStrictlyContaining(lineIdx, col);
+    if (!span) return col;
+    return col - span.start <= span.end - col ? span.start : span.end;
   }
 
   private insertNewline(): void {
@@ -660,7 +925,7 @@ export class Editor implements Component {
     this.preferredCol = null;
     this.historyIndex = -1;
     this.draft = "";
-    this.pastes.clear();
+    this.pasteSpans = [];
     this.dismissAutocomplete();
     this.onChange?.("");
     this.onSubmit?.(expanded);
@@ -676,6 +941,7 @@ export class Editor implements Component {
       return;
     }
 
+    const oldLine = this.lines[this.cursorLine] ?? "";
     const result = provider.applyCompletion(
       [...this.lines],
       this.cursorLine,
@@ -684,20 +950,37 @@ export class Editor implements Component {
       prefix,
     );
 
-    this.lines = result.lines.length > 0 ? result.lines : [""];
-    this.cursorLine = Math.max(0, Math.min(this.lines.length - 1, result.cursorLine));
-    this.cursorCol = Math.max(
-      0,
-      Math.min((this.lines[this.cursorLine] ?? "").length, result.cursorCol),
-    );
+    const nextLines = result.lines.length > 0 ? result.lines : [""];
+    const nextLineIdx = Math.max(0, Math.min(nextLines.length - 1, result.cursorLine));
+    const nextLine = nextLines[nextLineIdx] ?? "";
+    if (nextLines.length === this.lines.length && nextLineIdx === this.cursorLine) {
+      const editStart = Math.max(0, this.cursorCol - prefix.length);
+      const editEnd = this.cursorCol;
+      const delta = nextLine.length - oldLine.length;
+      this.pasteSpans = this.pasteSpans.filter((span) => {
+        if (span.line !== nextLineIdx) return true;
+        if (span.end <= editStart) return true;
+        if (span.start >= editEnd) {
+          span.start += delta;
+          span.end += delta;
+          return true;
+        }
+        return false;
+      });
+    } else {
+      this.pasteSpans = [];
+    }
+
+    this.lines = nextLines;
+    this.cursorLine = nextLineIdx;
+    this.cursorCol = Math.max(0, Math.min(nextLine.length, result.cursorCol));
 
     // Ensure commands requiring an argument leave a trailing space ready for typing.
     if (item.requiresArg) {
       const curLine = this.lines[this.cursorLine] ?? "";
       const before = curLine.slice(0, this.cursorCol);
       if (!before.endsWith(" ")) {
-        const after = curLine.slice(this.cursorCol);
-        this.lines[this.cursorLine] = `${before} ${after}`;
+        this.replaceRangeInLine(this.cursorLine, this.cursorCol, this.cursorCol, " ");
         this.cursorCol += 1;
       }
     }
@@ -750,7 +1033,12 @@ export class Editor implements Component {
 
   private moveLeft(): void {
     if (this.cursorCol > 0) {
-      this.cursorCol = prevGraphemeOffset(this.lines[this.cursorLine] ?? "", this.cursorCol);
+      const span = this.findSpanBefore(this.cursorLine, this.cursorCol);
+      if (span) {
+        this.cursorCol = span.start;
+      } else {
+        this.cursorCol = prevGraphemeOffset(this.lines[this.cursorLine] ?? "", this.cursorCol);
+      }
     } else if (this.cursorLine > 0) {
       this.cursorLine -= 1;
       this.cursorCol = (this.lines[this.cursorLine] ?? "").length;
@@ -763,7 +1051,12 @@ export class Editor implements Component {
   private moveRight(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol < line.length) {
-      this.cursorCol = nextGraphemeOffset(line, this.cursorCol);
+      const span = this.findSpanAtOrInside(this.cursorLine, this.cursorCol);
+      if (span) {
+        this.cursorCol = span.end;
+      } else {
+        this.cursorCol = nextGraphemeOffset(line, this.cursorCol);
+      }
     } else if (this.cursorLine < this.lines.length - 1) {
       this.cursorLine += 1;
       this.cursorCol = 0;
@@ -775,7 +1068,14 @@ export class Editor implements Component {
 
   private moveWordLeft(): void {
     if (this.cursorCol > 0) {
-      this.cursorCol = prevWordOffset(this.lines[this.cursorLine] ?? "", this.cursorCol);
+      const spanBefore = this.findSpanBefore(this.cursorLine, this.cursorCol);
+      if (spanBefore) {
+        this.cursorCol = spanBefore.start;
+      } else {
+        const target = prevWordOffset(this.lines[this.cursorLine] ?? "", this.cursorCol);
+        const inside = this.findSpanStrictlyContaining(this.cursorLine, target);
+        this.cursorCol = inside ? inside.start : target;
+      }
     } else if (this.cursorLine > 0) {
       this.cursorLine -= 1;
       this.cursorCol = (this.lines[this.cursorLine] ?? "").length;
@@ -788,7 +1088,14 @@ export class Editor implements Component {
   private moveWordRight(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol < line.length) {
-      this.cursorCol = nextWordOffset(line, this.cursorCol);
+      const spanAt = this.findSpanAtOrInside(this.cursorLine, this.cursorCol);
+      if (spanAt) {
+        this.cursorCol = spanAt.end;
+      } else {
+        const target = nextWordOffset(line, this.cursorCol);
+        const inside = this.findSpanStrictlyContaining(this.cursorLine, target);
+        this.cursorCol = inside ? inside.end : target;
+      }
     } else if (this.cursorLine < this.lines.length - 1) {
       this.cursorLine += 1;
       this.cursorCol = 0;
@@ -803,9 +1110,9 @@ export class Editor implements Component {
       const targetCol = this.preferredCol ?? this.cursorCol;
       this.cursorLine -= 1;
       const targetLine = this.lines[this.cursorLine] ?? "";
-      this.cursorCol = clampToGraphemeBoundary(
-        targetLine,
-        Math.min(targetCol, targetLine.length),
+      this.cursorCol = this.snapCursorOutsideSpan(
+        this.cursorLine,
+        clampToGraphemeBoundary(targetLine, Math.min(targetCol, targetLine.length)),
       );
       this.preferredCol = targetCol;
       this.updateAutocomplete();
@@ -826,6 +1133,7 @@ export class Editor implements Component {
 
     const entry = this.history[this.historyIndex];
     this.lines = entry.split("\n");
+    this.pasteSpans = [];
     this.cursorLine = 0;
     this.cursorCol = (this.lines[0] ?? "").length;
     this.preferredCol = null;
@@ -839,9 +1147,9 @@ export class Editor implements Component {
       const targetCol = this.preferredCol ?? this.cursorCol;
       this.cursorLine += 1;
       const targetLine = this.lines[this.cursorLine] ?? "";
-      this.cursorCol = clampToGraphemeBoundary(
-        targetLine,
-        Math.min(targetCol, targetLine.length),
+      this.cursorCol = this.snapCursorOutsideSpan(
+        this.cursorLine,
+        clampToGraphemeBoundary(targetLine, Math.min(targetCol, targetLine.length)),
       );
       this.preferredCol = targetCol;
       this.updateAutocomplete();
@@ -861,6 +1169,7 @@ export class Editor implements Component {
       this.draft = "";
     }
 
+    this.pasteSpans = [];
     this.cursorLine = this.lines.length - 1;
     this.cursorCol = (this.lines[this.cursorLine] ?? "").length;
     this.preferredCol = null;
@@ -869,25 +1178,16 @@ export class Editor implements Component {
     this.tui.requestRender();
   }
 
-  private matchPasteTokenBeforeCursor(): string | null {
-    const before = (this.lines[this.cursorLine] ?? "").slice(0, this.cursorCol);
-    const match = PASTE_TOKEN_END_RE.exec(before);
-    if (!match) return null;
-    return this.pastes.has(match[0]) ? match[0] : null;
-  }
-
   private backspace(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol > 0) {
-      const token = this.matchPasteTokenBeforeCursor();
-      if (token) {
-        const start = this.cursorCol - token.length;
-        this.lines[this.cursorLine] = `${line.slice(0, start)}${line.slice(this.cursorCol)}`;
-        this.cursorCol = start;
-        this.pruneOrphanPastes();
+      const span = this.findSpanBefore(this.cursorLine, this.cursorCol);
+      if (span) {
+        this.replaceRangeInLine(this.cursorLine, span.start, span.end, "");
+        this.cursorCol = span.start;
       } else {
         const prev = prevGraphemeOffset(line, this.cursorCol);
-        this.lines[this.cursorLine] = `${line.slice(0, prev)}${line.slice(this.cursorCol)}`;
+        this.replaceRangeInLine(this.cursorLine, prev, this.cursorCol, "");
         this.cursorCol = prev;
       }
       this.exitHistoryBrowse();
@@ -899,11 +1199,7 @@ export class Editor implements Component {
     }
 
     if (this.cursorLine > 0) {
-      const prevLine = this.lines[this.cursorLine - 1] ?? "";
-      this.cursorCol = prevLine.length;
-      this.lines[this.cursorLine - 1] = `${prevLine}${line}`;
-      this.lines.splice(this.cursorLine, 1);
-      this.cursorLine -= 1;
+      this.mergeWithPrevLine(this.cursorLine);
       this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
@@ -915,9 +1211,14 @@ export class Editor implements Component {
   private deleteForward(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol < line.length) {
-      const next = nextGraphemeOffset(line, this.cursorCol);
-      this.lines[this.cursorLine] = `${line.slice(0, this.cursorCol)}${line.slice(next)}`;
-      this.pruneOrphanPastes();
+      const span = this.findSpanAtOrInside(this.cursorLine, this.cursorCol);
+      if (span) {
+        this.replaceRangeInLine(this.cursorLine, span.start, span.end, "");
+        this.cursorCol = span.start;
+      } else {
+        const next = nextGraphemeOffset(line, this.cursorCol);
+        this.replaceRangeInLine(this.cursorLine, this.cursorCol, next, "");
+      }
       this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
@@ -927,9 +1228,7 @@ export class Editor implements Component {
     }
 
     if (this.cursorLine < this.lines.length - 1) {
-      const nextLine = this.lines[this.cursorLine + 1] ?? "";
-      this.lines[this.cursorLine] = `${line}${nextLine}`;
-      this.lines.splice(this.cursorLine + 1, 1);
+      this.mergeWithPrevLine(this.cursorLine + 1);
       this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
@@ -941,15 +1240,15 @@ export class Editor implements Component {
   private killWordBack(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol > 0) {
-      const token = this.matchPasteTokenBeforeCursor();
-      if (token) {
-        const start = this.cursorCol - token.length;
-        this.lines[this.cursorLine] = `${line.slice(0, start)}${line.slice(this.cursorCol)}`;
-        this.cursorCol = start;
-        this.pruneOrphanPastes();
+      const span = this.findSpanBefore(this.cursorLine, this.cursorCol);
+      if (span) {
+        this.replaceRangeInLine(this.cursorLine, span.start, span.end, "");
+        this.cursorCol = span.start;
       } else {
-        const start = prevWordOffset(line, this.cursorCol);
-        this.lines[this.cursorLine] = `${line.slice(0, start)}${line.slice(this.cursorCol)}`;
+        let start = prevWordOffset(line, this.cursorCol);
+        const inside = this.findSpanStrictlyContaining(this.cursorLine, start);
+        if (inside) start = inside.start;
+        this.replaceRangeInLine(this.cursorLine, start, this.cursorCol, "");
         this.cursorCol = start;
       }
       this.exitHistoryBrowse();
@@ -966,10 +1265,11 @@ export class Editor implements Component {
 
   private killToLineStart(): void {
     if (this.cursorCol === 0) return;
-    const line = this.lines[this.cursorLine] ?? "";
-    this.lines[this.cursorLine] = line.slice(this.cursorCol);
+    let delEnd = this.cursorCol;
+    const inside = this.findSpanStrictlyContaining(this.cursorLine, this.cursorCol);
+    if (inside) delEnd = inside.end;
+    this.replaceRangeInLine(this.cursorLine, 0, delEnd, "");
     this.cursorCol = 0;
-    this.pruneOrphanPastes();
     this.exitHistoryBrowse();
     this.preferredCol = null;
     this.updateAutocomplete();
@@ -980,8 +1280,11 @@ export class Editor implements Component {
   private killToLineEnd(): void {
     const line = this.lines[this.cursorLine] ?? "";
     if (this.cursorCol < line.length) {
-      this.lines[this.cursorLine] = line.slice(0, this.cursorCol);
-      this.pruneOrphanPastes();
+      let delStart = this.cursorCol;
+      const inside = this.findSpanStrictlyContaining(this.cursorLine, this.cursorCol);
+      if (inside) delStart = inside.start;
+      this.replaceRangeInLine(this.cursorLine, delStart, line.length, "");
+      this.cursorCol = delStart;
       this.exitHistoryBrowse();
       this.preferredCol = null;
       this.updateAutocomplete();
@@ -996,11 +1299,11 @@ export class Editor implements Component {
     const current = this.getText();
     if (current.length > 0) {
       this.stashedText = current;
-      this.stashedPastes = new Map(this.pastes);
+      this.stashedPasteSpans = this.pasteSpans.map((s) => ({ ...s }));
       this.lines = [""];
       this.cursorLine = 0;
       this.cursorCol = 0;
-      this.pastes.clear();
+      this.pasteSpans = [];
       this.exitHistoryBrowse();
       this.preferredCol = null;
       this.dismissAutocomplete();
@@ -1008,9 +1311,9 @@ export class Editor implements Component {
       this.tui.requestRender();
     } else if (this.stashedText !== null) {
       this.lines = this.stashedText.split("\n");
-      this.pastes = this.stashedPastes ? new Map(this.stashedPastes) : new Map();
+      this.pasteSpans = this.stashedPasteSpans ? this.stashedPasteSpans.map((s) => ({ ...s })) : [];
       this.stashedText = null;
-      this.stashedPastes = null;
+      this.stashedPasteSpans = null;
       this.cursorLine = this.lines.length - 1;
       this.cursorCol = (this.lines[this.cursorLine] ?? "").length;
       this.exitHistoryBrowse();
@@ -1021,24 +1324,16 @@ export class Editor implements Component {
     }
   }
 
-  private pruneOrphanPastes(): void {
-    if (this.pastes.size === 0) return;
-    const text = this.getText();
-    for (const token of this.pastes.keys()) {
-      if (!text.includes(token)) {
-        this.pastes.delete(token);
-      }
-    }
-  }
-
   render(width: number): string[] {
-    if (width <= 0) return [];
+    if (!Number.isFinite(width) || width <= 0) return [];
+    const safeWidth = Math.floor(width);
+    if (safeWidth <= 0) return [];
     const theme = this.getTheme();
     const out: string[] = [];
 
-    const padX = width >= 6 ? Math.min(this.paddingX, Math.floor((width - 4) / 2)) : 0;
+    const padX = safeWidth >= 6 ? Math.min(this.paddingX, Math.floor((safeWidth - 4) / 2)) : 0;
     const padStr = " ".repeat(padX);
-    const innerWidth = Math.max(1, width - padX * 2);
+    const innerWidth = Math.max(1, safeWidth - padX * 2);
     const showPrompt = innerWidth >= 3;
     const prefixWidth = showPrompt ? 2 : 0;
     const contentWidth = Math.max(1, innerWidth - prefixWidth);
@@ -1050,8 +1345,8 @@ export class Editor implements Component {
       : "";
     const indentStyled = showPrompt ? CONTINUATION_TEXT : "";
 
-    const border = theme.borderColor("─".repeat(width));
-    out.push(this.fitLine(border, width));
+    const border = theme.borderColor("─".repeat(safeWidth));
+    out.push(this.fitLine(border, safeWidth));
 
     const isEmpty = this.lines.length === 1 && this.lines[0].length === 0;
     if (isEmpty && this.placeholder) {
@@ -1061,7 +1356,7 @@ export class Editor implements Component {
         availableForPlaceholder > 0
           ? stylePlaceholder(truncateToWidth(this.placeholder, availableForPlaceholder, "…"))
           : "";
-      out.push(this.fitLine(`${padStr}${promptStyled}\x1b[7m \x1b[27m${placeholderText}`, width));
+      out.push(this.fitLine(`${padStr}${promptStyled}\x1b[7m \x1b[27m${placeholderText}`, safeWidth));
     } else {
       let visualIndex = 0;
       for (let li = 0; li < this.lines.length; li++) {
@@ -1079,9 +1374,9 @@ export class Editor implements Component {
 
           const body = isCursorRow
             ? renderRowWithCursor(row.text, row.startCol, this.cursorCol)
-            : row.text;
+            : expandTabsForDisplay(row.text);
 
-          out.push(this.fitLine(`${padStr}${prefix}${body}`, width));
+          out.push(this.fitLine(`${padStr}${prefix}${body}`, safeWidth));
           visualIndex++;
         }
       }
@@ -1089,13 +1384,13 @@ export class Editor implements Component {
 
     // Inline autocomplete popup directly below composer content
     if (this.isShowingAutocomplete()) {
-      const popupLines = this.renderAutocomplete(theme, width, padStr, prefixWidth);
+      const popupLines = this.renderAutocomplete(theme, safeWidth, padStr, prefixWidth);
       for (const line of popupLines) {
-        out.push(this.fitLine(line, width));
+        out.push(this.fitLine(line, safeWidth));
       }
     }
 
-    out.push(this.fitLine(border, width));
+    out.push(this.fitLine(border, safeWidth));
     return out;
   }
 

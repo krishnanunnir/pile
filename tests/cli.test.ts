@@ -99,18 +99,22 @@ function setupMockAgentEnv(opts: {
   requestPermission?: boolean;
   hangPrompt?: boolean;
   echoPrompt?: boolean;
+  stopReason?: string;
+  configOptions?: Array<{ id: string; name: string; currentValue: string; options: Array<{ value: string; name: string }> }>;
   agentId?: string;
 }): {
   homeDir: string;
   pileHome: string;
   cwd: string;
   readyFile: string;
+  setConfigFile: string;
 } {
   const homeDir = makeTmp("pile-cli-home-");
   const cwd = makeTmp("pile-cli-cwd-");
   const pileHome = path.join(homeDir, ".pile");
   fs.mkdirSync(pileHome, { recursive: true });
   const readyFile = path.join(homeDir, "ready.flag");
+  const setConfigFile = path.join(homeDir, "set-config.json");
   const agentId = opts.agentId ?? "mock-acp";
 
   const agentScriptPath = path.join(pileHome, "mock-acp.mjs");
@@ -122,7 +126,10 @@ const loadSessionCap = ${JSON.stringify(Boolean(opts.loadSession))};
 const requestPermission = ${JSON.stringify(Boolean(opts.requestPermission))};
 const hangPrompt = ${JSON.stringify(Boolean(opts.hangPrompt))};
 const echoPrompt = ${JSON.stringify(Boolean(opts.echoPrompt))};
+const stopReason = ${JSON.stringify(opts.stopReason ?? "end_turn")};
+const configOptions = ${JSON.stringify(opts.configOptions ?? [])};
 const readyFile = ${JSON.stringify(readyFile)};
+const setConfigFile = ${JSON.stringify(setConfigFile)};
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\\n");
@@ -159,13 +166,20 @@ rl.on("line", (line) => {
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { sessionId: "sess-mock-1" },
+      result: { sessionId: "sess-mock-1", configOptions },
     });
   } else if (msg.method === "session/load") {
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: {},
+      result: { configOptions },
+    });
+  } else if (msg.method === "session/set_config_option") {
+    fs.writeFileSync(setConfigFile, JSON.stringify(msg.params), "utf8");
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions },
     });
   } else if (msg.method === "session/cancel") {
     // ignore
@@ -227,7 +241,7 @@ rl.on("line", (line) => {
       send({
         jsonrpc: "2.0",
         id: msg.id,
-        result: { stopReason: "end_turn" },
+        result: { stopReason },
       });
     }
   }
@@ -248,7 +262,7 @@ rl.on("line", (line) => {
     "utf8",
   );
 
-  return { homeDir, pileHome, cwd, readyFile };
+  return { homeDir, pileHome, cwd, readyFile, setConfigFile };
 }
 
 describe("cli", () => {
@@ -447,6 +461,48 @@ describe("cli", () => {
     });
     assert.equal(res.code, 1);
     assert.match(res.stderr, /does not support resuming sessions/);
+  });
+
+  it("prepends systemPromptAppend on --resume when agent lacks systemPrompt capability", async () => {
+    const { homeDir, pileHome, cwd } = setupMockAgentEnv({ loadSession: true, echoPrompt: true });
+    fs.writeFileSync(path.join(pileHome, "AGENTS.md"), "RESUME_SYS_MARKER", "utf8");
+    const res = await runCli(["--agent", "mock-acp", "--cwd", cwd, "--resume", "sess-123", "-p", "hi"], {
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
+    });
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /RESUME_SYS_MARKER/);
+    assert.match(res.stdout, /hi/);
+  });
+
+  it("exits 1 in headless mode when turn returns stopReason error", async () => {
+    const { homeDir, pileHome, cwd } = setupMockAgentEnv({ stopReason: "error" });
+    const res = await runCli(["--agent", "mock-acp", "--cwd", cwd, "-p", "hi"], {
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
+    });
+    assert.equal(res.code, 1);
+  });
+
+  it("matches --model against config options with id containing 'model'", async () => {
+    const { homeDir, pileHome, cwd, setConfigFile } = setupMockAgentEnv({
+      configOptions: [
+        {
+          id: "default_model",
+          name: "Default Model",
+          currentValue: "old-model",
+          options: [
+            { value: "old-model", name: "Old" },
+            { value: "new-model", name: "New" },
+          ],
+        },
+      ],
+    });
+    const res = await runCli(["--agent", "mock-acp", "--cwd", cwd, "--model", "new-model", "-p", "hi"], {
+      env: { HOME: homeDir, PILE_HOME: pileHome, PILE_EXTRA_CONFIG_DIR: undefined },
+    });
+    assert.equal(res.code, 0);
+    const saved = JSON.parse(fs.readFileSync(setConfigFile, "utf8")) as { configId: string; value: string };
+    assert.equal(saved.configId, "default_model");
+    assert.equal(saved.value, "new-model");
   });
 
   it("fails fast on empty piped stdin when agent exists", async () => {

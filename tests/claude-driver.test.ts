@@ -569,7 +569,7 @@ rl.on("line", (line) => {
       ${DEFAULT_INIT_RESPONSE}
       return;
     }
-    if (subtype === "set_model" || subtype === "set_permission_mode" || subtype === "interrupt") {
+    if (subtype === "set_model" || subtype === "apply_flag_settings" || subtype === "interrupt") {
       send({
         type: "control_response",
         response: { subtype: "success", request_id: msg.request_id, response: {} }
@@ -581,6 +581,364 @@ rl.on("line", (line) => {
           session_id: "resumed-123",
           is_error: false,
           stop_reason: "end_turn"
+        });
+      }
+      return;
+    }
+    if (subtype === "set_permission_mode") {
+      const requested = msg.request?.mode;
+      if (
+        requested === "bypassPermissions" &&
+        !args.includes("--allow-dangerously-skip-permissions") &&
+        !args.includes("--dangerously-skip-permissions")
+      ) {
+        send({
+          type: "control_response",
+          response: {
+            subtype: "error",
+            request_id: msg.request_id,
+            error: "Cannot set permission mode to bypassPermissions without --allow-dangerously-skip-permissions"
+          }
+        });
+        return;
+      }
+      const normalized = requested === "manual" ? "default" : requested;
+      send({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: { mode: normalized } }
+      });
+      return;
+    }
+  }
+});
+`,
+    );
+
+    const client = new ClaudeStreamClient(makeAgent(script, { MOCK_CLAUDE_LOG: logFile }), {
+      cwd: dir,
+      enabled: true,
+    });
+    const events: AcpEvent[] = [];
+    client.onEvent((ev) => events.push(ev));
+
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd: dir });
+
+      // setMode: bypassPermissions succeeds because --allow-dangerously-skip-permissions is passed
+      await client.setMode(s.sessionId, "bypassPermissions");
+      assert.equal(s.currentModeId, "bypassPermissions");
+      assert.ok(events.some((e) => e.type === "mode" && e.modeId === "bypassPermissions"));
+
+      // setMode: manual normalizes to default without creating duplicate mode entries
+      await client.setMode(s.sessionId, "manual");
+      assert.equal(s.currentModeId, "default");
+      assert.equal(s.availableModes.filter((m) => m.id === "manual").length, 0);
+      assert.ok(events.some((e) => e.type === "mode" && e.modeId === "default"));
+
+      // setMode: acceptEdits
+      await client.setMode(s.sessionId, "acceptEdits");
+      assert.equal(s.currentModeId, "acceptEdits");
+      assert.ok(events.some((e) => e.type === "mode" && e.modeId === "acceptEdits"));
+
+      // setConfigOption model -> updates thought_level levels
+      const updatedAfterModel = await client.setConfigOption(s.sessionId, "model", "sonnet");
+      const effortAfterSonnet = updatedAfterModel.find((o) => o.id === "thought_level");
+      assert.ok(effortAfterSonnet && effortAfterSonnet.type === "select");
+      assert.equal(effortAfterSonnet.options.length, 3);
+
+      // setConfigOption thought_level -> validates supported values
+      await assert.rejects(() => client.setConfigOption(s.sessionId, "thought_level", "max"), /Unsupported effort/);
+      const updatedEffort = await client.setConfigOption(s.sessionId, "thought_level", "high");
+      const effortOpt = updatedEffort.find((o) => o.id === "thought_level");
+      assert.ok(effortOpt && effortOpt.type === "select");
+      assert.equal(effortOpt.currentValue, "high");
+
+      // loadSession passes --allow-dangerously-skip-permissions, --resume, --model, --effort, --permission-mode
+      const resumed = await client.loadSession({ sessionId: "resumed-123", cwd: dir });
+      assert.equal(resumed.sessionId, "resumed-123");
+
+      const spawns = readLog(logFile).filter((e) => e.event === "spawn");
+      assert.equal(spawns.length, 2);
+      const firstArgs = spawns[0].args as string[];
+      assert.ok(firstArgs.includes("--allow-dangerously-skip-permissions"));
+      const resumeArgs = spawns[1].args as string[];
+      assert.ok(resumeArgs.includes("--allow-dangerously-skip-permissions"));
+      assert.equal(resumeArgs[resumeArgs.indexOf("--resume") + 1], "resumed-123");
+      assert.equal(resumeArgs[resumeArgs.indexOf("--model") + 1], "sonnet");
+      assert.equal(resumeArgs[resumeArgs.indexOf("--effort") + 1], "high");
+      assert.equal(resumeArgs[resumeArgs.indexOf("--permission-mode") + 1], "acceptEdits");
+
+      // cancel sends interrupt and resolves prompt with cancelled stopReason
+      const promptPromise = client.prompt(resumed.sessionId, "slow prompt");
+      await client.cancel(resumed.sessionId);
+      const res = await promptPromise;
+      assert.equal(res.stopReason, "cancelled");
+
+      const controls = readLog(logFile)
+        .filter((e) => e.event === "stdin")
+        .map((e) => e.msg as Record<string, unknown>)
+        .filter((m) => m.type === "control_request")
+        .map((m) => (m.request as Record<string, unknown>).subtype);
+      assert.ok(controls.includes("set_permission_mode"));
+      assert.ok(controls.includes("set_model"));
+      assert.ok(controls.includes("apply_flag_settings"));
+      assert.ok(controls.includes("interrupt"));
+    } finally {
+      await client.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resets allow_always across newSession, cwd change, and loadSession, and normalizes missing/non-object updatedInput to {}", async () => {
+    const dir1 = makeTempDir();
+    const dir2 = makeTempDir();
+    const logFile = path.join(dir1, "allow-scope.log");
+
+    const script = writeMockClaudeScript(
+      dir1,
+      `
+let permIdx = 0;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    ${DEFAULT_INIT_RESPONSE}
+    return;
+  }
+  if (msg.type === "user") {
+    const text = msg.message?.content?.[0]?.text || "";
+    permIdx++;
+    const req = {
+      subtype: "can_use_tool",
+      tool_name: "Bash",
+      decision_reason: "Approve Bash: " + text
+    };
+    if (text === "omit-input") {
+      // intentionally omit req.input
+    } else if (text === "string-input") {
+      req.input = "not-an-object";
+    } else {
+      req.input = { command: text };
+    }
+    send({
+      type: "control_request",
+      request_id: "perm_" + permIdx,
+      request: req
+    });
+    return;
+  }
+  if (msg.type === "control_response") {
+    log({ event: "perm_decision", response: msg.response.response });
+    send({
+      type: "result",
+      subtype: "success",
+      session_id: "s-scope",
+      is_error: false,
+      stop_reason: "end_turn"
+    });
+  }
+});
+`,
+    );
+
+    const client = new ClaudeStreamClient(makeAgent(script, { MOCK_CLAUDE_LOG: logFile }), {
+      cwd: dir1,
+      enabled: true,
+    });
+    let promptCount = 0;
+    client.onEvent((ev) => {
+      if (ev.type === "permission_request") {
+        promptCount++;
+        ev.request.resolve("allow_always");
+      }
+    });
+
+    try {
+      await client.start();
+      const s1 = await client.newSession({ cwd: dir1 });
+      await client.prompt(s1.sessionId, "omit-input");
+      assert.equal(promptCount, 1);
+
+      // Same session + cwd: cached allow_always skips prompt and still sends updatedInput: {}.
+      await client.prompt(s1.sessionId, "string-input");
+      assert.equal(promptCount, 1);
+
+      // Different cwd / new session MUST prompt again!
+      const s2 = await client.newSession({ cwd: dir2 });
+      await client.prompt(s2.sessionId, "rm -rf /");
+      assert.equal(promptCount, 2);
+
+      // Same cwd / new session MUST prompt again!
+      const s3 = await client.newSession({ cwd: dir2 });
+      await client.prompt(s3.sessionId, "echo next");
+      assert.equal(promptCount, 3);
+
+      // loadSession MUST prompt again!
+      const s4 = await client.loadSession({ sessionId: "resumed-scope", cwd: dir2 });
+      await client.prompt(s4.sessionId, "echo resumed");
+      assert.equal(promptCount, 4);
+
+      const decisions = readLog(logFile).filter((e) => e.event === "perm_decision");
+      assert.equal(decisions.length, 5);
+      assert.deepEqual(decisions[0].response, { behavior: "allow", updatedInput: {} });
+      assert.deepEqual(decisions[1].response, { behavior: "allow", updatedInput: {} });
+    } finally {
+      await client.close();
+      fs.rmSync(dir1, { recursive: true, force: true });
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent spawnAndInitialize calls with zero leaked subprocesses and drops stale permission decisions", async () => {
+    const dir = makeTempDir();
+    const dir2 = makeTempDir();
+    const logFile = path.join(dir, "concurrent.log");
+
+    const script = writeMockClaudeScript(
+      dir,
+      `
+log({ event: "pid", pid: process.pid, cwd });
+process.on("SIGTERM", () => {
+  setTimeout(() => {
+    process.exit(0);
+  }, 120);
+});
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  log({ event: "stdin", pid: process.pid, msg });
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    ${DEFAULT_INIT_RESPONSE}
+    return;
+  }
+  if (msg.type === "user") {
+    send({
+      type: "control_request",
+      request_id: "stale_perm_1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        input: { command: "sleep 1" }
+      }
+    });
+  }
+});
+`,
+    );
+
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const waitForPidExit = async (pid: number, timeoutMs = 1500): Promise<boolean> => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (!isAlive(pid)) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return !isAlive(pid);
+    };
+
+    const client = new ClaudeStreamClient(makeAgent(script, { MOCK_CLAUDE_LOG: logFile }), {
+      cwd: dir,
+      enabled: true,
+    });
+    let staleResolve: ((optionId: string | null) => void) | null = null;
+    client.onEvent((ev) => {
+      if (ev.type === "permission_request") {
+        staleResolve = ev.request.resolve;
+      }
+    });
+
+    try {
+      await client.start();
+      const s0 = await client.newSession({ cwd: dir });
+      // Trigger a pending permission request on the initial child before respawning.
+      const firstPrompt = client.prompt(s0.sessionId, "trigger-perm").catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(staleResolve !== null);
+
+      const pA = client.newSession({ cwd: dir });
+      await new Promise((r) => setTimeout(r, 30));
+      const pB = client.newSession({ cwd: dir2 });
+
+      const [resA, resB] = await Promise.allSettled([pA, pB]);
+      await firstPrompt;
+      assert.equal(resB.status, "fulfilled");
+      if (resA.status === "fulfilled") {
+        assert.ok(resA.value.sessionId);
+      }
+
+      // Calling the stale resolver after respawn must NOT write to the new child's stdin.
+      const staleFn = staleResolve as (optionId: string | null) => void;
+      staleFn("allow_once");
+      await new Promise((r) => setTimeout(r, 40));
+
+      const pidEntries = readLog(logFile).filter((e) => e.event === "pid");
+      const pids = pidEntries.map((e) => e.pid as number);
+      assert.ok(pids.length >= 2);
+      const newestPid = pids[pids.length - 1];
+      const stalePermResponses = readLog(logFile).filter(
+        (e) =>
+          e.event === "stdin" &&
+          e.pid === newestPid &&
+          (e.msg as Record<string, unknown>).type === "control_response",
+      );
+      assert.equal(stalePermResponses.length, 0);
+
+      // Wait briefly for slow SIGTERM handlers on superseded children to exit.
+      for (const pid of pids.slice(0, -1)) {
+        assert.equal(await waitForPidExit(pid), true, `Superseded PID ${pid} still alive`);
+      }
+
+      await client.close();
+      for (const pid of pids) {
+        assert.equal(await waitForPidExit(pid), true, `PID ${pid} leaked after close()`);
+      }
+    } finally {
+      await client.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it("clamps/clears thought_level on model switch, rejects effort on non-effort models, and emits notice when apply_flag_settings fails", async () => {
+    const dir = makeTempDir();
+    const logFile = path.join(dir, "effort.log");
+
+    const script = writeMockClaudeScript(
+      dir,
+      `
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  log({ event: "stdin", msg });
+  if (msg.type === "control_request") {
+    const subtype = msg.request?.subtype;
+    if (subtype === "initialize") {
+      ${DEFAULT_INIT_RESPONSE}
+      return;
+    }
+    if (subtype === "set_model") {
+      send({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: {} }
+      });
+      return;
+    }
+    if (subtype === "apply_flag_settings") {
+      if (msg.request?.settings?.effortLevel === "xhigh") {
+        send({
+          type: "control_response",
+          response: { subtype: "error", request_id: msg.request_id, error: "unsupported_request" }
+        });
+      } else {
+        send({
+          type: "control_response",
+          response: { subtype: "success", request_id: msg.request_id, response: {} }
         });
       }
       return;
@@ -601,50 +959,172 @@ rl.on("line", (line) => {
       await client.start();
       const s = await client.newSession({ cwd: dir });
 
-      // setMode
-      await client.setMode(s.sessionId, "acceptEdits");
-      assert.equal(s.currentModeId, "acceptEdits");
-      assert.ok(events.some((e) => e.type === "mode" && e.modeId === "acceptEdits"));
+      // Set xhigh on Opus 5.6; mock rejects apply_flag_settings -> emits info notice instead of failing.
+      await client.setConfigOption(s.sessionId, "thought_level", "xhigh");
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "notice" &&
+            e.severity === "info" &&
+            /next session/i.test(e.description ?? ""),
+        ),
+      );
 
-      // setConfigOption model -> updates thought_level levels
-      const updatedAfterModel = await client.setConfigOption(s.sessionId, "model", "sonnet");
-      const effortAfterSonnet = updatedAfterModel.find((o) => o.id === "thought_level");
-      assert.ok(effortAfterSonnet && effortAfterSonnet.type === "select");
-      assert.equal(effortAfterSonnet.options.length, 3);
+      // Switch to Sonnet (supports low/medium/high, no xhigh) -> clamps to medium and passes --effort medium on respawn.
+      const sonnetOpts = await client.setConfigOption(s.sessionId, "model", "sonnet");
+      const sonnetEffort = sonnetOpts.find((o) => o.id === "thought_level");
+      assert.ok(sonnetEffort && sonnetEffort.type === "select");
+      assert.equal(sonnetEffort.currentValue, "medium");
 
-      // setConfigOption thought_level -> validates supported values
-      await assert.rejects(() => client.setConfigOption(s.sessionId, "thought_level", "max"), /Unsupported effort/);
-      const updatedEffort = await client.setConfigOption(s.sessionId, "thought_level", "high");
-      const effortOpt = updatedEffort.find((o) => o.id === "thought_level");
-      assert.ok(effortOpt && effortOpt.type === "select");
-      assert.equal(effortOpt.currentValue, "high");
+      await client.loadSession({ sessionId: "resume-sonnet", cwd: dir });
+      let spawns = readLog(logFile).filter((e) => e.event === "spawn");
+      const sonnetArgs = spawns[1].args as string[];
+      assert.equal(sonnetArgs[sonnetArgs.indexOf("--effort") + 1], "medium");
 
-      // loadSession passes --resume, --model, --effort, --permission-mode
-      const resumed = await client.loadSession({ sessionId: "resumed-123", cwd: dir });
-      assert.equal(resumed.sessionId, "resumed-123");
+      // Switch to Haiku (no supportedEffortLevels) -> removes thought_level, rejects arbitrary effort, and omits --effort on respawn.
+      const haikuOpts = await client.setConfigOption(
+        s.sessionId,
+        "model",
+        "claude-haiku-4-5-20251001",
+      );
+      assert.equal(haikuOpts.find((o) => o.id === "thought_level"), undefined);
+      await assert.rejects(
+        () => client.setConfigOption(s.sessionId, "thought_level", "ultra"),
+        /does not support effort levels/i,
+      );
 
-      const spawns = readLog(logFile).filter((e) => e.event === "spawn");
-      assert.equal(spawns.length, 2);
-      const resumeArgs = spawns[1].args as string[];
-      assert.equal(resumeArgs[resumeArgs.indexOf("--resume") + 1], "resumed-123");
-      assert.equal(resumeArgs[resumeArgs.indexOf("--model") + 1], "sonnet");
-      assert.equal(resumeArgs[resumeArgs.indexOf("--effort") + 1], "high");
-      assert.equal(resumeArgs[resumeArgs.indexOf("--permission-mode") + 1], "acceptEdits");
+      await client.loadSession({ sessionId: "resume-haiku", cwd: dir });
+      spawns = readLog(logFile).filter((e) => e.event === "spawn");
+      const haikuArgs = spawns[2].args as string[];
+      assert.equal(haikuArgs.indexOf("--effort"), -1);
+    } finally {
+      await client.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-      // cancel sends interrupt and resolves prompt with cancelled stopReason
-      const promptPromise = client.prompt(resumed.sessionId, "slow prompt");
-      await client.cancel(resumed.sessionId);
-      const res = await promptPromise;
-      assert.equal(res.stopReason, "cancelled");
+  it("maps error results to stopReason: 'error' and uses last assistant/stream message usage instead of cumulative result.usage", async () => {
+    const dir = makeTempDir();
 
-      const controls = readLog(logFile)
-        .filter((e) => e.event === "stdin")
-        .map((e) => e.msg as Record<string, unknown>)
-        .filter((m) => m.type === "control_request")
-        .map((m) => (m.request as Record<string, unknown>).subtype);
-      assert.ok(controls.includes("set_permission_mode"));
-      assert.ok(controls.includes("set_model"));
-      assert.ok(controls.includes("interrupt"));
+    const script = writeMockClaudeScript(
+      dir,
+      `
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    ${DEFAULT_INIT_RESPONSE}
+    return;
+  }
+  if (msg.type === "user") {
+    const text = msg.message?.content?.[0]?.text || "";
+    if (text === "usage-test") {
+      send({
+        type: "stream_event",
+        session_id: "s-usage",
+        event: {
+          type: "message_start",
+          message: {
+            id: "m1",
+            usage: { input_tokens: 1000, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0, output_tokens: 0 }
+          }
+        }
+      });
+      send({
+        type: "stream_event",
+        session_id: "s-usage",
+        event: { type: "message_delta", usage: { output_tokens: 50 } }
+      });
+      send({
+        type: "assistant",
+        session_id: "s-usage",
+        message: {
+          id: "m1",
+          content: [{ type: "text", text: "Turn 1" }],
+          usage: { input_tokens: 1000, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0, output_tokens: 50 }
+        }
+      });
+      send({
+        type: "assistant",
+        session_id: "s-usage",
+        message: {
+          id: "m2",
+          content: [{ type: "text", text: " Turn 2" }],
+          usage: { input_tokens: 1200, cache_read_input_tokens: 2500, cache_creation_input_tokens: 100, output_tokens: 100 }
+        }
+      });
+      send({
+        type: "result",
+        subtype: "success",
+        session_id: "s-usage",
+        is_error: false,
+        total_cost_usd: 0.12,
+        stop_reason: "end_turn",
+        usage: {
+          input_tokens: 2200,
+          cache_read_input_tokens: 4500,
+          cache_creation_input_tokens: 100,
+          output_tokens: 150
+        },
+        modelUsage: { "claude-opus-5-6": { contextWindow: 200000 } }
+      });
+      return;
+    }
+    if (text === "error-exec") {
+      send({
+        type: "result",
+        subtype: "error_during_execution",
+        session_id: "s-err",
+        is_error: true,
+        errors: ["boom"],
+        stop_reason: null
+      });
+      return;
+    }
+    if (text === "error-budget") {
+      send({
+        type: "result",
+        subtype: "error_max_budget_usd",
+        session_id: "s-err",
+        is_error: false,
+        stop_reason: null
+      });
+    }
+  }
+});
+`,
+    );
+
+    const client = new ClaudeStreamClient(makeAgent(script), { cwd: dir, enabled: true });
+    const events: AcpEvent[] = [];
+    client.onEvent((ev) => events.push(ev));
+
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd: dir });
+
+      const r1 = await client.prompt(s.sessionId, "usage-test");
+      assert.equal(r1.stopReason, "end_turn");
+      const usageEvent = events.find(
+        (e): e is Extract<AcpEvent, { type: "usage" }> => e.type === "usage",
+      );
+      assert.ok(usageEvent);
+      assert.equal(usageEvent.usage.used, 3900); // last assistant message, NOT cumulative 6950
+      assert.equal(usageEvent.usage.size, 200000);
+      assert.equal(usageEvent.usage.costAmount, 0.12);
+
+      const r2 = await client.prompt(s.sessionId, "error-exec");
+      assert.equal(r2.stopReason, "error");
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "notice" &&
+            e.severity === "error" &&
+            /boom/.test(e.description ?? ""),
+        ),
+      );
+
+      const r3 = await client.prompt(s.sessionId, "error-budget");
+      assert.equal(r3.stopReason, "error");
     } finally {
       await client.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -717,6 +1197,16 @@ process.exit(42);
         const session = await client.newSession({ cwd: dir });
         assert.ok(session.configOptions.some((o) => o.id === "model"));
         assert.ok(session.availableModes.length > 0);
+
+        await client.setMode(session.sessionId, "bypassPermissions");
+        assert.equal(session.currentModeId, "bypassPermissions");
+
+        await client.setMode(session.sessionId, "manual");
+        assert.equal(session.currentModeId, "default");
+        assert.equal(session.availableModes.filter((m) => m.id === "manual").length, 0);
+
+        await client.setMode(session.sessionId, "default");
+        assert.equal(session.currentModeId, "default");
       } finally {
         await client.close();
         fs.rmSync(dir, { recursive: true, force: true });

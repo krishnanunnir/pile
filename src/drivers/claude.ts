@@ -44,6 +44,7 @@ const DEFAULT_BASE_ARGS = [
   "--include-partial-messages",
   "--permission-prompt-tool",
   "stdio",
+  "--allow-dangerously-skip-permissions",
 ];
 
 const FLAGS_WITH_VALUE = new Set([
@@ -272,11 +273,28 @@ function mapStopReason(msg: Record<string, unknown>, interrupted: boolean): stri
   const subtype = typeof msg.subtype === "string" ? msg.subtype : "";
   if (subtype === "error_interrupted") return "cancelled";
   if (subtype === "error_max_turns") return "max_turn_requests";
+  if (msg.is_error === true || subtype.startsWith("error_")) return "error";
   const raw = typeof msg.stop_reason === "string" ? msg.stop_reason : "";
   if (raw === "max_tokens") return "max_tokens";
   if (raw === "refusal") return "refusal";
   if (raw === "end_turn" || raw === "") return "end_turn";
   return raw;
+}
+
+function sumUsageTokens(rawUsage: Record<string, unknown>): number {
+  const inputTokens =
+    typeof rawUsage.input_tokens === "number" ? rawUsage.input_tokens : 0;
+  const cacheReadTokens =
+    typeof rawUsage.cache_read_input_tokens === "number"
+      ? rawUsage.cache_read_input_tokens
+      : 0;
+  const cacheCreateTokens =
+    typeof rawUsage.cache_creation_input_tokens === "number"
+      ? rawUsage.cache_creation_input_tokens
+      : 0;
+  const outputTokens =
+    typeof rawUsage.output_tokens === "number" ? rawUsage.output_tokens : 0;
+  return inputTokens + cacheReadTokens + cacheCreateTokens + outputTokens;
 }
 
 function extractContextWindow(modelUsage: unknown): number {
@@ -316,9 +334,17 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
   private currentStreamMsgId: string | null = null;
   private currentStreamHasText = false;
   private currentStreamHasThinking = false;
+  private lastMessageUsage: {
+    input_tokens: number;
+    cache_read_input_tokens: number;
+    cache_creation_input_tokens: number;
+    output_tokens: number;
+  } | null = null;
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private spawnGeneration = 0;
+  private spawnChain: Promise<void> = Promise.resolve();
+  private spawningCount = 0;
   private spawnConfig: SpawnConfig | null = null;
   private hasUsedConversation = false;
   private controlCounter = 0;
@@ -403,6 +429,33 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     );
   }
 
+  private getActiveModelInfo(): ClaudeModelInfo | undefined {
+    const exact = this.findModelInfo(this.selectedModel);
+    if (exact) return exact;
+    return this.selectedModel === "default" ? this.availableModels[0] : undefined;
+  }
+
+  private reconcileEffortForActiveModel(): boolean {
+    if (this.selectedEffort === undefined) return false;
+    const modelInfo = this.getActiveModelInfo();
+    const levels = modelInfo?.supportedEffortLevels ?? [];
+    if (levels.length === 0) {
+      this.selectedEffort = undefined;
+      return true;
+    }
+    if (!levels.includes(this.selectedEffort)) {
+      this.selectedEffort = levels.includes("medium") ? "medium" : levels[0];
+      return true;
+    }
+    return false;
+  }
+
+  private permissionGrantKey(sessionId: string, toolName: string): string {
+    const cwd =
+      this.sessions.get(sessionId)?.cwd ?? this.spawnConfig?.cwd ?? this.sandbox.cwd;
+    return `${sessionId}:${cwd}:${toolName}`;
+  }
+
   private buildConfigOptions(): SessionConfigOption[] {
     const options: SessionConfigOption[] = [];
 
@@ -424,8 +477,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
       });
     }
 
-    const activeModelInfo =
-      this.findModelInfo(this.selectedModel) ?? this.availableModels[0];
+    const activeModelInfo = this.getActiveModelInfo();
     const effortLevels = activeModelInfo?.supportedEffortLevels ?? [];
     if (effortLevels.length > 0) {
       const currentEffort =
@@ -488,6 +540,13 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     const rawBase =
       this.agent.args.length > 0 ? this.agent.args : DEFAULT_BASE_ARGS;
     const args = stripManagedFlags(rawBase);
+
+    if (
+      !args.includes("--allow-dangerously-skip-permissions") &&
+      !args.includes("--dangerously-skip-permissions")
+    ) {
+      args.push("--allow-dangerously-skip-permissions");
+    }
 
     if (cfg.systemPromptAppend) {
       args.push("--append-system-prompt", cfg.systemPromptAppend);
@@ -594,6 +653,57 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     this.currentStreamMsgId = null;
     this.currentStreamHasText = false;
     this.currentStreamHasThinking = false;
+    this.lastMessageUsage = null;
+  }
+
+  private recordMessageUsage(rawUsage: unknown, merge: boolean): void {
+    if (!isRecord(rawUsage)) return;
+    const hasNumeric =
+      typeof rawUsage.input_tokens === "number" ||
+      typeof rawUsage.cache_read_input_tokens === "number" ||
+      typeof rawUsage.cache_creation_input_tokens === "number" ||
+      typeof rawUsage.output_tokens === "number";
+    if (!hasNumeric) return;
+
+    if (merge && this.lastMessageUsage) {
+      this.lastMessageUsage = {
+        input_tokens:
+          typeof rawUsage.input_tokens === "number"
+            ? rawUsage.input_tokens
+            : this.lastMessageUsage.input_tokens,
+        cache_read_input_tokens:
+          typeof rawUsage.cache_read_input_tokens === "number"
+            ? rawUsage.cache_read_input_tokens
+            : this.lastMessageUsage.cache_read_input_tokens,
+        cache_creation_input_tokens:
+          typeof rawUsage.cache_creation_input_tokens === "number"
+            ? rawUsage.cache_creation_input_tokens
+            : this.lastMessageUsage.cache_creation_input_tokens,
+        output_tokens:
+          typeof rawUsage.output_tokens === "number"
+            ? rawUsage.output_tokens
+            : this.lastMessageUsage.output_tokens,
+      };
+      return;
+    }
+
+    const next = {
+      input_tokens:
+        typeof rawUsage.input_tokens === "number" ? rawUsage.input_tokens : 0,
+      cache_read_input_tokens:
+        typeof rawUsage.cache_read_input_tokens === "number"
+          ? rawUsage.cache_read_input_tokens
+          : 0,
+      cache_creation_input_tokens:
+        typeof rawUsage.cache_creation_input_tokens === "number"
+          ? rawUsage.cache_creation_input_tokens
+          : 0,
+      output_tokens:
+        typeof rawUsage.output_tokens === "number" ? rawUsage.output_tokens : 0,
+    };
+    if (sumUsageTokens(next) > 0) {
+      this.lastMessageUsage = next;
+    }
   }
 
   private async stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
@@ -644,180 +754,233 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     }
   }
 
-  private async spawnAndInitialize(cfg: SpawnConfig): Promise<InitializeResponse> {
+  private spawnAndInitialize(cfg: SpawnConfig): Promise<InitializeResponse> {
     if (this.closed) {
-      throw new Error("ClaudeStreamClient has been closed and cannot be restarted");
+      return Promise.reject(
+        new Error("ClaudeStreamClient has been closed and cannot be restarted"),
+      );
     }
 
-    const previousChild = this.child;
     const generation = ++this.spawnGeneration;
-    this.child = null;
-    this.stdoutRemainder = "";
-    this.stderrRemainder = "";
-    this.stderrLines = [];
-    this.resetStreamDedupState();
+    this.spawningCount++;
     this.cancelAllPermissions();
     this.rejectAllPending(new Error("Claude subprocess restarted"));
 
-    if (previousChild) {
-      await this.stopChild(previousChild);
-    }
+    const run = async (): Promise<InitializeResponse> => {
+      try {
+        if (this.closed) {
+          throw new Error("ClaudeStreamClient was closed during restart");
+        }
+        if (generation !== this.spawnGeneration) {
+          throw new Error("Claude subprocess spawn was superseded by a newer request");
+        }
 
-    if (this.closed) {
-      throw new Error("ClaudeStreamClient was closed during restart");
-    }
+        const previousChild = this.child;
+        this.child = null;
+        this.stdoutRemainder = "";
+        this.stderrRemainder = "";
+        this.stderrLines = [];
+        this.resetStreamDedupState();
+        if (
+          this.spawnConfig &&
+          (this.spawnConfig.cwd !== cfg.cwd ||
+            this.spawnConfig.resumeSessionId !== cfg.resumeSessionId)
+        ) {
+          this.allowAlwaysTools.clear();
+        }
 
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...this.agent.env,
-      ...this.extraEnv,
+        if (previousChild) {
+          await this.stopChild(previousChild);
+        }
+
+        if (this.closed) {
+          throw new Error("ClaudeStreamClient was closed during restart");
+        }
+        if (generation !== this.spawnGeneration) {
+          throw new Error("Claude subprocess spawn was superseded by a newer request");
+        }
+
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          ...this.agent.env,
+          ...this.extraEnv,
+        };
+
+        const args = this.buildSpawnArgs(cfg);
+        const child = spawn(this.agent.command, args, {
+          cwd: cfg.cwd,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: process.platform !== "win32",
+        });
+
+        this.child = child;
+        this.spawnConfig = { ...cfg };
+
+        let spawnError: Error | null = null;
+        let initSettled = false;
+        let rejectStart!: (err: Error) => void;
+        const startFailed = new Promise<never>((_resolve, reject) => {
+          rejectStart = reject;
+        });
+        startFailed.catch(() => {});
+
+        let resolveStderrClosed!: () => void;
+        const stderrClosed = new Promise<void>((resolve) => {
+          resolveStderrClosed = resolve;
+        });
+
+        child.stdin.on("error", (err: NodeJS.ErrnoException) => {
+          if (generation !== this.spawnGeneration) return;
+          if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
+            return;
+          }
+          this.emitEvent({ type: "error", error: err });
+        });
+
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          if (generation !== this.spawnGeneration) return;
+          this.stdoutRemainder += chunk;
+          const lines = this.stdoutRemainder.split(/\r?\n/);
+          this.stdoutRemainder = lines.pop() ?? "";
+          for (const line of lines) {
+            this.handleStdoutLine(line);
+          }
+        });
+        child.stdout.on("end", () => {
+          if (generation !== this.spawnGeneration) return;
+          if (this.stdoutRemainder.length > 0) {
+            const tail = this.stdoutRemainder;
+            this.stdoutRemainder = "";
+            this.handleStdoutLine(tail);
+          }
+        });
+
+        child.stderr.setEncoding("utf8");
+        child.stderr.on("data", (chunk: string) => {
+          if (generation !== this.spawnGeneration) return;
+          this.stderrRemainder += chunk;
+          const lines = this.stderrRemainder.split(/\r?\n/);
+          this.stderrRemainder = lines.pop() ?? "";
+          for (const line of lines) {
+            this.recordStderrLine(line);
+          }
+          while (this.stderrRemainder.length > MAX_STDERR_REMAINDER_CHARS) {
+            const slice = this.stderrRemainder.slice(0, MAX_STDERR_REMAINDER_CHARS);
+            this.stderrRemainder = this.stderrRemainder.slice(MAX_STDERR_REMAINDER_CHARS);
+            this.recordStderrLine(slice);
+          }
+        });
+        child.stderr.on("end", () => {
+          if (generation !== this.spawnGeneration) return;
+          if (this.stderrRemainder.length > 0) {
+            const line = this.stderrRemainder;
+            this.stderrRemainder = "";
+            this.recordStderrLine(line);
+          }
+          resolveStderrClosed();
+        });
+        child.stderr.on("close", () => {
+          resolveStderrClosed();
+        });
+
+        child.on("error", (err) => {
+          if (generation !== this.spawnGeneration) return;
+          spawnError = err;
+          if (!initSettled) {
+            rejectStart(err);
+          }
+          this.rejectAllPending(err);
+          this.emitEvent({ type: "error", error: err });
+        });
+
+        child.on("exit", (code, signal) => {
+          if (generation !== this.spawnGeneration) return;
+          const detail =
+            signal != null
+              ? `Claude process exited with signal ${signal}`
+              : `Claude process exited with code ${code}`;
+          if (!initSettled) {
+            rejectStart(new Error(`${detail} before initialize completed`));
+          }
+          this.cancelAllPermissions();
+          this.rejectAllPending(this.formatErrorWithStderr(new Error(detail)));
+          if (this.child === child) {
+            this.child = null;
+          }
+          this.emitEvent({ type: "exit", code, signal });
+        });
+
+        if (spawnError) {
+          if (this.child === child) {
+            this.child = null;
+            this.spawnConfig = null;
+          }
+          await this.stopChild(child);
+          throw spawnError;
+        }
+
+        try {
+          const payload = (await Promise.race([
+            this.sendControlRequest({ subtype: "initialize" }, INIT_TIMEOUT_MS),
+            startFailed,
+          ])) as ClaudeInitPayload;
+
+          initSettled = true;
+
+          if (this.closed || generation !== this.spawnGeneration) {
+            if (this.child === child) {
+              this.child = null;
+              this.spawnConfig = null;
+            }
+            await this.stopChild(child);
+            throw new Error(
+              this.closed
+                ? "ClaudeStreamClient was closed during restart"
+                : "Claude subprocess spawn was superseded by a newer request",
+            );
+          }
+
+          this.applyInitPayload(payload);
+
+          return {
+            protocolVersion: 1,
+            agentCapabilities: this.getCapabilities(),
+            agentInfo: {
+              name: this.agent.id,
+              title: this.agent.name,
+              version: this.claudeVersion ?? this.agent.version ?? "unknown",
+            },
+          };
+        } catch (err) {
+          initSettled = true;
+          await Promise.race([
+            stderrClosed,
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, STDERR_DRAIN_TIMEOUT_MS);
+              timer.unref?.();
+            }),
+          ]);
+          const enriched = this.formatErrorWithStderr(err);
+          if (this.child === child) {
+            this.child = null;
+            this.spawnConfig = null;
+          }
+          await this.stopChild(child);
+          throw enriched;
+        }
+      } finally {
+        this.spawningCount--;
+      }
     };
 
-    const args = this.buildSpawnArgs(cfg);
-    const child = spawn(this.agent.command, args, {
-      cwd: cfg.cwd,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-    });
-
-    this.child = child;
-    this.spawnConfig = { ...cfg };
-
-    let spawnError: Error | null = null;
-    let initSettled = false;
-    let rejectStart!: (err: Error) => void;
-    const startFailed = new Promise<never>((_resolve, reject) => {
-      rejectStart = reject;
-    });
-    startFailed.catch(() => {});
-
-    let resolveStderrClosed!: () => void;
-    const stderrClosed = new Promise<void>((resolve) => {
-      resolveStderrClosed = resolve;
-    });
-
-    child.stdin.on("error", (err: NodeJS.ErrnoException) => {
-      if (generation !== this.spawnGeneration) return;
-      if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
-        return;
-      }
-      this.emitEvent({ type: "error", error: err });
-    });
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      if (generation !== this.spawnGeneration) return;
-      this.stdoutRemainder += chunk;
-      const lines = this.stdoutRemainder.split(/\r?\n/);
-      this.stdoutRemainder = lines.pop() ?? "";
-      for (const line of lines) {
-        this.handleStdoutLine(line);
-      }
-    });
-    child.stdout.on("end", () => {
-      if (generation !== this.spawnGeneration) return;
-      if (this.stdoutRemainder.length > 0) {
-        const tail = this.stdoutRemainder;
-        this.stdoutRemainder = "";
-        this.handleStdoutLine(tail);
-      }
-    });
-
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      if (generation !== this.spawnGeneration) return;
-      this.stderrRemainder += chunk;
-      const lines = this.stderrRemainder.split(/\r?\n/);
-      this.stderrRemainder = lines.pop() ?? "";
-      for (const line of lines) {
-        this.recordStderrLine(line);
-      }
-      while (this.stderrRemainder.length > MAX_STDERR_REMAINDER_CHARS) {
-        const slice = this.stderrRemainder.slice(0, MAX_STDERR_REMAINDER_CHARS);
-        this.stderrRemainder = this.stderrRemainder.slice(MAX_STDERR_REMAINDER_CHARS);
-        this.recordStderrLine(slice);
-      }
-    });
-    child.stderr.on("end", () => {
-      if (generation !== this.spawnGeneration) return;
-      if (this.stderrRemainder.length > 0) {
-        const line = this.stderrRemainder;
-        this.stderrRemainder = "";
-        this.recordStderrLine(line);
-      }
-      resolveStderrClosed();
-    });
-    child.stderr.on("close", () => {
-      resolveStderrClosed();
-    });
-
-    child.on("error", (err) => {
-      if (generation !== this.spawnGeneration) return;
-      spawnError = err;
-      if (!initSettled) {
-        rejectStart(err);
-      }
-      this.rejectAllPending(err);
-      this.emitEvent({ type: "error", error: err });
-    });
-
-    child.on("exit", (code, signal) => {
-      if (generation !== this.spawnGeneration) return;
-      const detail =
-        signal != null
-          ? `Claude process exited with signal ${signal}`
-          : `Claude process exited with code ${code}`;
-      if (!initSettled) {
-        rejectStart(new Error(`${detail} before initialize completed`));
-      }
-      this.cancelAllPermissions();
-      this.rejectAllPending(this.formatErrorWithStderr(new Error(detail)));
-      if (this.child === child) {
-        this.child = null;
-      }
-      this.emitEvent({ type: "exit", code, signal });
-    });
-
-    if (spawnError) {
-      await this.stopChild(child);
-      throw spawnError;
-    }
-
-    try {
-      const payload = (await Promise.race([
-        this.sendControlRequest({ subtype: "initialize" }, INIT_TIMEOUT_MS),
-        startFailed,
-      ])) as ClaudeInitPayload;
-
-      initSettled = true;
-      this.applyInitPayload(payload);
-
-      return {
-        protocolVersion: 1,
-        agentCapabilities: this.getCapabilities(),
-        agentInfo: {
-          name: this.agent.id,
-          title: this.agent.name,
-          version: this.claudeVersion ?? this.agent.version ?? "unknown",
-        },
-      };
-    } catch (err) {
-      initSettled = true;
-      await Promise.race([
-        stderrClosed,
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, STDERR_DRAIN_TIMEOUT_MS);
-          timer.unref?.();
-        }),
-      ]);
-      const enriched = this.formatErrorWithStderr(err);
-      if (this.child === child) {
-        this.child = null;
-      }
-      await this.stopChild(child);
-      throw enriched;
-    }
+    const next = this.spawnChain.then(run, run);
+    this.spawnChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   private applyInitPayload(payload: ClaudeInitPayload): void {
@@ -889,6 +1052,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     };
 
     const needsRespawn =
+      this.spawningCount > 0 ||
       !this.child ||
       this.hasUsedConversation ||
       this.spawnConfig?.cwd !== desired.cwd ||
@@ -901,6 +1065,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
 
     this.hasUsedConversation = false;
     this.claudeSessionId = null;
+    this.allowAlwaysTools.clear();
     this.resetStreamDedupState();
 
     const sessionId = randomUUID();
@@ -936,6 +1101,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     this.hasUsedConversation = true;
     this.activeSessionId = params.sessionId;
     this.claudeSessionId = params.sessionId;
+    this.allowAlwaysTools.clear();
     this.resetStreamDedupState();
 
     const session = this.ensureSession(params.sessionId, params.cwd);
@@ -1034,15 +1200,17 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     if (!this.child) {
       throw new Error("ClaudeStreamClient is not started; call start() first");
     }
-    await this.sendControlRequest(
+    const resp = await this.sendControlRequest(
       { subtype: "set_permission_mode", mode: modeId },
       CONTROL_TIMEOUT_MS,
     );
-    this.selectedPermissionMode = modeId;
+    const effectiveMode =
+      typeof resp.mode === "string" && resp.mode.length > 0 ? resp.mode : modeId;
+    this.selectedPermissionMode = effectiveMode;
     const session = this.ensureSession(sessionId);
-    session.currentModeId = modeId;
+    session.currentModeId = effectiveMode;
     session.availableModes = this.getAvailableModes();
-    this.emitEvent({ type: "mode", sessionId, modeId });
+    this.emitEvent({ type: "mode", sessionId, modeId: effectiveMode });
   }
 
   async setConfigOption(
@@ -1064,6 +1232,20 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
         );
       }
       this.selectedModel = value;
+      const effortChanged = this.reconcileEffortForActiveModel();
+      if (this.child && effortChanged && this.selectedEffort !== undefined) {
+        try {
+          await this.sendControlRequest(
+            {
+              subtype: "apply_flag_settings",
+              settings: { effortLevel: this.selectedEffort },
+            },
+            CONTROL_TIMEOUT_MS,
+          );
+        } catch {
+          // Best-effort sync; respawn will apply --effort.
+        }
+      }
       session.configOptions = this.buildConfigOptions();
       this.emitEvent({
         type: "config_options",
@@ -1074,15 +1256,38 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     }
 
     if (configId === "thought_level" || configId === "effort" || configId === "thinking") {
-      const modelInfo =
-        this.findModelInfo(this.selectedModel) ?? this.availableModels[0];
+      const modelInfo = this.getActiveModelInfo();
       const levels = modelInfo?.supportedEffortLevels ?? [];
-      if (levels.length > 0 && !levels.includes(value)) {
+      if (levels.length === 0) {
+        throw new Error(
+          `Model "${this.selectedModel}" does not support effort levels`,
+        );
+      }
+      if (!levels.includes(value)) {
         throw new Error(
           `Unsupported effort level "${value}" for model "${this.selectedModel}" (expected: ${levels.join(", ")})`,
         );
       }
       this.selectedEffort = value;
+      if (this.child) {
+        try {
+          await this.sendControlRequest(
+            {
+              subtype: "apply_flag_settings",
+              settings: { effortLevel: value },
+            },
+            CONTROL_TIMEOUT_MS,
+          );
+        } catch {
+          this.emitEvent({
+            type: "notice",
+            sessionId,
+            severity: "info",
+            title: "Effort level updated",
+            description: `Effort level "${value}" will take effect on the next session.`,
+          });
+        }
+      }
       session.configOptions = this.buildConfigOptions();
       this.emitEvent({
         type: "config_options",
@@ -1180,6 +1385,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
   }
 
   private async handleIncomingControlRequest(msg: Record<string, unknown>): Promise<void> {
+    const generation = this.spawnGeneration;
     const requestId = typeof msg.request_id === "string" ? msg.request_id : "";
     const req = msg.request;
     if (!requestId || !isRecord(req)) return;
@@ -1194,19 +1400,20 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
 
     const toolName = typeof req.tool_name === "string" ? req.tool_name : "tool";
     const input = req.input;
+    const updatedInput = isRecord(input) ? input : {};
     const blockedPath =
       typeof req.blocked_path === "string" ? req.blocked_path : undefined;
     const decisionReason =
       typeof req.decision_reason === "string" ? req.decision_reason : undefined;
     const sessionId = this.resolveSessionId(msg.session_id);
+    const grantKey = this.permissionGrantKey(sessionId, toolName);
 
-    if (this.closed) {
-      this.sendPermissionDecision(requestId, { behavior: "deny", message: "Denied by user" });
+    if (this.closed || generation !== this.spawnGeneration) {
       return;
     }
 
-    if (this.autoApprove || this.allowAlwaysTools.has(toolName)) {
-      this.sendPermissionDecision(requestId, { behavior: "allow", updatedInput: input });
+    if (this.autoApprove || this.allowAlwaysTools.has(grantKey)) {
+      this.sendPermissionDecision(requestId, { behavior: "allow", updatedInput });
       return;
     }
 
@@ -1239,13 +1446,13 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
       this.emitEvent({ type: "permission_request", request });
     });
 
-    if (this.closed) return;
+    if (this.closed || generation !== this.spawnGeneration) return;
 
     if (optionId === "allow_always") {
-      this.allowAlwaysTools.add(toolName);
-      this.sendPermissionDecision(requestId, { behavior: "allow", updatedInput: input });
+      this.allowAlwaysTools.add(grantKey);
+      this.sendPermissionDecision(requestId, { behavior: "allow", updatedInput });
     } else if (optionId === "allow_once") {
-      this.sendPermissionDecision(requestId, { behavior: "allow", updatedInput: input });
+      this.sendPermissionDecision(requestId, { behavior: "allow", updatedInput });
     } else {
       this.sendPermissionDecision(requestId, { behavior: "deny", message: "Denied by user" });
     }
@@ -1254,7 +1461,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
   private sendPermissionDecision(
     requestId: string,
     decision:
-      | { behavior: "allow"; updatedInput: unknown }
+      | { behavior: "allow"; updatedInput: Record<string, unknown> }
       | { behavior: "deny"; message: string },
   ): void {
     try {
@@ -1315,6 +1522,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
       const matched = this.findModelInfo(msg.model);
       if (matched) {
         this.selectedModel = matched.value;
+        this.reconcileEffortForActiveModel();
         session.configOptions = this.buildConfigOptions();
         this.emitEvent({
           type: "config_options",
@@ -1355,6 +1563,14 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
           message && typeof message.id === "string" ? message.id : null;
         this.currentStreamHasText = false;
         this.currentStreamHasThinking = false;
+        if (message) {
+          this.recordMessageUsage(message.usage, false);
+        }
+        break;
+      }
+
+      case "message_delta": {
+        this.recordMessageUsage(event.usage, true);
         break;
       }
 
@@ -1463,6 +1679,7 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     const sessionId = this.resolveSessionId(msg.session_id);
     const session = this.ensureSession(sessionId);
     const msgId = typeof message.id === "string" ? message.id : null;
+    this.recordMessageUsage(message.usage, false);
 
     const alreadyStreamedText = msgId
       ? this.streamedTextMsgIds.has(msgId)
@@ -1568,26 +1785,19 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
     const sessionId = this.resolveSessionId(msg.session_id);
     const session = this.ensureSession(sessionId);
 
-    const rawUsage = isRecord(msg.usage) ? msg.usage : undefined;
-    const inputTokens =
-      rawUsage && typeof rawUsage.input_tokens === "number" ? rawUsage.input_tokens : 0;
-    const cacheReadTokens =
-      rawUsage && typeof rawUsage.cache_read_input_tokens === "number"
-        ? rawUsage.cache_read_input_tokens
-        : 0;
-    const cacheCreateTokens =
-      rawUsage && typeof rawUsage.cache_creation_input_tokens === "number"
-        ? rawUsage.cache_creation_input_tokens
-        : 0;
-    const outputTokens =
-      rawUsage && typeof rawUsage.output_tokens === "number" ? rawUsage.output_tokens : 0;
-    const used = inputTokens + cacheReadTokens + cacheCreateTokens + outputTokens;
+    const rawResultUsage = isRecord(msg.usage) ? msg.usage : undefined;
     const contextWindow = extractContextWindow(msg.modelUsage);
     const size = contextWindow > 0 ? contextWindow : (session.usage?.size ?? 0);
     const costAmount =
       typeof msg.total_cost_usd === "number" ? msg.total_cost_usd : undefined;
+    const used =
+      this.lastMessageUsage !== null
+        ? sumUsageTokens(this.lastMessageUsage)
+        : rawResultUsage
+          ? sumUsageTokens(rawResultUsage)
+          : (session.usage?.used ?? 0);
 
-    if (rawUsage || costAmount !== undefined) {
+    if (this.lastMessageUsage !== null || rawResultUsage || costAmount !== undefined) {
       const usage: UsageState = {
         used,
         size,
@@ -1638,9 +1848,10 @@ export class ClaudeStreamClient extends EventEmitter implements AgentDriver {
 
       const child = this.child;
       this.child = null;
-      if (!child) return;
-
-      await this.stopChild(child);
+      await Promise.all([
+        child ? this.stopChild(child) : Promise.resolve(),
+        this.spawnChain,
+      ]);
     })();
 
     return this.closePromise;

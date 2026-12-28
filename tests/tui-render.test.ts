@@ -139,6 +139,31 @@ describe("tool-view: summarizeToolCall", () => {
     assert.equal(cancelled.statusGlyph, "⊘");
   });
 
+  it("prefers tool.title (or file count) over locations[0].path for multi-file edits", () => {
+    const multiWithTitle = summarizeToolCall(
+      makeTool({
+        kind: "edit",
+        title: "3 files",
+        locations: [
+          { path: "/repo/a.ts" },
+          { path: "/repo/b.ts" },
+          { path: "/repo/c.ts" },
+        ],
+      }),
+    );
+    assert.equal(multiWithTitle.target, "3 files");
+
+    const multiNoTitle = summarizeToolCall(
+      makeTool({
+        kind: "edit",
+        title: "",
+        name: "",
+        locations: [{ path: "/repo/a.ts" }, { path: "/repo/b.ts" }],
+      }),
+    );
+    assert.equal(multiNoTitle.target, "2 files");
+  });
+
   it("handles regex metacharacters in tool.name without throwing", () => {
     for (const name of ["a(b", "[foo", "a+b*c?", "ns\\tool", "end$"]) {
       const summary = summarizeToolCall(
@@ -297,6 +322,35 @@ describe("tool-view: renderToolLine", () => {
       assert.ok(visibleWidth(l) <= 70);
     }
   });
+
+  it("colors unified diff text inside type:'content' blocks with Ctrl+O truncation hint", () => {
+    const diffText = [
+      "@@ -1,3 +1,9 @@",
+      " ctx line",
+      "-removed line",
+      "+added line 1",
+      "+added line 2",
+      "+added line 3",
+      "+added line 4",
+      "+added line 5",
+      "+added line 6",
+      "+added line 7",
+    ].join("\n");
+    const tool = makeTool({
+      kind: "edit",
+      title: "Patch file",
+      content: [{ type: "content", content: { type: "text", text: diffText } }],
+    });
+    const collapsed = renderToolLine(tool, identityTheme, 80, false);
+    assert.ok(collapsed.some((l) => l.includes("\x1b[31m  - removed line\x1b[0m")));
+    assert.ok(collapsed.some((l) => l.includes("\x1b[32m  + added line 1\x1b[0m")));
+    assert.ok(collapsed.some((l) => stripTerminalSequences(l).includes("(Ctrl+O)")));
+    for (const l of collapsed) {
+      assert.ok(visibleWidth(l) <= 80);
+    }
+    const expanded = renderToolLine(tool, identityTheme, 80, true);
+    assert.ok(expanded.some((l) => stripTerminalSequences(l).includes("added line 7")));
+  });
 });
 
 describe("tool-view: renderPermissionPrompt", () => {
@@ -328,6 +382,9 @@ describe("tool-view: renderPermissionPrompt", () => {
     for (const l of narrow) {
       assert.ok(visibleWidth(l) <= 32, `narrow width ${visibleWidth(l)} > 32`);
     }
+    // Wide width puts options on one row; narrow wraps them onto separate rows
+    const wide = renderPermissionPrompt(req, 1, identityTheme, 100);
+    assert.ok(wide.length < narrow.length, "expected wide permission card to use single-row options");
 
     // Very narrow widths (< 14) must preserve right borders and never exceed width.
     for (const w of [13, 12, 10, 6, 4, 3, 2, 1]) {
@@ -403,6 +460,12 @@ describe("footer: renderFooterLine & git status", () => {
       renderFooterLine({ ...fullInfo, busy: true }, identityTheme, 160),
     );
     assert.ok(busyPlain.includes("⠋ busy"));
+
+    const busyElapsedPlain = stripTerminalSequences(
+      renderFooterLine({ ...fullInfo, busy: true, elapsedMs: 4200 }, identityTheme, 160),
+    );
+    assert.ok(busyElapsedPlain.includes("⠋ 4.2s"));
+    assert.ok(widePlain.includes("Ctrl+O · /help"));
 
     const warnCtx = renderFooterLine({ ...fullInfo, usedTokens: 78_000 }, identityTheme, 160);
     assert.ok(warnCtx.includes("\x1b[33mctx 78%\x1b[0m"));

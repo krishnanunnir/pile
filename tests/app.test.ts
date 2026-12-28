@@ -89,7 +89,12 @@ class MockAcpClient extends EventEmitter {
   }> = [];
   cancelled: string[] = [];
   newSessionCalls: Array<{ cwd: string; systemPromptAppend?: string }> = [];
-  loadSessionImpl?: (params: { sessionId: string; cwd: string }) => Promise<SessionState>;
+  loadSessionImpl?: (params: {
+    sessionId: string;
+    cwd: string;
+    systemPromptAppend?: string;
+  }) => Promise<SessionState>;
+  loadSessionCalls: Array<{ sessionId: string; cwd: string; systemPromptAppend?: string }> = [];
   listSessionsImpl?: (cwd?: string) => Promise<SessionSummary[]>;
   promptImpl?: (
     sessionId: string,
@@ -135,7 +140,12 @@ class MockAcpClient extends EventEmitter {
     return makeSession("sess-new", params.cwd);
   }
 
-  async loadSession(params: { sessionId: string; cwd: string }): Promise<SessionState> {
+  async loadSession(params: {
+    sessionId: string;
+    cwd: string;
+    systemPromptAppend?: string;
+  }): Promise<SessionState> {
+    this.loadSessionCalls.push(params);
     if (this.loadSessionImpl) return this.loadSessionImpl(params);
     return makeSession(params.sessionId, params.cwd);
   }
@@ -1029,6 +1039,235 @@ describe("PileApp: /registry command & branding", () => {
       } finally {
         await app.stop();
       }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PileApp: audit #58 regression fixes & UX polish", () => {
+  it("/resume passes systemPromptAppend, guards undefined loadSession, preserves transcript on failure, and finishes replayed thoughts", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-resume-fix-"));
+    try {
+      const client = new MockAcpClient();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, "RESUME_SYS"),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        systemPromptAppend: "RESUME_SYS",
+        terminal: new StubTerminal(),
+      });
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+
+      // Existing transcript must survive a failed /resume.
+      client.emitEvent({ type: "agent_chunk", sessionId: "s1", text: "KEEP_ME_ON_FAIL" });
+      client.loadSessionImpl = async () => {
+        throw new Error("not found");
+      };
+      await submit("/resume missing-session");
+      assert.equal(client.loadSessionCalls[0].systemPromptAppend, "RESUME_SYS");
+      assert.ok(renderedText(app).includes("KEEP_ME_ON_FAIL"));
+      assert.ok(renderedText(app).includes("resume failed: not found"));
+
+      // capabilities.loadSession === undefined must be rejected cleanly.
+      client.capabilities = {};
+      await submit("/resume blocked-session");
+      assert.ok(renderedText(app).includes("does not support resuming sessions"));
+      assert.equal(client.loadSessionCalls.length, 1);
+
+      // Successful replay ending with a thought_chunk must finish it (◇ Thought, not ◌ Thinking…).
+      client.capabilities = { loadSession: true };
+      client.loadSessionImpl = async ({ sessionId, cwd }) => {
+        client.emitEvent({ type: "thought_chunk", sessionId, text: "replayed reasoning" });
+        return makeSession(sessionId, cwd);
+      };
+      await submit("/resume good-session");
+      const view = renderedText(app);
+      assert.ok(view.includes("◇ Thought"), `expected finished thought in:\n${view}`);
+      assert.ok(!view.includes("◌ Thinking…"));
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("calls editor.resetPaste() when permission modal opens", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-paste-reset-"));
+    try {
+      const client = new MockAcpClient();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+      let resetCalls = 0;
+      const editor = (app as unknown as { editor: { resetPaste?: () => void } }).editor;
+      const origReset = editor.resetPaste?.bind(editor);
+      editor.resetPaste = () => {
+        resetCalls++;
+        origReset?.();
+      };
+
+      const resolved: Array<string | null> = [];
+      client.emitEvent({
+        type: "permission_request",
+        request: makePermission("p1", "s1", "Run cmd", resolved),
+      });
+      assert.equal(resetCalls, 1);
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("/mode keeps driver-normalized currentModeId instead of raw input", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-mode-"));
+    try {
+      const client = new MockAcpClient();
+      client.setMode = async () => {
+        client.emitEvent({ type: "mode", sessionId: "s1", modeId: "workspace-write" });
+      };
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("/mode bogus-mode");
+
+      assert.equal((app as unknown as { session: SessionState }).session.currentModeId, "workspace-write");
+      assert.ok(renderedText(app).includes("mode set to workspace-write"));
+      assert.ok(!renderedText(app).includes("mode set to bogus-mode"));
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("finishes active thought on agent exit event", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-exit-thought-"));
+    try {
+      const client = new MockAcpClient();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+      client.emitEvent({ type: "thought_chunk", sessionId: "s1", text: "still thinking" });
+      assert.ok(renderedText(app).includes("◌ Thinking…"));
+
+      client.emitEvent({ type: "exit", code: 1, signal: null });
+      const view = renderedText(app);
+      assert.ok(view.includes("◇ Thought"));
+      assert.ok(!view.includes("◌ Thinking…"));
+
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("/new cancels busy previous session before calling newSession()", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-new-order-"));
+    try {
+      const calls: string[] = [];
+      const client = new MockAcpClient();
+      client.cancel = async (sid: string) => {
+        calls.push(`cancel:${sid}`);
+      };
+      client.newSession = async ({ cwd }) => {
+        calls.push("newSession");
+        return makeSession("s2", cwd);
+      };
+      const session = makeSession("s1", tmp);
+      session.busy = true;
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session,
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("/new");
+
+      assert.deepEqual(calls, ["cancel:s1", "newSession"]);
+      await app.stop();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("returns immediately from start() when called after stop()", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-start-after-stop-"));
+    try {
+      let startCalls = 0;
+      const term = new StubTerminal();
+      const origStart = term.start.bind(term);
+      term.start = (onInput, onResize) => {
+        startCalls++;
+        origStart(onInput, onResize);
+      };
+      const app = new PileApp({
+        client: new MockAcpClient() as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: term,
+      });
+      await app.stop();
+      await app.start();
+      assert.equal(startCalls, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shows empty-session hint until first content and restores it on /clear", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pile-app-empty-hint-"));
+    try {
+      const client = new MockAcpClient();
+      const app = new PileApp({
+        client: client as unknown as AcpClient,
+        session: makeSession("s1", tmp),
+        compat: makeCompat(tmp, ""),
+        theme: testTheme,
+        fileIndex: makeFileIndex(),
+        availableAgents: [],
+        terminal: new StubTerminal(),
+      });
+      assert.ok(renderedText(app, 100).includes("Ask anything · / commands · @ files · Ctrl+O details"));
+
+      client.emitEvent({ type: "agent_chunk", sessionId: "s1", text: "Hello!" });
+      assert.ok(!renderedText(app, 100).includes("Ask anything · / commands"));
+
+      const submit = (app as unknown as { handleSubmit(t: string): Promise<void> }).handleSubmit.bind(app);
+      await submit("/clear");
+      assert.ok(renderedText(app, 100).includes("Ask anything · / commands · @ files · Ctrl+O details"));
+
+      await app.stop();
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

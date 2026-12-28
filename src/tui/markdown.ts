@@ -37,6 +37,7 @@ interface CachedBlock {
   raw: string;
   width: number;
   themeVersion: number;
+  theme: MarkdownTheme;
   lines: string[];
 }
 
@@ -203,6 +204,7 @@ function findClosingDelimiter(
   start: number,
   delim: string,
   requireWordBoundary: boolean,
+  preferInnermost = false,
 ): number {
   const dLen = delim.length;
   const dChar = delim[0];
@@ -231,7 +233,12 @@ function findClosingDelimiter(
         // Closing delimiter must not immediately follow whitespace
         const prev = i > start ? str[i - 1] : undefined;
         if (prev !== undefined && prev !== " " && prev !== "\t" && prev !== "\n") {
-          const closePos = dLen === 2 ? i + run - 2 : i + run - 1;
+          const closePos =
+            dLen === 2
+              ? preferInnermost && run >= 3
+                ? i
+                : i + run - 2
+              : i + run - 1;
           // If closing single * or _, avoid matching strictly inside a double run
           // unless it's an odd run like *** (which closes inner * leaving **)
           if (dLen === 1 && run === 2) {
@@ -376,7 +383,9 @@ function parseInline(input: string, theme: MarkdownTheme): string {
           out += theme.link(link.label);
         } else {
           const renderedLabel = parseInline(link.label, { ...theme, text: IDENTITY });
-          out += `${theme.link(renderedLabel)} ${theme.linkUrl(`(${link.url})`)}`;
+          out += renderedLabel
+            ? `${theme.link(renderedLabel)} ${theme.linkUrl(`(${link.url})`)}`
+            : theme.linkUrl(`(${link.url})`);
         }
         i = link.end;
         continue;
@@ -418,7 +427,7 @@ function parseInline(input: string, theme: MarkdownTheme): string {
           const delim = ch + ch;
           const after = input[i + 2];
           if (after !== undefined && after !== " " && after !== "\t" && after !== "\n") {
-            const close = findClosingDelimiter(input, i + 2, delim, isUnderscore);
+            const close = findClosingDelimiter(input, i + 2, delim, isUnderscore, run === 2);
             if (close !== -1) {
               flushPlain();
               const inner = parseInline(input.slice(i + 2, close), {
@@ -1062,7 +1071,8 @@ export class Markdown implements Component {
         cached &&
         cached.raw === rawBlock &&
         cached.width === safeWidth &&
-        cached.themeVersion === this.themeVersion
+        cached.themeVersion === this.themeVersion &&
+        cached.theme === theme
       ) {
         this._stats.cacheHits++;
         blockLines = cached.lines;
@@ -1080,6 +1090,7 @@ export class Markdown implements Component {
           raw: rawBlock,
           width: safeWidth,
           themeVersion: this.themeVersion,
+          theme,
           lines: blockLines,
         };
       }

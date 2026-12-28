@@ -12,7 +12,9 @@ export const ACP_REGISTRY_URL =
   "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 
 export function getPileHome(): string {
-  return process.env.PILE_HOME || path.join(os.homedir(), ".pile");
+  const envDir = process.env.PILE_HOME?.trim();
+  if (envDir) return path.resolve(expandHome(envDir));
+  return path.join(os.homedir(), ".pile");
 }
 
 export const DEFAULT_REGISTRY_PATH = path.join(getPileHome(), "registry.json");
@@ -471,7 +473,7 @@ function resolveRegistryAgent(
     for (const binName of known.binaries) {
       const binPath = findExecutable(binName, searchDirs);
       if (binPath) {
-        const args = binSpec?.args ?? npxSpec?.args ?? known.binaryArgs ?? [];
+        const args = known.binaryArgs ?? binSpec?.args ?? npxSpec?.args ?? [];
         return {
           id: entry.id,
           name: entry.name,

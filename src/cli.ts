@@ -163,9 +163,11 @@ async function applyInitialOptions(
   }
 
   if (opts.model) {
-    const modelOpt = session.configOptions.find(
-      (o) => o.category === "model" || o.id === "model",
-    );
+    const modelOpt = session.configOptions.find((o) => {
+      const id = o.id.toLowerCase();
+      const cat = ("category" in o && typeof o.category === "string" ? o.category : "").toLowerCase();
+      return cat === "model" || id === "model" || id.includes("model");
+    });
     if (modelOpt) {
       try {
         await client.setConfigOption(session.sessionId, modelOpt.id, opts.model);
@@ -233,6 +235,7 @@ async function runHeadless(
         break;
       case "notice":
         if (ev.sessionId === session.sessionId) {
+          if (ev.severity === "error") exitCode = 1;
           process.stderr.write(`\n[${ev.severity}] ${ev.title}${ev.description ? `: ${ev.description}` : ""}\n`);
         }
         break;
@@ -289,6 +292,7 @@ async function runHeadless(
     const res = await client.prompt(session.sessionId, finalPrompt);
     process.stdout.write("\n");
     if (res.stopReason === "cancelled") exitCode = 130;
+    else if (res.stopReason === "error") exitCode = 1;
     return exitCode;
   } finally {
     cleanupSignals();
@@ -321,6 +325,9 @@ async function createConnectedSession(
         throw new Error(
           `Agent '${agent.id}' does not support resuming sessions (loadSession capability missing).`,
         );
+      }
+      if (shouldAppend && !client.supportsSystemPrompt()) {
+        needsPromptPrefix = true;
       }
       session = await client.loadSession({
         sessionId: opts.resume,
@@ -501,14 +508,12 @@ async function main(): Promise<void> {
     needsPromptPrefix: connected.needsPromptPrefix,
     systemPromptAppend: opts.noSystemPrompt ? "" : sysAppend,
     onSwitchAgent: async (nextAgent) => {
-      const prevClient = activeClient;
       const next = await createConnectedSession(
         nextAgent,
         { ...opts, mode: undefined, model: undefined, resume: undefined },
         sysAppend,
       );
       activeClient = next.client;
-      await prevClient.close().catch(() => {});
       return {
         client: next.client,
         session: next.session,

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { CodexAppServerClient } from "../src/drivers/codex.js";
+import { createAgentDriver } from "../src/drivers/index.js";
 import type { AcpEvent, PermissionRequestEvent, ResolvedAgent, SandboxOptions } from "../src/types.js";
 
 const tempDirs: string[] = [];
@@ -100,6 +101,33 @@ function collectEvents(client: CodexAppServerClient): AcpEvent[] {
 }
 
 const DEFAULT_MODELS_SCRIPT = `
+function makeThread(overrides = {}) {
+  const id = overrides.id ?? "thr-default";
+  const cwd = overrides.cwd ?? "/repo";
+  return {
+    id,
+    sessionId: id,
+    projectId: "proj-1",
+    cwd,
+    cliVersion: "0.177.3",
+    createdAt: 1700000000,
+    updatedAt: 1700000000,
+    ephemeral: false,
+    modelProvider: "openai",
+    preview: "",
+    source: "cli",
+    status: { type: "idle" },
+    turns: [],
+    ...overrides,
+  };
+}
+
+function sandboxPolicyFromMode(mode) {
+  if (mode === "read-only" || mode === "readOnly") return { type: "readOnly" };
+  if (mode === "danger-full-access" || mode === "dangerFullAccess") return { type: "dangerFullAccess" };
+  return { type: "workspaceWrite" };
+}
+
 const MODELS = [
   {
     id: "gpt-5.4",
@@ -213,10 +241,32 @@ describe("CodexAppServerClient", () => {
           respondError(msg.id, -32601, "Method not found");
         } else if (msg.method === "thread/start") {
           respond(msg.id, {
-            thread: { id: "t-fallback", cwd: msg.params.cwd, turns: [] },
+            thread: {
+              id: "t-fallback",
+              sessionId: "t-fallback",
+              projectId: "proj-1",
+              cwd: msg.params.cwd,
+              cliVersion: "0.177.3",
+              createdAt: 1700000000,
+              updatedAt: 1700000000,
+              ephemeral: false,
+              modelProvider: "openai",
+              preview: "",
+              source: "cli",
+              status: { type: "idle" },
+              turns: [],
+            },
+            cwd: msg.params.cwd,
             model: "gpt-default",
+            modelProvider: "openai",
             approvalPolicy: msg.params.approvalPolicy,
-            sandbox: msg.params.sandbox,
+            approvalsReviewer: "user",
+            sandbox:
+              msg.params.sandbox === "read-only"
+                ? { type: "readOnly" }
+                : msg.params.sandbox === "danger-full-access"
+                  ? { type: "dangerFullAccess" }
+                  : { type: "workspaceWrite" },
           });
         }
       }
@@ -254,11 +304,14 @@ describe("CodexAppServerClient", () => {
           });
           notify("thread/started", { thread: { id: "thr-1" } });
           respond(msg.id, {
-            thread: { id: "thr-1", cwd: msg.params.cwd, name: "Initial", turns: [] },
+            thread: makeThread({ id: "thr-1", cwd: msg.params.cwd, name: "Initial" }),
+            cwd: msg.params.cwd,
             model: msg.params.model ?? "gpt-5.4",
+            modelProvider: "openai",
             reasoningEffort: "medium",
             approvalPolicy: msg.params.approvalPolicy,
-            sandbox: msg.params.sandbox,
+            approvalsReviewer: "user",
+            sandbox: sandboxPolicyFromMode(msg.params.sandbox),
           });
         }
       }
@@ -313,10 +366,13 @@ describe("CodexAppServerClient", () => {
           respond(msg.id, { data: MODELS });
         } else if (msg.method === "thread/start") {
           respond(msg.id, {
-            thread: { id: "thr-stream", cwd: msg.params.cwd, turns: [] },
+            thread: makeThread({ id: "thr-stream", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
             model: "gpt-5.4",
+            modelProvider: "openai",
             approvalPolicy: "on-request",
-            sandbox: "workspace-write",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
           });
         } else if (msg.method === "turn/start") {
           const { threadId, input } = msg.params;
@@ -415,6 +471,12 @@ describe("CodexAppServerClient", () => {
       assert.equal(fileTool.title, "src/a.ts");
       assert.equal(fileTool.status, "completed");
       assert.deepEqual(fileTool.locations, [{ path: "src/a.ts" }]);
+      assert.deepEqual(fileTool.content[0], {
+        type: "diff",
+        path: "src/a.ts",
+        oldText: "old",
+        newText: "new",
+      });
 
       assert.deepEqual(session.plan, [
         { content: "Inspect tests", priority: "medium", status: "completed" },
@@ -457,7 +519,15 @@ describe("CodexAppServerClient", () => {
         } else if (msg.method === "model/list") {
           respond(msg.id, { data: MODELS });
         } else if (msg.method === "thread/start") {
-          respond(msg.id, { thread: { id: "thr-perm", cwd: msg.params.cwd, turns: [] }, model: "gpt-5.4" });
+          respond(msg.id, {
+            thread: makeThread({ id: "thr-perm", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
         } else if (msg.method === "turn/start") {
           respond(msg.id, { turn: { id: "t-perm", status: "inProgress", items: [] } });
           request("req-cmd", "item/commandExecution/requestApproval", {
@@ -488,6 +558,7 @@ describe("CodexAppServerClient", () => {
             callId: "e1",
             command: ["ls", "-la"],
             cwd: msg.params.cwd,
+            parsedCmd: [],
           });
           request("req-patch", "applyPatchApproval", {
             conversationId: "thr-perm",
@@ -630,7 +701,16 @@ describe("CodexAppServerClient", () => {
         } else if (msg.method === "model/list") {
           respond(msg.id, { data: MODELS });
         } else if (msg.method === "thread/start") {
-          respond(msg.id, { thread: { id: "thr-ops", cwd: msg.params.cwd, turns: [] }, model: "gpt-5.4", reasoningEffort: "medium" });
+          respond(msg.id, {
+            thread: makeThread({ id: "thr-ops", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            reasoningEffort: "medium",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
         } else if (msg.method === "turn/start") {
           lastTurnParams = msg.params;
           respond(msg.id, { turn: { id: "turn-cancel", status: "inProgress", items: [] } });
@@ -641,13 +721,13 @@ describe("CodexAppServerClient", () => {
         } else if (msg.method === "thread/list") {
           respond(msg.id, {
             data: [
-              { id: "t-old", cwd: msg.params.cwd ?? "/repo", name: "Old session", preview: "First msg", updatedAt: 1700000000 },
-              { id: "t-prev", cwd: "/other", name: null, preview: "Fallback preview", updatedAt: 1700000100 },
+              makeThread({ id: "t-old", cwd: msg.params.cwd ?? "/repo", name: "Old session", preview: "First msg", updatedAt: 1700000000 }),
+              makeThread({ id: "t-prev", cwd: "/other", name: null, preview: "Fallback preview", updatedAt: 1700000100 }),
             ],
           });
         } else if (msg.method === "thread/resume") {
           respond(msg.id, {
-            thread: {
+            thread: makeThread({
               id: msg.params.threadId,
               cwd: msg.params.cwd,
               name: "Resumed title",
@@ -663,10 +743,13 @@ describe("CodexAppServerClient", () => {
                   ],
                 },
               ],
-            },
+            }),
+            cwd: msg.params.cwd,
             model: "gpt-5.4-mini",
+            modelProvider: "openai",
             reasoningEffort: "low",
             approvalPolicy: "never",
+            approvalsReviewer: "user",
             sandbox: { type: "dangerFullAccess" },
           });
         } else if (msg.method === "thread/name/set") {
@@ -748,6 +831,682 @@ describe("CodexAppServerClient", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("rejects start() when child crashes or close() runs during model/list (#1)", async () => {
+    const cwd = makeTempDir();
+    const crashScript = writeMockCodexServer(`
+      function onRequest(msg) {
+        if (msg.method === "initialize") {
+          respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        } else if (msg.method === "model/list") {
+          process.stderr.write("boom during model/list\\n");
+          process.exit(77);
+        }
+      }
+    `);
+    const crashClient = new CodexAppServerClient(makeAgent(crashScript), makeSandbox(cwd));
+    await assert.rejects(
+      () => crashClient.start(),
+      (err: Error) => {
+        assert.match(err.message, /77|boom during model\/list|exited|closed/i);
+        return true;
+      },
+    );
+    await crashClient.close();
+
+    const hangScript = writeMockCodexServer(`
+      function onRequest(msg) {
+        if (msg.method === "initialize") {
+          respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        }
+        // Intentionally never respond to model/list.
+      }
+    `);
+    const hangClient = new CodexAppServerClient(makeAgent(hangScript), makeSandbox(cwd));
+    const startPromise = hangClient.start();
+    const startRejection = assert.rejects(() => startPromise, /closed/i);
+    await new Promise((r) => setTimeout(r, 30));
+    await hangClient.close();
+    await startRejection;
+  });
+
+  it("rejects invalid setMode() values and accepts documented aliases (#2)", async () => {
+    const cwd = makeTempDir();
+    const script = writeMockCodexServer(`
+      ${DEFAULT_MODELS_SCRIPT}
+      function onRequest(msg) {
+        if (msg.method === "initialize") respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        else if (msg.method === "model/list") respond(msg.id, { data: MODELS });
+        else if (msg.method === "thread/start") {
+          respond(msg.id, {
+            thread: makeThread({ id: "t-mode", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        }
+      }
+    `);
+    const client = new CodexAppServerClient(makeAgent(script), makeSandbox(cwd));
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+      await client.setMode(s.sessionId, "readOnly");
+      assert.equal(s.currentModeId, "read-only");
+      await assert.rejects(() => client.setMode(s.sessionId, "read_only"), /Unsupported Codex mode/);
+      assert.equal(s.currentModeId, "read-only");
+      await client.setMode(s.sessionId, "default");
+      assert.equal(s.currentModeId, "workspace-write");
+      await client.setMode(s.sessionId, "dangerFullAccess");
+      assert.equal(s.currentModeId, "full-access");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("honors cancel() called before turn/start resolves (#3)", async () => {
+    const cwd = makeTempDir();
+    const script = writeMockCodexServer(`
+      ${DEFAULT_MODELS_SCRIPT}
+      function onRequest(msg) {
+        if (msg.method === "initialize") respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        else if (msg.method === "model/list") respond(msg.id, { data: MODELS });
+        else if (msg.method === "thread/start") {
+          respond(msg.id, {
+            thread: makeThread({ id: "t-ec", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "turn/start") {
+          setTimeout(() => {
+            respond(msg.id, { turn: { id: "turn-ec", status: "inProgress", items: [] } });
+          }, 40);
+        } else if (msg.method === "turn/interrupt") {
+          respond(msg.id, {});
+          notify("turn/completed", { threadId: msg.params.threadId, turn: { id: msg.params.turnId, status: "interrupted", items: [] } });
+        }
+      }
+    `);
+    const client = new CodexAppServerClient(makeAgent(script), makeSandbox(cwd));
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+      const promptPromise = client.prompt(s.sessionId, "slow start");
+      await new Promise((r) => setTimeout(r, 10));
+      await client.cancel(s.sessionId);
+      const res = await promptPromise;
+      assert.equal(res.stopReason, "cancelled");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("tracks concurrent prompts independently and interrupts all on cancel() (#4)", async () => {
+    const cwd = makeTempDir();
+    const script = writeMockCodexServer(`
+      ${DEFAULT_MODELS_SCRIPT}
+      const interrupted = [];
+      let turnCounter = 0;
+      function onRequest(msg) {
+        if (msg.method === "initialize") respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        else if (msg.method === "model/list") respond(msg.id, { data: MODELS });
+        else if (msg.method === "thread/start") {
+          respond(msg.id, {
+            thread: makeThread({ id: "t-conc", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "turn/start") {
+          const id = "turn-" + (++turnCounter);
+          // Respond to turn-2 BEFORE turn-1 to reproduce the clobber bug.
+          const delay = id === "turn-1" ? 40 : 10;
+          setTimeout(() => {
+            respond(msg.id, { turn: { id, status: "inProgress", items: [] } });
+          }, delay);
+        } else if (msg.method === "turn/interrupt") {
+          interrupted.push(msg.params.turnId);
+          respond(msg.id, {});
+          if (interrupted.length === 2) {
+            notify("error", { threadId: msg.params.threadId, turnId: msg.params.turnId, willRetry: false, error: { message: "INTERRUPTED:" + JSON.stringify(interrupted.sort()) } });
+          }
+          notify("turn/completed", { threadId: msg.params.threadId, turn: { id: msg.params.turnId, status: "interrupted", items: [] } });
+        }
+      }
+    `);
+    const client = new CodexAppServerClient(makeAgent(script), makeSandbox(cwd));
+    const events = collectEvents(client);
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+      const p1 = client.prompt(s.sessionId, "first");
+      const p2 = client.prompt(s.sessionId, "second");
+      await new Promise((r) => setTimeout(r, 80));
+      await client.cancel(s.sessionId);
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1.stopReason, "cancelled");
+      assert.equal(r2.stopReason, "cancelled");
+      const notice = events.find((e) => e.type === "notice" && e.title.startsWith("INTERRUPTED:"));
+      assert.ok(notice && notice.type === "notice");
+      assert.equal(notice.title, 'INTERRUPTED:["turn-1","turn-2"]');
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("emits error notice only once for early failed turn/completed (#5)", async () => {
+    const cwd = makeTempDir();
+    const script = writeMockCodexServer(`
+      ${DEFAULT_MODELS_SCRIPT}
+      function onRequest(msg) {
+        if (msg.method === "initialize") respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        else if (msg.method === "model/list") respond(msg.id, { data: MODELS });
+        else if (msg.method === "thread/start") {
+          respond(msg.id, {
+            thread: makeThread({ id: "t-early-fail", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "turn/start") {
+          notify("turn/completed", {
+            threadId: msg.params.threadId,
+            turn: { id: "turn-boom", status: "failed", items: [], error: { message: "boom" } },
+          });
+          setTimeout(() => {
+            respond(msg.id, { turn: { id: "turn-boom", status: "failed", items: [] } });
+          }, 20);
+        }
+      }
+    `);
+    const client = new CodexAppServerClient(makeAgent(script), makeSandbox(cwd));
+    const events = collectEvents(client);
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+      const res = await client.prompt(s.sessionId, "fail early");
+      assert.equal(res.stopReason, "error");
+      const notices = events.filter((e) => e.type === "notice" && e.title === "boom");
+      assert.equal(notices.length, 1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("clamps/clears stale defaultSelection.effort when server overrides model (#6)", async () => {
+    const cwd = makeTempDir();
+    const script = writeMockCodexServer(`
+      const MODELS = [
+        {
+          id: "big",
+          model: "big",
+          displayName: "Big",
+          description: "",
+          isDefault: true,
+          defaultReasoningEffort: "xhigh",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low", description: "" },
+            { reasoningEffort: "xhigh", description: "" },
+          ],
+        },
+        {
+          id: "small",
+          model: "small",
+          displayName: "Small",
+          description: "",
+          isDefault: false,
+          defaultReasoningEffort: "low",
+          supportedReasoningEfforts: [{ reasoningEffort: "low", description: "" }],
+        },
+        {
+          id: "no-effort",
+          model: "no-effort",
+          displayName: "No effort",
+          description: "",
+          isDefault: false,
+          supportedReasoningEfforts: [],
+        },
+      ];
+      function makeThread(id, cwd) {
+        return {
+          id,
+          sessionId: id,
+          projectId: "proj-1",
+          cwd,
+          cliVersion: "0.177.3",
+          createdAt: 1700000000,
+          updatedAt: 1700000000,
+          ephemeral: false,
+          modelProvider: "openai",
+          preview: "",
+          source: "cli",
+          status: { type: "idle" },
+          turns: [],
+        };
+      }
+      function onRequest(msg) {
+        if (msg.method === "initialize") respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        else if (msg.method === "model/list") respond(msg.id, { data: MODELS });
+        else if (msg.method === "thread/start") {
+          respond(msg.id, {
+            thread: makeThread("t-small", msg.params.cwd),
+            cwd: msg.params.cwd,
+            model: "small",
+            modelProvider: "openai",
+            reasoningEffort: null,
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "thread/resume") {
+          respond(msg.id, {
+            thread: makeThread(msg.params.threadId, msg.params.cwd),
+            cwd: msg.params.cwd,
+            model: "no-effort",
+            modelProvider: "openai",
+            reasoningEffort: null,
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "turn/start") {
+          notify("item/agentMessage/delta", { threadId: msg.params.threadId, turnId: "tu-1", itemId: "m1", delta: JSON.stringify({ model: msg.params.model, effort: msg.params.effort ?? null }) });
+          respond(msg.id, { turn: { id: "tu-1", status: "inProgress", items: [] } });
+          notify("turn/completed", { threadId: msg.params.threadId, turn: { id: "tu-1", status: "completed", items: [] } });
+        }
+      }
+    `);
+    const client = new CodexAppServerClient(makeAgent(script), makeSandbox(cwd));
+    const events = collectEvents(client);
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+      const eff = s.configOptions.find((o) => o.id === "thought_level");
+      assert.ok(eff && eff.type === "select" && eff.currentValue === "low");
+      await client.prompt(s.sessionId, "hi");
+      const sent1 = JSON.parse(
+        events
+          .filter((e): e is Extract<AcpEvent, { type: "agent_chunk" }> => e.type === "agent_chunk" && e.sessionId === "t-small")
+          .map((e) => e.text)
+          .join(""),
+      ) as { model: string; effort: string | null };
+      assert.deepEqual(sent1, { model: "small", effort: "low" });
+
+      const resumed = await client.loadSession({ sessionId: "t-none", cwd });
+      assert.equal(resumed.configOptions.find((o) => o.id === "thought_level"), undefined);
+      await client.prompt(resumed.sessionId, "hi");
+      const sent2 = JSON.parse(
+        events
+          .filter((e): e is Extract<AcpEvent, { type: "agent_chunk" }> => e.type === "agent_chunk" && e.sessionId === "t-none")
+          .map((e) => e.text)
+          .join(""),
+      ) as { model: string; effort: string | null };
+      assert.deepEqual(sent2, { model: "no-effort", effort: null });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("isolates streamed items per session (#7), ignores late outputDelta (#8), cancels session permissions (#9), resets state on loadSession (#10), joins reasoning (#11), labels fileChange diffs (#12), and handles plan (#18)", async () => {
+    const cwd = makeTempDir();
+    const script = writeMockCodexServer(`
+      ${DEFAULT_MODELS_SCRIPT}
+      const permReplies = [];
+      function onResponse(msg) {
+        permReplies.push({ id: msg.id, result: msg.result });
+        if (msg.id === "req-dangle") {
+          notify("error", {
+            threadId: "t-mix",
+            turnId: "tu-mix",
+            willRetry: false,
+            error: { message: "PERM_REPLY:" + JSON.stringify(msg.result) },
+          });
+        }
+      }
+      function onRequest(msg) {
+        if (msg.method === "initialize") respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        else if (msg.method === "model/list") respond(msg.id, { data: MODELS });
+        else if (msg.method === "thread/start") {
+          respond(msg.id, {
+            thread: makeThread({ id: "t-mix", cwd: msg.params.cwd }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "turn/start") {
+          respond(msg.id, { turn: { id: "tu-mix", status: "inProgress", items: [] } });
+          // #7: Same itemId "shared-1" streamed in session "t-other" must not suppress "t-mix".
+          notify("item/agentMessage/delta", { threadId: "t-other", turnId: "tu-o", itemId: "shared-1", delta: "OTHER" });
+          notify("item/completed", { threadId: "t-mix", turnId: "tu-mix", item: { type: "agentMessage", id: "shared-1", text: "MIX" } });
+          // #11: Reasoning with both summary and content.
+          notify("item/completed", { threadId: "t-mix", turnId: "tu-mix", item: { type: "reasoning", id: "rs-both", summary: ["SUM"], content: ["BODY"] } });
+          // #18: Live plan item.
+          notify("item/completed", { threadId: "t-mix", turnId: "tu-mix", item: { type: "plan", id: "pl-1", text: "Step A then B" } });
+          // #8: Late outputDelta after completed commandExecution must be ignored.
+          notify("item/completed", { threadId: "t-mix", turnId: "tu-mix", item: { type: "commandExecution", id: "cmd-done", command: "echo ok", cwd: msg.params.cwd, status: "completed", exitCode: 0, aggregatedOutput: "FINAL\\n", commandActions: [] } });
+          notify("item/commandExecution/outputDelta", { threadId: "t-mix", turnId: "tu-mix", itemId: "cmd-done", delta: "LATE_TAIL" });
+          // #12: Multi-hunk fileChange + move_path.
+          notify("item/completed", {
+            threadId: "t-mix",
+            turnId: "tu-mix",
+            item: {
+              type: "fileChange",
+              id: "fc-move",
+              status: "completed",
+              changes: [
+                {
+                  path: "old.ts",
+                  kind: { type: "update", move_path: "new.ts" },
+                  diff: "@@ -1 +1 @@\\n-a\\n+b\\n@@ -10 +10 @@\\n-c\\n+d",
+                },
+              ],
+            },
+          });
+          // Seed plan & usage so reload test (#10) can verify reset.
+          notify("turn/plan/updated", { threadId: "t-mix", turnId: "tu-mix", plan: [{ step: "Old step", status: "pending" }] });
+          notify("thread/tokenUsage/updated", {
+            threadId: "t-mix",
+            turnId: "tu-mix",
+            tokenUsage: { total: { totalTokens: 999 }, last: { totalTokens: 999 }, modelContextWindow: 1000 },
+          });
+          // #9: Open permission request left dangling until cancel(sessionId).
+          request("req-dangle", "item/commandExecution/requestApproval", {
+            threadId: "t-mix",
+            turnId: "tu-mix",
+            itemId: "cmd-p",
+            command: "sleep 10",
+            startedAtMs: Date.now(),
+          });
+        } else if (msg.method === "turn/interrupt") {
+          respond(msg.id, {});
+          notify("turn/completed", { threadId: msg.params.threadId, turn: { id: msg.params.turnId, status: "interrupted", items: [] } });
+        } else if (msg.method === "thread/resume") {
+          respond(msg.id, {
+            thread: makeThread({
+              id: msg.params.threadId,
+              cwd: msg.params.cwd,
+              turns: [
+                {
+                  id: "h1",
+                  status: "completed",
+                  items: [
+                    { type: "userMessage", id: "u1", content: [{ type: "text", text: "hi" }, { type: "mention", name: "app.ts", path: "/app.ts" }] },
+                    { type: "plan", id: "pl-r", text: "Replayed plan" },
+                  ],
+                },
+              ],
+            }),
+            cwd: msg.params.cwd,
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        }
+      }
+    `);
+    const client = new CodexAppServerClient(makeAgent(script), makeSandbox(cwd));
+    const events: AcpEvent[] = [];
+    let permResolvedChoice: string | null | undefined;
+    client.onEvent((ev) => {
+      events.push(ev);
+      if (ev.type === "permission_request") {
+        // Deliberately do NOT resolve; cancel() must resolve it with null.
+        const origResolve = ev.request.resolve;
+        ev.request.resolve = (choice) => {
+          permResolvedChoice = choice;
+          origResolve(choice);
+        };
+      }
+    });
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+      const promptPromise = client.prompt(s.sessionId, "go");
+      await new Promise<void>((resolve) => {
+        const tick = () => {
+          if (events.some((e) => e.type === "permission_request")) resolve();
+          else setTimeout(tick, 5);
+        };
+        tick();
+      });
+      await client.cancel(s.sessionId);
+      const res = await promptPromise;
+      assert.equal(res.stopReason, "cancelled");
+      assert.equal(permResolvedChoice, undefined); // cancelled directly via stored entry
+      // Wait briefly for the declined response to echo back from the mock server.
+      await new Promise<void>((resolve) => {
+        const deadline = Date.now() + 200;
+        const tick = () => {
+          if (events.some((e) => e.type === "notice" && e.title.startsWith("PERM_REPLY:")) || Date.now() >= deadline) {
+            resolve();
+          } else {
+            setTimeout(tick, 5);
+          }
+        };
+        tick();
+      });
+      const permNotice = events.find((e) => e.type === "notice" && e.title.startsWith("PERM_REPLY:"));
+      assert.ok(permNotice && permNotice.type === "notice");
+      assert.deepEqual(JSON.parse(permNotice.title.slice("PERM_REPLY:".length)), { decision: "decline" });
+
+      // #7
+      const mixAgents = events
+        .filter((e): e is Extract<AcpEvent, { type: "agent_chunk" }> => e.type === "agent_chunk" && e.sessionId === "t-mix")
+        .map((e) => e.text);
+      assert.ok(mixAgents.includes("MIX"));
+      // #18 live
+      assert.ok(mixAgents.includes("Step A then B"));
+      // #11
+      const mixThoughts = events
+        .filter((e): e is Extract<AcpEvent, { type: "thought_chunk" }> => e.type === "thought_chunk" && e.sessionId === "t-mix")
+        .map((e) => e.text);
+      assert.deepEqual(mixThoughts, ["SUM\nBODY"]);
+      // #8
+      const cmdDone = s.tools.get("cmd-done");
+      assert.ok(cmdDone);
+      assert.deepEqual(cmdDone.content[0], {
+        type: "content",
+        content: { type: "text", text: "FINAL\n" },
+      });
+      // #12
+      const fcMove = s.tools.get("fc-move");
+      assert.ok(fcMove);
+      assert.deepEqual(fcMove.locations, [{ path: "old.ts" }, { path: "new.ts" }]);
+      assert.ok(
+        fcMove.content[0] &&
+          fcMove.content[0].type === "content" &&
+          fcMove.content[0].content.type === "text" &&
+          fcMove.content[0].content.text.startsWith("diff -- move old.ts -> new.ts\n"),
+      );
+
+      // Verify state before reload (#10)
+      assert.equal(s.plan.length, 1);
+      assert.ok(s.usage);
+      assert.ok(s.tools.has("cmd-done"));
+
+      // #10 reload clears stale tools/plan/usage
+      const replayEvents: AcpEvent[] = [];
+      const unsub = client.onEvent((ev) => replayEvents.push(ev));
+      const reloaded = await client.loadSession({ sessionId: "t-mix", cwd });
+      unsub();
+      assert.equal(reloaded.tools.size, 0);
+      assert.deepEqual(reloaded.plan, []);
+      assert.equal(reloaded.usage, undefined);
+      assert.ok(replayEvents.some((e) => e.type === "user_chunk" && e.text.includes("@app.ts")));
+      assert.ok(replayEvents.some((e) => e.type === "agent_chunk" && e.text === "Replayed plan"));
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("paginates model/list and thread/list, resolves extraWritableDirs, strips secret env vars, and guards timestamps (#13,#14,#15,#19)", async () => {
+    const cwd = makeTempDir();
+    const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+    const prevGh = process.env.GITHUB_TOKEN;
+    const prevKeep = process.env.GEMINI_API_KEY;
+    process.env.ANTHROPIC_API_KEY = "secret-anthropic";
+    process.env.GITHUB_TOKEN = "secret-gh";
+    process.env.GEMINI_API_KEY = "secret-gemini";
+
+    const script = writeMockCodexServer(`
+      const seenEnv = {
+        ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null,
+        GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+        GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
+      };
+      function makeThread(id, updatedAt) {
+        return {
+          id,
+          sessionId: id,
+          projectId: "proj-1",
+          cwd: ${JSON.stringify(cwd)},
+          cliVersion: "0.177.3",
+          createdAt: 1700000000,
+          updatedAt,
+          ephemeral: false,
+          modelProvider: "openai",
+          preview: id,
+          source: "cli",
+          status: { type: "idle" },
+          turns: [],
+        };
+      }
+      function onRequest(msg) {
+        if (msg.method === "initialize") {
+          respond(msg.id, { userAgent: "codex/0.177.3", codexHome: "/c", platformFamily: "unix", platformOs: "macos" });
+        } else if (msg.method === "model/list") {
+          if (!msg.params.cursor) {
+            respond(msg.id, {
+              data: [{ id: "m1", model: "m1", displayName: "M1", description: "", isDefault: true }],
+              nextCursor: "p2",
+            });
+          } else {
+            respond(msg.id, {
+              data: [{ id: "m2", model: "m2", displayName: "M2", description: "", isDefault: false }],
+              nextCursor: null,
+            });
+          }
+        } else if (msg.method === "thread/list") {
+          if (!msg.params.cursor) {
+            respond(msg.id, {
+              data: [makeThread("t1", 1700000000)],
+              nextCursor: "t2-cursor",
+            });
+          } else {
+            respond(msg.id, {
+              data: [makeThread("t2", 1e20)],
+              nextCursor: null,
+            });
+          }
+        } else if (msg.method === "thread/start") {
+          respond(msg.id, {
+            thread: makeThread("t-env", 1700000000),
+            cwd: msg.params.cwd,
+            model: "m1",
+            modelProvider: "openai",
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: { type: "workspaceWrite" },
+          });
+        } else if (msg.method === "turn/start") {
+          notify("item/agentMessage/delta", {
+            threadId: msg.params.threadId,
+            turnId: "tu-1",
+            itemId: "m-env",
+            delta: JSON.stringify({ seenEnv, sandboxPolicy: msg.params.sandboxPolicy, input: msg.params.input }),
+          });
+          respond(msg.id, { turn: { id: "tu-1", status: "inProgress", items: [] } });
+          notify("turn/completed", { threadId: msg.params.threadId, turn: { id: "tu-1", status: "completed", items: [] } });
+        }
+      }
+    `);
+
+    const client = new CodexAppServerClient(
+      makeAgent(script),
+      { cwd, enabled: true, extraWritableDirs: ["sub/dir"] },
+      { extraEnv: { GEMINI_API_KEY: "explicit-override" } },
+    );
+    const events = collectEvents(client);
+    try {
+      await client.start();
+      const s = await client.newSession({ cwd });
+      const modelOpt = s.configOptions.find((o) => o.id === "model");
+      assert.ok(modelOpt && modelOpt.type === "select");
+      assert.deepEqual(
+        (modelOpt.options as Array<{ value: string }>).map((o) => o.value),
+        ["m1", "m2"],
+      );
+
+      const list = await client.listSessions(cwd);
+      assert.deepEqual(list.map((x) => x.sessionId), ["t1", "t2"]);
+      assert.equal(list[1].updatedAt, null);
+
+      await client.prompt(s.sessionId, "check env", [
+        { uri: "https://example.com/pic.png", text: "", mimeType: "image/png" },
+        { uri: "file:///tmp/local.png", text: "", mimeType: "image/png" },
+      ]);
+      const info = JSON.parse(
+        events.filter((e) => e.type === "agent_chunk").map((e) => e.text).join(""),
+      ) as {
+        seenEnv: Record<string, string | null>;
+        sandboxPolicy: { type: string; writableRoots?: string[] };
+        input: unknown[];
+      };
+      assert.equal(info.seenEnv.ANTHROPIC_API_KEY, null);
+      assert.equal(info.seenEnv.GITHUB_TOKEN, null);
+      assert.equal(info.seenEnv.GEMINI_API_KEY, "explicit-override");
+      assert.deepEqual(info.sandboxPolicy.writableRoots, [cwd, path.resolve(cwd, "sub/dir")]);
+      assert.deepEqual(info.input, [
+        { type: "text", text: "check env" },
+        { type: "image", url: "https://example.com/pic.png" },
+        { type: "localImage", path: "/tmp/local.png" },
+      ]);
+    } finally {
+      if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevAnthropic;
+      if (prevGh === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevGh;
+      if (prevKeep === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKeep;
+      await client.close();
+    }
+  });
+
+  it("createAgentDriver fails fast on unknown agent.protocol (#20)", async () => {
+    const cwd = makeTempDir();
+    const badAgent = {
+      id: "bad",
+      name: "Bad",
+      command: "echo",
+      args: [],
+      source: "custom" as const,
+      protocol: "typo-protocol" as unknown as ResolvedAgent["protocol"],
+      available: true,
+      launchHint: "bad",
+    };
+    await assert.rejects(
+      () => createAgentDriver(badAgent, makeSandbox(cwd)),
+      /Unknown agent protocol "typo-protocol"/,
+    );
   });
 
   it("captures stderr on premature exit before initialize", async () => {

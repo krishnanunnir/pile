@@ -193,7 +193,9 @@ function keyNameFromCodepoint(code: number): { name: string; printable: boolean 
     default: {
       if (code >= 0 && code <= 0x10ffff) {
         const ch = String.fromCodePoint(code);
-        return { name: ch.toLowerCase(), printable: code >= 32 };
+        // Kitty functional keys occupy the BMP Private Use Area (U+E000..U+F8FF).
+        const isPua = code >= 0xe000 && code <= 0xf8ff;
+        return { name: ch.toLowerCase(), printable: code >= 32 && !isPua };
       }
       return { name: "", printable: false };
     }
@@ -265,6 +267,11 @@ function parseModsAndEvent(param: string | undefined): { mods: number; event: nu
 function parseSingleKeySequence(data: string): ParsedKey | null {
   if (!data) return null;
 
+  // Normalize 8-bit C1 CSI (\x9b) to 7-bit ESC [
+  if (data[0] === "\x9b") {
+    data = `\x1b[${data.slice(1)}`;
+  }
+
   // Single character / control byte
   if (data.length === 1) {
     const code = data.charCodeAt(0);
@@ -310,8 +317,8 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
     return { name: data.toLowerCase(), ctrl: false, alt: false, shift: false, super: false, text: data };
   }
 
-  // Kitty CSI u: \x1b[code(:shifted(:base))?(;mods(:event)?)?u
-  const csiUMatch = /^\x1b\[(\d+)(?::(\d*))?(?::(\d*))?(?:;(\d+(?::\d+)?))?u$/.exec(data);
+  // Kitty CSI u: \x1b[code(:shifted(:base))?(;mods(:event)?)?(;text)?u
+  const csiUMatch = /^\x1b\[(\d+)(?::(\d*))?(?::(\d*))?(?:;(\d+(?::\d+)?))?(?:;[\d:]*)?u$/.exec(data);
   if (csiUMatch) {
     const code = Number(csiUMatch[1]);
     const shiftedCode = csiUMatch[2] ? Number(csiUMatch[2]) : undefined;
@@ -349,7 +356,11 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
     const { name, printable } = keyNameFromCodepoint(code);
     if (!name) return null;
     const text =
-      printable && !flags.ctrl && !flags.alt && !flags.super ? String.fromCodePoint(code) : undefined;
+      printable && !flags.ctrl && !flags.alt && !flags.super
+        ? flags.shift && code >= 97 && code <= 122
+          ? String.fromCodePoint(code - 32)
+          : String.fromCodePoint(code)
+        : undefined;
     return {
       name,
       ctrl: flags.ctrl,
@@ -375,7 +386,13 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
   // CSI alpha with optional modifiers/event: \x1b[(1;mods(:event)?)?[A-EFHPQRS]
   const csiAlphaMatch = /^\x1b\[(?:(\d+)(?:;(\d+(?::\d+)?))?)?([A-EFHPQRS])$/.exec(data);
   if (csiAlphaMatch) {
-    const name = CSI_ALPHA_KEY_MAP[csiAlphaMatch[3]];
+    const firstParam = csiAlphaMatch[1];
+    const finalChar = csiAlphaMatch[3];
+    // Cursor Position Report (CPR): \x1b[row;colR is not F3 when row !== 1
+    if (finalChar === "R" && firstParam !== undefined && firstParam !== "1") {
+      return null;
+    }
+    const name = CSI_ALPHA_KEY_MAP[finalChar];
     if (name) {
       const { mods, event } = parseModsAndEvent(csiAlphaMatch[2]);
       const flags = decodeModifierMask(mods);
@@ -430,10 +447,14 @@ function parseSingleKeySequence(data: string): ParsedKey | null {
     return { name: map[rxvtCtrlArrow[1]], ctrl: true, alt: false, shift: false, super: false };
   }
 
-  // Legacy Alt+key: \x1b<single char>
-  if (data.length === 2 && data[0] === "\x1b") {
-    const ch = data[1];
-    const code = ch.charCodeAt(0);
+  // Legacy Alt+key: \x1b<single code point> (supports UTF-16 surrogate pairs)
+  if (
+    data[0] === "\x1b" &&
+    (data.length === 2 ||
+      (data.length === 3 && (data.codePointAt(1) ?? 0) > 0xffff))
+  ) {
+    const ch = data.slice(1);
+    const code = ch.codePointAt(0)!;
     if (code === 0x7f || code === 0x08) {
       return { name: "backspace", ctrl: false, alt: true, shift: false, super: false };
     }
@@ -773,7 +794,9 @@ export class InputDecoder {
           continue;
         }
 
-        // OSC / DCS / APC / PM / SOS string sequences sent on stdin (skip cleanly)
+        // OSC / DCS / APC / PM / SOS string sequences sent on stdin.
+        // Only swallow terminated sequences or wait on plausible introducers so
+        // Alt+], Alt+_, Alt+Shift+P/X/^ and subsequent typing are never dropped.
         if (next === "]" || next === "P" || next === "_" || next === "^" || next === "X") {
           const termRe =
             next === "]"
@@ -785,17 +808,24 @@ export class InputDecoder {
             continue;
           }
           if (!flushIncomplete) {
-            this.scheduleEscTimer();
-            break;
+            const isPlausible =
+              this.buf.length === 2 ||
+              (next === "]" && /^\x1b\](?:\d*(?:;[\s\S]*)?)?$/.test(this.buf)) ||
+              (next === "_" && this.buf[2] === "G") ||
+              (next === "P" && /[>|+=!$\d]/.test(this.buf[2]));
+            if (isPlausible) {
+              this.scheduleEscTimer();
+              break;
+            }
           }
-          // Unterminated sequence on flush: discard safely
-          this.buf = "";
-          break;
+          // Not a plausible terminal string response, or timed out: fall through to Alt+<key>.
         }
 
-        // Legacy Alt+key (\x1b + single char)
-        const raw = this.buf.slice(0, 2);
-        this.buf = this.buf.slice(2);
+        // Legacy Alt+key (\x1b + single code point)
+        const cp = this.buf.codePointAt(1);
+        const sliceLen = cp !== undefined && cp > 0xffff ? 3 : 2;
+        const raw = this.buf.slice(0, sliceLen);
+        this.buf = this.buf.slice(sliceLen);
         const parsed = parseSingleKeySequence(raw);
         if (parsed) {
           events.push(parsedKeyToEvent(raw, parsed));
@@ -803,10 +833,34 @@ export class InputDecoder {
         continue;
       }
 
-      // Non-ESC run: read up to next ESC
+      // 8-bit C1 CSI sequence: 0x9B
+      if (this.buf[0] === "\x9b") {
+        const csiMatch = /^\x9b[0-?]*[ -/]*[@-~]/.exec(this.buf);
+        if (csiMatch) {
+          const raw = csiMatch[0];
+          this.buf = this.buf.slice(raw.length);
+          const parsed = parseSingleKeySequence(raw);
+          if (parsed && !parsed.isRelease) {
+            events.push(parsedKeyToEvent(raw, parsed));
+          }
+          continue;
+        }
+        if (!flushIncomplete && /^\x9b[0-?]*[ -/]*$/.test(this.buf)) {
+          this.scheduleEscTimer();
+          break;
+        }
+        // Malformed C1 CSI: drop introducer and continue draining
+        this.buf = this.buf.slice(1);
+        continue;
+      }
+
+      // Non-ESC run: read up to next ESC or C1 CSI
       const nextEsc = this.buf.indexOf("\x1b");
-      const plain = nextEsc === -1 ? this.buf : this.buf.slice(0, nextEsc);
-      this.buf = nextEsc === -1 ? "" : this.buf.slice(nextEsc);
+      const nextC1 = this.buf.indexOf("\x9b");
+      const nextIntro =
+        nextEsc === -1 ? nextC1 : nextC1 === -1 ? nextEsc : Math.min(nextEsc, nextC1);
+      const plain = nextIntro === -1 ? this.buf : this.buf.slice(0, nextIntro);
+      this.buf = nextIntro === -1 ? "" : this.buf.slice(nextIntro);
 
       if (PRINTABLE_ASCII_RE.test(plain)) {
         for (let i = 0; i < plain.length; i++) {

@@ -82,6 +82,14 @@ describe("Markdown: basic block & inline syntax", () => {
     assert.ok(ansi.includes("\x1b[1m\x1b[3mboth\x1b[0m\x1b[0m"));
     assert.ok(plain.includes("*literal*"));
     assert.ok(ansi.includes("\x1b[1ma \x1b[33m**\x1b[0m b\x1b[0m"));
+
+    // Odd closing run (**b***c***) closes bold innermost without stray * inside bold
+    const odd = new Markdown("**b***c***", 0, 0, makeTheme("O")).render(40).join("\n");
+    assert.ok(odd.includes("\x1b[1mb\x1b[0m"), `expected bold 'b' without trailing '*', got ${JSON.stringify(odd)}`);
+
+    // Empty link label omits leading space
+    const emptyLabel = new Markdown("[](https://example.com)", 0, 0, makeTheme("E")).render(40).map(stripTerminalSequences);
+    assert.deepEqual(emptyLabel, ["(https://example.com)"]);
   });
 
   it("tolerates unclosed inline markers while streaming", () => {
@@ -264,7 +272,7 @@ describe("Markdown: security sanitization", () => {
 });
 
 describe("Markdown: live theme getter", () => {
-  it("updates rendered colors after invalidate() without recreating Markdown", () => {
+  it("immediately invalidates cached blocks when dynamic theme reference changes", () => {
     let activeTheme = makeTheme("DARK");
     const md = new Markdown("# Header\n\nParagraph", 0, 0, () => activeTheme);
 
@@ -272,14 +280,13 @@ describe("Markdown: live theme getter", () => {
     assert.ok(first.includes("[DARK:H]"));
 
     activeTheme = makeTheme("LIGHT");
-    // Before invalidate, cache serves previous theme
-    const cached = md.render(40).join("\n");
-    assert.ok(cached.includes("[DARK:H]"));
+    const immediate = md.render(40).join("\n");
+    assert.ok(immediate.includes("[LIGHT:H]"));
+    assert.ok(!immediate.includes("[DARK:H]"));
 
     md.invalidate();
-    const updated = md.render(40).join("\n");
-    assert.ok(updated.includes("[LIGHT:H]"));
-    assert.ok(!updated.includes("[DARK:H]"));
+    const afterInvalidate = md.render(40).join("\n");
+    assert.ok(afterInvalidate.includes("[LIGHT:H]"));
   });
 });
 

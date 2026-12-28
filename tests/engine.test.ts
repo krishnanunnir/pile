@@ -330,17 +330,54 @@ describe("TuiMainScreen diff renderer", () => {
 
     // Kitty key release is skipped unless focused.wantsKeyRelease is true
     term.onInput?.("\x1b[97;1:3u");
+    term.onInput?.("\x1b[97:65;2:3u");
     assert.deepEqual(focused.receivedInput, ["a", "rewritten"]);
     focused.wantsKeyRelease = true;
     term.onInput?.("\x1b[97;1:3u");
-    assert.deepEqual(focused.receivedInput, ["a", "rewritten", "\x1b[97;1:3u"]);
+    term.onInput?.("\x1b[97:65;2:3u");
+    assert.deepEqual(focused.receivedInput, ["a", "rewritten", "\x1b[97;1:3u", "\x1b[97:65;2:3u"]);
 
     // Unsubscribing stops listener from firing
     const seenBeforeRemove = [...seen];
     remove();
     term.onInput?.("b");
     assert.deepEqual(seen, seenBeforeRemove);
-    assert.deepEqual(focused.receivedInput, ["a", "rewritten", "\x1b[97;1:3u", "b"]);
+    assert.deepEqual(focused.receivedInput, ["a", "rewritten", "\x1b[97;1:3u", "\x1b[97:65;2:3u", "b"]);
+
+    tui.stop();
+  });
+
+  it("clamps cursor-up to viewport height when content exceeds terminal.rows", async () => {
+    const term = new StubTerminal();
+    term.rows = 5;
+    const tui = new TuiMainScreen(term);
+    const lines = Array.from({ length: 8 }, (_, i) => `row-${i}`);
+    const body = new StaticLines(lines);
+    tui.addChild(body);
+    tui.start();
+
+    // Mutate row 0 (already in scrollback above 5-row viewport)
+    term.resetWrites();
+    body.lines = ["row-0-UPDATED", ...lines.slice(1)];
+    tui.requestRender();
+    await wait(30);
+
+    const scrollbackDiff = term.joined();
+    for (const m of scrollbackDiff.matchAll(/\x1b\[(\d+)A/g)) {
+      assert.ok(Number(m[1]) <= 4, `CUU exceeded viewport height (rows=5): ${m[0]}`);
+    }
+    assert.ok(!scrollbackDiff.includes("row-0-UPDATED"), "must not overwrite visible viewport with scrollback row");
+
+    // Forced full clear / resize also clamps CUU to rows - 1
+    term.resetWrites();
+    term.columns = 60;
+    term.onResize?.();
+    await wait(30);
+
+    const resizeDiff = term.joined();
+    for (const m of resizeDiff.matchAll(/\x1b\[(\d+)A/g)) {
+      assert.ok(Number(m[1]) <= 4, `CUU on resize exceeded viewport height (rows=5): ${m[0]}`);
+    }
 
     tui.stop();
   });
@@ -383,6 +420,23 @@ describe("Loader", () => {
     // Repeated start/stop calls are safe
     loader.stop();
     tui.stop();
+  });
+
+  it("sanitizes newlines and ANSI escape sequences in loader messages", () => {
+    const term = new StubTerminal();
+    const tui = new TuiMainScreen(term);
+    const loader = new Loader(tui, (s) => s, (s) => s, "Step 1\nStep 2\x1b[2J");
+    const rendered = loader.render(40);
+    assert.equal(rendered.length, 1);
+    assert.ok(!rendered[0].includes("\n"));
+    assert.ok(!rendered[0].includes("\x1b[2J"));
+    assert.ok(rendered[0].includes("Step 1 Step 2"));
+
+    loader.setMessage("Next\r\nLine\x1b]52;c;AAAA\x07");
+    const updated = loader.render(40)[0];
+    assert.ok(!updated.includes("\n"));
+    assert.ok(!updated.includes("\x1b"));
+    assert.ok(updated.includes("Next Line"));
   });
 });
 

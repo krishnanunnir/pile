@@ -48,7 +48,7 @@ Override the home directory with `PILE_HOME=/path/to/dir`.
 | `~/.pile/themes/*.json` | Custom terminal color themes |
 | `~/.pile/skills/*/SKILL.md` | Reusable skill definitions (also discovered from `<cwd>/.pile/skills/`) |
 | `~/.pile/agents/*.md` | Agent profile definitions (also discovered from `<cwd>/.pile/agents/`) |
-| `~/.pile/keybindings.json` | Parsed into context (active shortcuts use built-in defaults such as `Ctrl+O` expand/collapse and `Ctrl+C` cancel/quit) |
+| `~/.pile/keybindings.json` | Keybinding overrides (honors `app.tools.expand` alongside built-in `Ctrl+O` expand/collapse and `Ctrl+C` cancel/quit) |
 
 ### Layering an External Config Directory (Optional)
 

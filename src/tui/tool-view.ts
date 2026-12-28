@@ -88,10 +88,21 @@ function normalizeVerb(tool: ToolCallState): string {
 }
 
 function extractTarget(tool: ToolCallState, verb: string): string {
-  if (tool.locations && tool.locations.length > 0) {
+  if (tool.locations && tool.locations.length === 1) {
     const loc = tool.locations[0];
     const lineSuffix = loc.line != null ? `:${loc.line}` : "";
     return cleanSingleLine(`${shortenPath(loc.path)}${lineSuffix}`);
+  }
+
+  if (tool.locations && tool.locations.length > 1) {
+    const title = cleanSingleLine(tool.title || tool.name || "");
+    if (title) {
+      const stripped = verb
+        ? title.replace(new RegExp(`^${escapeRegExp(verb)}[:\\s]+`, "i"), "").trim()
+        : title;
+      if (stripped) return stripped;
+    }
+    return `${tool.locations.length} files`;
   }
 
   if (tool.rawInput && typeof tool.rawInput === "object") {
@@ -337,6 +348,72 @@ function extractTextFromContent(items: ToolCallContent[]): string[] {
   return lines;
 }
 
+function isUnifiedDiffLines(lines: string[]): boolean {
+  let hasHunk = false;
+  let hasGitHeader = false;
+  let hasOldHeader = false;
+  let hasNewHeader = false;
+  let hasChangeLine = false;
+  for (const line of lines) {
+    if (line.startsWith("@@ ") && line.includes(" @@")) hasHunk = true;
+    else if (line.startsWith("diff --git ")) hasGitHeader = true;
+    else if (line.startsWith("--- ")) hasOldHeader = true;
+    else if (line.startsWith("+++ ")) hasNewHeader = true;
+    else if (
+      (line.startsWith("+") && !line.startsWith("+++")) ||
+      (line.startsWith("-") && !line.startsWith("---"))
+    ) {
+      hasChangeLine = true;
+    }
+    if (hasHunk || hasGitHeader || (hasOldHeader && hasNewHeader && hasChangeLine)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function renderUnifiedDiffTextLines(
+  rawLines: string[],
+  theme: ThemeFns,
+  width: number,
+  maxLines: number,
+  showExpandHint: boolean,
+): string[] {
+  if (width <= 0 || maxLines <= 0) return [];
+  const formatted: string[] = [];
+  for (const raw of rawLines) {
+    const clean = raw.replace(/\t/g, "  ");
+    if (clean.startsWith("@@ ") && clean.includes(" @@")) {
+      formatted.push(theme.accent(`  ${clean}`));
+    } else if (
+      clean.startsWith("diff --git ") ||
+      clean.startsWith("index ") ||
+      clean.startsWith("--- ") ||
+      clean.startsWith("+++ ")
+    ) {
+      formatted.push(theme.dim(`  ${clean}`));
+    } else if (clean.startsWith("+")) {
+      formatted.push(theme.diffAdd(`  + ${clean.slice(1)}`));
+    } else if (clean.startsWith("-")) {
+      formatted.push(theme.diffRemove(`  - ${clean.slice(1)}`));
+    } else if (clean.startsWith(" ")) {
+      formatted.push(theme.dim(`    ${clean.slice(1)}`));
+    } else {
+      formatted.push(theme.dim(`    ${clean}`));
+    }
+  }
+
+  if (formatted.length > maxLines) {
+    const remaining = formatted.length - (maxLines - 1);
+    const out = formatted.slice(0, maxLines - 1).map((line) => clampLine(line, width));
+    const hint = showExpandHint ? " (Ctrl+O)" : "";
+    out.push(clampLine(theme.dim(`  … +${remaining} more diff lines${hint}`), width));
+    return out;
+  }
+
+  return formatted.map((line) => clampLine(line, width));
+}
+
 function extractRawOutputLines(rawOutput: unknown): string[] {
   if (rawOutput == null) return [];
   if (typeof rawOutput === "string") {
@@ -380,10 +457,11 @@ export function renderToolLine(
 
   const sep = theme.dim(" · ");
   const prefix = `${glyphStyled} ${theme.dim(verb)}`;
-  const rightSuffix =
+  const elapsedText =
     elapsed && (tool.finishedAt != null || Date.now() - tool.startedAt >= 100)
-      ? `${sep}${theme.dim(elapsed)}`
-      : "";
+      ? elapsed
+      : undefined;
+  const rightSuffix = elapsedText ? `${sep}${theme.dim(elapsedText)}` : "";
   const leftReserved = visibleWidth(prefix) + visibleWidth(sep) + visibleWidth(rightSuffix);
   const targetWidth = Math.max(0, width - leftReserved);
 
@@ -391,7 +469,16 @@ export function renderToolLine(
   if (targetWidth >= 4 && target.length > 0) {
     const fittedTarget =
       visibleWidth(target) > targetWidth ? truncateToWidth(target, targetWidth, "…") : target;
-    headerLine = `${prefix}${sep}${theme.muted(fittedTarget)}${rightSuffix}`;
+    const leftPart = `${prefix}${sep}${theme.muted(fittedTarget)}`;
+    if (elapsedText) {
+      const gap = width - visibleWidth(leftPart) - visibleWidth(elapsedText);
+      headerLine =
+        gap >= 2
+          ? `${leftPart}${" ".repeat(gap)}${theme.dim(elapsedText)}`
+          : `${leftPart}${rightSuffix}`;
+    } else {
+      headerLine = leftPart;
+    }
   } else {
     headerLine = `${prefix}${rightSuffix}`;
   }
@@ -401,6 +488,7 @@ export function renderToolLine(
   const diffItems = tool.content.filter(
     (item): item is Extract<ToolCallContent, { type: "diff" }> => item.type === "diff",
   );
+  const nonDiffItems = tool.content.filter((item) => item.type !== "diff");
 
   // Inline diff preview for diff content (compact preview when collapsed, fuller when expanded)
   if (diffItems.length > 0) {
@@ -413,11 +501,38 @@ export function renderToolLine(
     }
   }
 
+  // Also detect & color unified diff blocks embedded inside type:"content" text blocks
+  const unifiedDiffBlocks: string[][] = [];
+  const plainItems: ToolCallContent[] = [];
+  for (const item of nonDiffItems) {
+    if (item.type === "content" && item.content.type === "text" && item.content.text) {
+      const blockLines = sanitizeTerminalText(item.content.text, { multiline: true }).split("\n");
+      while (blockLines.length > 0 && blockLines[0].trim() === "") blockLines.shift();
+      while (blockLines.length > 0 && blockLines[blockLines.length - 1].trim() === "") {
+        blockLines.pop();
+      }
+      if (isUnifiedDiffLines(blockLines)) {
+        unifiedDiffBlocks.push(blockLines);
+        continue;
+      }
+    }
+    plainItems.push(item);
+  }
+
+  if (unifiedDiffBlocks.length > 0) {
+    const maxDiffLines = expanded ? 32 : 8;
+    for (const blockLines of unifiedDiffBlocks) {
+      lines.push(
+        ...renderUnifiedDiffTextLines(blockLines, theme, width, maxDiffLines, !expanded),
+      );
+    }
+  }
+
   // Details: always show tail on failure; otherwise only show when expanded.
   const isFailed = tool.status === "failed";
   if (isFailed || expanded) {
-    let textLines = extractTextFromContent(tool.content);
-    if (textLines.length === 0 && tool.rawOutput != null) {
+    let textLines = extractTextFromContent(plainItems);
+    if (textLines.length === 0 && unifiedDiffBlocks.length === 0 && tool.rawOutput != null) {
       textLines = extractRawOutputLines(tool.rawOutput);
     }
     // Trim leading/trailing blank lines for cleanliness
@@ -524,20 +639,34 @@ export function renderPermissionPrompt(
   const clampedIdx =
     req.options.length > 0 ? Math.max(0, Math.min(selectedIndex, req.options.length - 1)) : 0;
 
-  for (let i = 0; i < req.options.length; i++) {
-    const opt = req.options[i];
+  const optionChips = req.options.map((opt, i) => {
     const optName = cleanSingleLine(opt.name);
     const active = i === clampedIdx;
     const pointer = active ? theme.accent("▸") : " ";
     const num = theme.dim(`${i + 1}.`);
     const label = active ? theme.bold(theme.accent(optName)) : theme.text(optName);
     const tag = theme.dim("[") + optionTag(opt.kind, theme) + theme.dim("]");
-    lines.push(boxRow(`${pointer} ${num} ${label} ${tag}`));
+    return `${pointer} ${num} ${label} ${tag}`;
+  });
+
+  const singleRowOptions = optionChips.join("   ");
+  if (optionChips.length > 1 && visibleWidth(singleRowOptions) <= innerWidth) {
+    lines.push(boxRow(singleRowOptions));
+  } else {
+    for (const chip of optionChips) {
+      lines.push(boxRow(chip));
+    }
   }
 
-  lines.push(
-    boxRow(theme.dim("↑/↓ select · Enter confirm · y allow · n deny · a always · Esc cancel")),
-  );
+  const hintCandidates = [
+    "↑/↓ · Enter confirm · y allow · a always · n deny · Esc cancel",
+    "y allow · a always · n deny · Esc cancel",
+    "y allow · n deny · Esc",
+  ];
+  const hintText =
+    hintCandidates.find((h) => visibleWidth(h) <= innerWidth) ??
+    hintCandidates[hintCandidates.length - 1];
+  lines.push(boxRow(theme.dim(hintText)));
 
   const bottomRule = borderChar.repeat(Math.max(0, width - 2));
   lines.push(clampLine(theme.border(`╰${bottomRule}╯`), width));

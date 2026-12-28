@@ -1,4 +1,5 @@
-import { truncateToWidth, visibleWidth } from "./ansi.js";
+import { sanitizeControl, truncateToWidth, visibleWidth } from "./ansi.js";
+export { InputDecoder, type InputDecoderOptions, type InputEvent } from "./keys.js";
 
 const SYNC_START = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
@@ -15,8 +16,8 @@ const RENDER_THROTTLE_MS = 16;
 const LOADER_INTERVAL_MS = 80;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-// Exact single Kitty key-release event sequence (event type 3)
-const KITTY_KEY_RELEASE_RE = /^\x1b\[[0-9;]*:3[uA-Z~]$/;
+// Exact single Kitty key-release event sequence (event type 3), allowing alternate keycodes (`:`) and optional associated text param
+const KITTY_KEY_RELEASE_RE = /^\x1b\[[0-9:]*;[0-9]*:3(?:;[0-9:]*)?[uA-Z~]$/;
 
 export interface Component {
   render(width: number): string[];
@@ -509,11 +510,18 @@ export class TuiMainScreen extends Container {
     }
 
     // Width change / SIGWINCH / forced redraw: clear live region from top with ED0 (\x1b[J), never \x1b[2J
+    const viewportHeight = Math.max(
+      1,
+      Number.isFinite(this.terminal.rows) ? Math.floor(this.terminal.rows) : 24,
+    );
+    const maxCursorMove = viewportHeight - 1;
+
     if (widthChanged || this.pendingFullClear) {
       this.pendingFullClear = false;
       let out = "";
-      if (this.cursorRow > 0) {
-        out += `\x1b[${this.cursorRow}A`;
+      const up = Math.min(this.cursorRow, maxCursorMove);
+      if (up > 0) {
+        out += `\x1b[${up}A`;
       }
       out += `\r${ERASE_TO_END}`;
       if (nextLines.length > 0) {
@@ -531,6 +539,7 @@ export class TuiMainScreen extends Container {
     // Normal incremental diff repaint
     const prevLen = prevLines.length;
     const nextLen = nextLines.length;
+    const viewportTop = Math.max(0, prevLen - viewportHeight);
     const changedRows: number[] = [];
     for (let i = 0; i < nextLen; i++) {
       if (i >= prevLen || nextLines[i] !== prevLines[i]) {
@@ -544,6 +553,30 @@ export class TuiMainScreen extends Container {
       return;
     }
 
+    // Rows above viewportTop are already in scrollback; never emit CUU past viewport height.
+    const hasScrollbackChange = changedRows.length > 0 && changedRows[0] < viewportTop;
+    const shrunkIntoScrollback = shrunk && nextLen < viewportTop;
+    if (hasScrollbackChange || shrunkIntoScrollback) {
+      let out = "";
+      const up = Math.min(Math.max(0, this.cursorRow - viewportTop), maxCursorMove);
+      if (up > 0) {
+        out += `\x1b[${up}A`;
+      }
+      out += `\r${ERASE_TO_END}`;
+      const visibleStart = Math.max(0, nextLen - viewportHeight);
+      const visibleSlice = nextLines.slice(visibleStart);
+      if (visibleSlice.length > 0) {
+        out += visibleSlice.join("\r\n");
+        this.cursorRow = nextLen - 1;
+      } else {
+        this.cursorRow = 0;
+      }
+      this.previousLines = nextLines;
+      this.lastWidth = width;
+      this.terminal.write(this.wrapSync(out));
+      return;
+    }
+
     let out = "";
     let cur = this.cursorRow;
     let maxKnownRow = prevLen - 1;
@@ -551,9 +584,11 @@ export class TuiMainScreen extends Container {
     const moveTo = (target: number): void => {
       const dy = target - cur;
       if (dy < 0) {
-        out += `\x1b[${-dy}A`;
+        const up = Math.min(-dy, maxCursorMove);
+        if (up > 0) out += `\x1b[${up}A`;
       } else if (dy > 0) {
-        out += `\x1b[${dy}B`;
+        const down = Math.min(dy, maxCursorMove);
+        if (down > 0) out += `\x1b[${down}B`;
       }
       out += "\r";
       cur = target;
@@ -612,11 +647,11 @@ export class Loader implements Component {
     this.tui = tui;
     this.spinnerColorFn = spinnerColorFn;
     this.textColorFn = textColorFn;
-    this.message = message;
+    this.message = sanitizeControl(message, { multiline: false });
   }
 
   setMessage(message: string): void {
-    this.message = message;
+    this.message = sanitizeControl(message, { multiline: false });
     this.tui.requestRender();
   }
 

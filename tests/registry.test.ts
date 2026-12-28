@@ -631,7 +631,7 @@ describe("ACP registry", () => {
     }
   });
 
-  it("prefers registry binSpec/npxSpec args over hardcoded binaryArgs and merges custom env without copying version", () => {
+  it("prefers known.binaryArgs over registry binSpec/npxSpec args and merges custom env without copying version", () => {
     const dir = makeTempDir();
     const binDir = path.join(dir, "bin");
     fs.mkdirSync(binDir);
@@ -654,7 +654,7 @@ describe("ACP registry", () => {
               binary: {
                 [pKey]: {
                   cmd: "./gemini",
-                  args: ["--acp", "--from-registry"],
+                  args: ["--wrong-from-registry"],
                   env: { REG_VAR: "from-reg", SHARED_VAR: "reg" },
                 },
               },
@@ -667,7 +667,7 @@ describe("ACP registry", () => {
             distribution: {
               npx: {
                 package: "antigravity-acp",
-                args: ["acp", "--npx-flag"],
+                args: ["--wrong-npx-flag"],
               },
             },
           },
@@ -703,8 +703,8 @@ describe("ACP registry", () => {
       });
       const byId = new Map(resolved.map((a) => [a.id, a]));
 
-      assert.deepEqual(byId.get("gemini")?.args, ["--acp", "--from-registry"]);
-      assert.deepEqual(byId.get("antigravity-acp")?.args, ["acp", "--npx-flag"]);
+      assert.deepEqual(byId.get("gemini")?.args, ["--acp"]);
+      assert.deepEqual(byId.get("antigravity-acp")?.args, ["acp", "--process-per-session"]);
 
       const custom = byId.get("custom-target");
       assert.equal(custom?.source, "custom");
@@ -716,6 +716,23 @@ describe("ACP registry", () => {
       });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("trims, expands ~, and resolves PILE_HOME in getPileHome (falling back when blank)", () => {
+    const prevPileHome = process.env.PILE_HOME;
+    try {
+      process.env.PILE_HOME = "   ";
+      assert.equal(getPileHome(), path.join(os.homedir(), ".pile"));
+
+      process.env.PILE_HOME = "  ~/my-pile-dir  ";
+      assert.equal(getPileHome(), path.resolve(path.join(os.homedir(), "my-pile-dir")));
+
+      process.env.PILE_HOME = " ./relative-pile ";
+      assert.equal(getPileHome(), path.resolve("./relative-pile"));
+    } finally {
+      if (prevPileHome === undefined) delete process.env.PILE_HOME;
+      else process.env.PILE_HOME = prevPileHome;
     }
   });
 

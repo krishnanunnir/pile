@@ -1,5 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   AgentCapabilities,
   InitializeResponse,
@@ -36,6 +38,20 @@ const STDERR_DRAIN_TIMEOUT_MS = 150;
 const MAX_COMMAND_OUTPUT_CHARS = 1024 * 1024;
 const MAX_EARLY_COMPLETED_TURNS = 64;
 const DEFAULT_THREAD_LIST_LIMIT = 50;
+const MAX_LIST_PAGES = 5;
+const MAX_DATE_MS = 8.64e15;
+const STRIPPED_ENV_PREFIXES = ["ANTHROPIC_", "MISTRAL_", "GEMINI_", "AWS_"];
+const STRIPPED_ENV_KEYS = new Set(["GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "SSH_AUTH_SOCK"]);
+
+class CodexRpcError extends Error {
+  readonly code?: number;
+
+  constructor(message: string, code?: number) {
+    super(message);
+    this.name = "CodexRpcError";
+    this.code = code;
+  }
+}
 
 type CodexApprovalPolicy = "on-request" | "never" | "untrusted";
 type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
@@ -122,6 +138,7 @@ interface CodexInitializeResult {
 
 interface CodexModelListResult {
   data?: CodexModelEntry[];
+  nextCursor?: string | null;
 }
 
 interface CodexThreadStartResult {
@@ -143,6 +160,7 @@ interface CodexThreadResumeResult {
 interface CodexThreadListResult {
   data?: CodexThread[];
   threads?: CodexThread[];
+  nextCursor?: string | null;
 }
 
 interface CodexTurnStartResult {
@@ -158,10 +176,22 @@ interface PendingRpcRequest {
 interface PendingTurn {
   sessionId: string;
   turnId?: string;
+  cancelRequested?: boolean;
   resolve: (res: { stopReason: string }) => void;
   reject: (err: Error) => void;
   settled: boolean;
 }
+
+interface PendingPermissionEntry {
+  sessionId: string;
+  turnId?: string;
+  resolve: (optionId: string | null) => void;
+}
+
+type CodexUserInput =
+  | { type: "text"; text: string }
+  | { type: "image"; url: string }
+  | { type: "localImage"; path: string };
 
 interface ModePolicy {
   modeId: "read-only" | "workspace-write" | "full-access";
@@ -231,7 +261,9 @@ function parseVersionFromUserAgent(userAgent?: string): string | undefined {
   return match?.[1];
 }
 
-function normalizeModeId(modeId?: string): "read-only" | "workspace-write" | "full-access" {
+function parseModeId(
+  modeId: string,
+): "read-only" | "workspace-write" | "full-access" | undefined {
   switch (modeId) {
     case "read-only":
     case "readOnly":
@@ -243,9 +275,15 @@ function normalizeModeId(modeId?: string): "read-only" | "workspace-write" | "fu
     case "default":
     case "workspace-write":
     case "workspaceWrite":
-    default:
       return "workspace-write";
+    default:
+      return undefined;
   }
+}
+
+function normalizeModeId(modeId?: string): "read-only" | "workspace-write" | "full-access" {
+  if (modeId === undefined) return "workspace-write";
+  return parseModeId(modeId) ?? "workspace-write";
 }
 
 function policyForMode(
@@ -270,8 +308,11 @@ function policyForMode(
       sandboxPolicy: { type: "dangerFullAccess" },
     };
   }
-  const extra = extraWritableDirs?.filter((dir) => dir.length > 0) ?? [];
-  const writableRoots = extra.length > 0 ? [cwd, ...extra] : undefined;
+  const absCwd = path.isAbsolute(cwd) ? cwd : path.resolve(cwd);
+  const extra = (extraWritableDirs ?? [])
+    .filter((dir) => dir.length > 0)
+    .map((dir) => (path.isAbsolute(dir) ? dir : path.resolve(absCwd, dir)));
+  const writableRoots = extra.length > 0 ? Array.from(new Set([absCwd, ...extra])) : undefined;
   return {
     modeId: "workspace-write",
     approvalPolicy: "on-request",
@@ -373,7 +414,9 @@ function formatUpdatedAt(value: number | string | null | undefined): string | nu
   if (!Number.isFinite(value)) return null;
   // Codex timestamps are Unix seconds; guard in case a server sends milliseconds.
   const ms = value > 1e12 ? value : value * 1000;
-  return new Date(ms).toISOString();
+  if (Math.abs(ms) > MAX_DATE_MS) return null;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 function extractTextFromArray(value: unknown): string {
@@ -387,6 +430,155 @@ function extractTextFromArray(value: unknown): string {
     }
   }
   return parts.join("\n");
+}
+
+function extractReasoningText(item: CodexThreadItem): string {
+  const parts = [
+    extractTextFromArray(item.summary),
+    extractTextFromArray(item.content),
+  ].filter((part) => part.length > 0);
+  return parts.join("\n");
+}
+
+function extractUserInputText(value: unknown): string {
+  if (!Array.isArray(value)) return "";
+  const parts: string[] = [];
+  for (const entry of value) {
+    if (typeof entry === "string") {
+      if (entry.length > 0) parts.push(entry);
+    } else if (isRecord(entry)) {
+      switch (entry.type) {
+        case "text":
+          if (typeof entry.text === "string" && entry.text.length > 0) {
+            parts.push(entry.text);
+          }
+          break;
+        case "image":
+          parts.push(
+            typeof entry.url === "string" && entry.url.length > 0
+              ? `[image: ${entry.url}]`
+              : typeof entry.fileId === "string" && entry.fileId.length > 0
+                ? `[image: ${entry.fileId}]`
+                : "[image]",
+          );
+          break;
+        case "localImage":
+          parts.push(
+            typeof entry.path === "string" && entry.path.length > 0
+              ? `[image: ${entry.path}]`
+              : "[image]",
+          );
+          break;
+        case "audio":
+          parts.push("[audio]");
+          break;
+        case "localAudio":
+          parts.push(
+            typeof entry.path === "string" && entry.path.length > 0
+              ? `[audio: ${entry.path}]`
+              : "[audio]",
+          );
+          break;
+        case "skill":
+          if (typeof entry.name === "string" && entry.name.length > 0) {
+            parts.push(`[skill: ${entry.name}]`);
+          }
+          break;
+        case "mention":
+          if (typeof entry.name === "string" && entry.name.length > 0) {
+            parts.push(`@${entry.name}`);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+function parseSimpleUnifiedDiff(
+  diff: string,
+): { oldText: string; newText: string; hasDeletions: boolean } | null {
+  const lines = diff.replace(/\r\n?/g, "\n").split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  if (lines.length === 0) return null;
+
+  const oldLines: string[] = [];
+  const newLines: string[] = [];
+  let sawHunk = false;
+  let sawChangeLine = false;
+  let hasDeletions = false;
+
+  for (const line of lines) {
+    if (line.startsWith("@@")) {
+      if (sawHunk) {
+        // Multi-hunk diffs would lose hunk boundaries if flattened.
+        return null;
+      }
+      sawHunk = true;
+      continue;
+    }
+    if (line.startsWith("\\ No newline at end of file")) {
+      continue;
+    }
+    if (
+      !sawHunk &&
+      (line.startsWith("diff ") ||
+        line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ "))
+    ) {
+      continue;
+    }
+    if (line.startsWith("+")) {
+      newLines.push(line.slice(1));
+      sawChangeLine = true;
+    } else if (line.startsWith("-")) {
+      oldLines.push(line.slice(1));
+      sawChangeLine = true;
+      hasDeletions = true;
+    } else if (line.startsWith(" ")) {
+      const ctx = line.slice(1);
+      oldLines.push(ctx);
+      newLines.push(ctx);
+    } else {
+      return null;
+    }
+  }
+
+  if (!sawChangeLine) return null;
+  return {
+    oldText: oldLines.join("\n"),
+    newText: newLines.join("\n"),
+    hasDeletions,
+  };
+}
+
+function buildSanitizedEnv(
+  agentEnv?: Record<string, string>,
+  extraEnv?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (
+      STRIPPED_ENV_KEYS.has(key) ||
+      STRIPPED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+    ) {
+      continue;
+    }
+    env[key] = value;
+  }
+  if (agentEnv) {
+    Object.assign(env, agentEnv);
+  }
+  if (extraEnv) {
+    Object.assign(env, extraEnv);
+  }
+  return env;
 }
 
 function formatMcpOutput(item: CodexThreadItem): string {
@@ -410,18 +602,23 @@ function signalChildProcess(
   child: ChildProcessWithoutNullStreams,
   signal: NodeJS.Signals,
 ): void {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
   if (child.pid && process.platform !== "win32") {
     try {
       process.kill(-child.pid, signal);
       return;
-    } catch {
+    } catch (err) {
+      if (
+        (err as NodeJS.ErrnoException)?.code === "ESRCH" &&
+        (child.exitCode !== null || child.signalCode !== null)
+      ) {
+        return;
+      }
       // Process group may not exist; fall back to direct child kill.
     }
   }
-  child.kill(signal);
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill(signal);
+  }
 }
 
 /**
@@ -436,9 +633,10 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
   private readonly sessions = new Map<string, SessionState>();
   private readonly selections = new Map<string, SessionSelection>();
   private readonly pendingRequests = new Map<string | number, PendingRpcRequest>();
-  private readonly pendingPermissions = new Map<string, (optionId: string | null) => void>();
+  private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly pendingTurns = new Map<string, PendingTurn>();
-  private readonly activeTurnIds = new Map<string, string>();
+  private readonly activeTurnIds = new Map<string, Set<string>>();
+  private readonly interruptedTurnIds = new Set<string>();
   private readonly earlyCompletedTurns = new Map<string, CodexTurn>();
   private readonly inFlightPrompts = new Map<string, number>();
   private readonly commandOutputs = new Map<string, string>();
@@ -607,6 +805,54 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     return sel;
   }
 
+  private reconcileSelectionEffort(selection: SessionSelection): void {
+    const matched = this.findModelEntry(selection.model);
+    if (!matched) return;
+    const efforts = matched.supportedReasoningEfforts ?? [];
+    if (efforts.length === 0) {
+      delete selection.effort;
+      return;
+    }
+    if (!selection.effort || !efforts.some((e) => e.reasoningEffort === selection.effort)) {
+      selection.effort =
+        matched.defaultReasoningEffort &&
+        efforts.some((e) => e.reasoningEffort === matched.defaultReasoningEffort)
+          ? matched.defaultReasoningEffort
+          : efforts[0].reasoningEffort;
+    }
+  }
+
+  private addActiveTurnId(sessionId: string, turnId: string): void {
+    let set = this.activeTurnIds.get(sessionId);
+    if (!set) {
+      set = new Set<string>();
+      this.activeTurnIds.set(sessionId, set);
+    }
+    set.add(turnId);
+  }
+
+  private removeActiveTurnId(sessionId: string, turnId: string): void {
+    const set = this.activeTurnIds.get(sessionId);
+    if (!set) return;
+    set.delete(turnId);
+    if (set.size === 0) {
+      this.activeTurnIds.delete(sessionId);
+    }
+  }
+
+  private deleteSessionCaches(sessionId: string): void {
+    const prefix = `${sessionId}:`;
+    for (const key of Array.from(this.commandOutputs.keys())) {
+      if (key.startsWith(prefix)) this.commandOutputs.delete(key);
+    }
+    for (const key of Array.from(this.streamedAgentItems)) {
+      if (key.startsWith(prefix)) this.streamedAgentItems.delete(key);
+    }
+    for (const key of Array.from(this.streamedReasoningItems)) {
+      if (key.startsWith(prefix)) this.streamedReasoningItems.delete(key);
+    }
+  }
+
   private recordStderrLine(line: string): void {
     const ringLine =
       line.length > MAX_STDERR_LINE_CHARS
@@ -710,13 +956,25 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       }
     }
     this.activeTurnIds.clear();
+    this.interruptedTurnIds.clear();
+  }
+
+  private cancelSessionPermissions(sessionId: string, turnId?: string): void {
+    for (const [id, entry] of Array.from(this.pendingPermissions.entries())) {
+      if (entry.sessionId !== sessionId) continue;
+      if (turnId !== undefined && entry.turnId !== undefined && entry.turnId !== turnId) {
+        continue;
+      }
+      this.pendingPermissions.delete(id);
+      entry.resolve(null);
+    }
   }
 
   private cancelAllPermissions(): void {
-    const resolvers = Array.from(this.pendingPermissions.values());
+    const entries = Array.from(this.pendingPermissions.values());
     this.pendingPermissions.clear();
-    for (const resolve of resolvers) {
-      resolve(null);
+    for (const entry of entries) {
+      entry.resolve(null);
     }
   }
 
@@ -737,11 +995,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       ? this.agent.args
       : DEFAULT_CODEX_ARGS;
 
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...this.agent.env,
-      ...this.extraEnv,
-    };
+    const env = buildSanitizedEnv(this.agent.env, this.extraEnv);
 
     const child = spawn(command, args, {
       cwd: this.sandbox.cwd,
@@ -864,12 +1118,29 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       this.started = true;
 
       try {
-        const modelRes = await Promise.race([
-          this.sendRequest<CodexModelListResult>("model/list", { includeHidden: false }),
-          startFailed,
-        ]);
-        if (modelRes && Array.isArray(modelRes.data)) {
-          this.models = modelRes.data;
+        const collectedModels: CodexModelEntry[] = [];
+        let cursor: string | undefined;
+        for (let page = 0; page < MAX_LIST_PAGES; page++) {
+          const params: Record<string, unknown> = { includeHidden: false };
+          if (cursor) params.cursor = cursor;
+          const modelRes = await Promise.race([
+            this.sendRequest<CodexModelListResult>("model/list", params),
+            startFailed,
+          ]);
+          if (modelRes && Array.isArray(modelRes.data)) {
+            collectedModels.push(...modelRes.data);
+          }
+          const nextCursor =
+            modelRes && typeof modelRes.nextCursor === "string" && modelRes.nextCursor.length > 0
+              ? modelRes.nextCursor
+              : undefined;
+          if (!nextCursor || nextCursor === cursor) {
+            break;
+          }
+          cursor = nextCursor;
+        }
+        if (collectedModels.length > 0) {
+          this.models = collectedModels;
           const catalog = this.visibleModels();
           const def = catalog.find((m) => m.isDefault) ?? catalog[0];
           if (def) {
@@ -881,8 +1152,15 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
             };
           }
         }
-      } catch {
-        // model/list is non-fatal; Codex can still start threads with defaults.
+      } catch (err) {
+        const childExited =
+          this.child === null ||
+          this.child.exitCode !== null ||
+          this.child.signalCode !== null;
+        if (this.closePromise || childExited || !(err instanceof CodexRpcError)) {
+          throw err;
+        }
+        // model/list RPC error is non-fatal; Codex can still start threads with defaults.
       }
 
       initSettled = true;
@@ -937,16 +1215,18 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     session.availableModes = [...CODEX_AVAILABLE_MODES];
 
     const selection = this.getSelection(threadId);
-    if (res.model) {
-      selection.model = res.model;
-    } else if (res.thread.model) {
-      selection.model = res.thread.model;
+    const prevModel = selection.model;
+    const serverModel = res.model || res.thread.model || undefined;
+    if (serverModel) {
+      selection.model = serverModel;
     }
-    if (res.reasoningEffort) {
-      selection.effort = res.reasoningEffort;
-    } else if (res.thread.reasoningEffort) {
-      selection.effort = res.thread.reasoningEffort;
+    const serverEffort = res.reasoningEffort || res.thread.reasoningEffort || undefined;
+    if (serverEffort) {
+      selection.effort = serverEffort;
+    } else if (serverModel && prevModel && serverModel !== prevModel) {
+      delete selection.effort;
     }
+    this.reconcileSelectionEffort(selection);
     session.configOptions = this.buildConfigOptions(selection);
     return session;
   }
@@ -976,17 +1256,24 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     session.availableModes = [...CODEX_AVAILABLE_MODES];
 
     const selection = this.getSelection(threadId);
-    if (res.model) {
-      selection.model = res.model;
-    } else if (thread?.model) {
-      selection.model = thread.model;
+    const prevModel = selection.model;
+    const serverModel = res.model || thread?.model || undefined;
+    if (serverModel) {
+      selection.model = serverModel;
     }
-    if (res.reasoningEffort) {
-      selection.effort = res.reasoningEffort;
-    } else if (thread?.reasoningEffort) {
-      selection.effort = thread.reasoningEffort;
+    const serverEffort = res.reasoningEffort || thread?.reasoningEffort || undefined;
+    if (serverEffort) {
+      selection.effort = serverEffort;
+    } else if (serverModel && prevModel && serverModel !== prevModel) {
+      delete selection.effort;
     }
+    this.reconcileSelectionEffort(selection);
     session.configOptions = this.buildConfigOptions(selection);
+
+    session.tools.clear();
+    session.plan = [];
+    session.usage = undefined;
+    this.deleteSessionCaches(threadId);
 
     if (session.title) {
       this.emitEvent({ type: "session_info", sessionId: threadId, title: session.title });
@@ -1012,22 +1299,21 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     if (!item || typeof item.type !== "string") return;
     switch (item.type) {
       case "userMessage": {
-        const text = extractTextFromArray(item.content);
+        const text = extractUserInputText(item.content);
         if (text.length > 0) {
           this.emitEvent({ type: "user_chunk", sessionId, text });
         }
         break;
       }
-      case "agentMessage": {
+      case "agentMessage":
+      case "plan": {
         if (typeof item.text === "string" && item.text.length > 0) {
           this.emitEvent({ type: "agent_chunk", sessionId, text: item.text });
         }
         break;
       }
       case "reasoning": {
-        const summary = extractTextFromArray(item.summary);
-        const content = extractTextFromArray(item.content);
-        const text = summary || content;
+        const text = extractReasoningText(item);
         if (text.length > 0) {
           this.emitEvent({ type: "thought_chunk", sessionId, text });
         }
@@ -1046,18 +1332,41 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
 
   async listSessions(cwd?: string): Promise<SessionSummary[]> {
     this.requireChild();
-    const params: Record<string, unknown> = { limit: DEFAULT_THREAD_LIST_LIMIT };
-    if (cwd) {
-      params.cwd = cwd;
+    const seen = new Set<string>();
+    const summaries: SessionSummary[] = [];
+    let cursor: string | undefined;
+
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const params: Record<string, unknown> = { limit: DEFAULT_THREAD_LIST_LIMIT };
+      if (cwd) {
+        params.cwd = cwd;
+      }
+      if (cursor) {
+        params.cursor = cursor;
+      }
+      const res = await this.sendRequest<CodexThreadListResult>("thread/list", params);
+      const threads = res?.data ?? res?.threads ?? [];
+      for (const t of threads) {
+        if (seen.has(t.id)) continue;
+        seen.add(t.id);
+        summaries.push({
+          sessionId: t.id,
+          cwd: t.cwd ?? "",
+          title: t.name ?? (t.preview ? t.preview.slice(0, 120) : null),
+          updatedAt: formatUpdatedAt(t.updatedAt),
+        });
+      }
+      const nextCursor =
+        res && typeof res.nextCursor === "string" && res.nextCursor.length > 0
+          ? res.nextCursor
+          : undefined;
+      if (!nextCursor || nextCursor === cursor) {
+        break;
+      }
+      cursor = nextCursor;
     }
-    const res = await this.sendRequest<CodexThreadListResult>("thread/list", params);
-    const threads = res?.data ?? res?.threads ?? [];
-    return threads.map((t) => ({
-      sessionId: t.id,
-      cwd: t.cwd ?? "",
-      title: t.name ?? (t.preview ? t.preview.slice(0, 120) : null),
-      updatedAt: formatUpdatedAt(t.updatedAt),
-    }));
+
+    return summaries;
   }
 
   async prompt(
@@ -1074,10 +1383,28 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       this.sandbox.extraWritableDirs,
     );
 
-    const input: Array<{ type: "text"; text: string }> = [{ type: "text", text }];
+    const input: CodexUserInput[] = [{ type: "text", text }];
     if (resources) {
       for (const r of resources) {
-        if (r.text.length > 0) {
+        if (r.mimeType?.startsWith("image/")) {
+          if (/^(https?:|data:)/i.test(r.uri)) {
+            input.push({ type: "image", url: r.uri });
+          } else if (r.text.startsWith("data:")) {
+            input.push({ type: "image", url: r.text });
+          } else if (r.uri.startsWith("file://")) {
+            try {
+              input.push({ type: "localImage", path: fileURLToPath(r.uri) });
+            } catch {
+              input.push({ type: "text", text: r.uri });
+            }
+          } else if (path.isAbsolute(r.uri)) {
+            input.push({ type: "localImage", path: r.uri });
+          } else if (r.text.length > 0) {
+            input.push({ type: "image", url: `data:${r.mimeType};base64,${r.text}` });
+          } else {
+            input.push({ type: "text", text: r.uri });
+          }
+        } else if (r.text.length > 0) {
           input.push({ type: "text", text: `--- ${r.uri} ---\n${r.text}` });
         } else {
           input.push({ type: "text", text: r.uri });
@@ -1135,14 +1462,18 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       }
 
       waiter.turnId = turnId;
-      this.activeTurnIds.set(sessionId, turnId);
 
       // Handle case where turn/completed arrived before turn/start's response.
       const earlyKey = `${sessionId}:${turnId}`;
       const early = this.earlyCompletedTurns.get(earlyKey);
       if (early) {
         this.earlyCompletedTurns.delete(earlyKey);
-        this.finishTurn(sessionId, early);
+        this.finishTurn(sessionId, early, false);
+      } else {
+        this.addActiveTurnId(sessionId, turnId);
+        if (waiter.cancelRequested) {
+          void this.interruptTurn(sessionId, turnId).catch(() => {});
+        }
       }
 
       return await turnDone;
@@ -1158,13 +1489,28 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     }
   }
 
-  private finishTurn(sessionId: string, turn: CodexTurn): void {
-    const turnId = turn.id;
-    if (this.activeTurnIds.get(sessionId) === turnId) {
-      this.activeTurnIds.delete(sessionId);
+  private async interruptTurn(sessionId: string, turnId: string): Promise<void> {
+    if (!this.child || this.closePromise) return;
+    const key = `${sessionId}:${turnId}`;
+    if (this.interruptedTurnIds.has(key)) return;
+    this.interruptedTurnIds.add(key);
+    try {
+      await this.sendRequest("turn/interrupt", { threadId: sessionId, turnId });
+    } catch (err) {
+      this.interruptedTurnIds.delete(key);
+      throw err;
     }
+  }
 
-    if (turn.status === "failed" && turn.error?.message) {
+  private finishTurn(sessionId: string, turn: CodexTurn, emitNotice = true): void {
+    const turnId = turn.id;
+    this.removeActiveTurnId(sessionId, turnId);
+    if (turnId) {
+      this.interruptedTurnIds.delete(`${sessionId}:${turnId}`);
+    }
+    this.cancelSessionPermissions(sessionId, turnId);
+
+    if (emitNotice && turn.status === "failed" && turn.error?.message) {
       this.emitEvent({
         type: "notice",
         sessionId,
@@ -1197,14 +1543,25 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
   }
 
   async cancel(sessionId: string): Promise<void> {
+    this.cancelSessionPermissions(sessionId);
+    for (const waiter of this.pendingTurns.values()) {
+      if (waiter.sessionId === sessionId && !waiter.settled && !waiter.turnId) {
+        waiter.cancelRequested = true;
+      }
+    }
     if (!this.child || this.closePromise) return;
-    const turnId = this.activeTurnIds.get(sessionId);
-    if (!turnId) return;
-    await this.sendRequest("turn/interrupt", { threadId: sessionId, turnId });
+    const turnIds = Array.from(this.activeTurnIds.get(sessionId) ?? []);
+    if (turnIds.length === 0) return;
+    await Promise.allSettled(turnIds.map((turnId) => this.interruptTurn(sessionId, turnId)));
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
-    const normalized = normalizeModeId(modeId);
+    const normalized = parseModeId(modeId);
+    if (!normalized) {
+      throw new Error(
+        `Unsupported Codex mode "${modeId}". Allowed: read-only, workspace-write, full-access`,
+      );
+    }
     const session = this.ensureSession(sessionId);
     session.currentModeId = normalized;
     this.emitEvent({ type: "mode", sessionId, modeId: normalized });
@@ -1309,7 +1666,8 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           typeof msg.error.message === "string"
             ? msg.error.message
             : `Codex RPC error (${pending.method})`;
-        pending.reject(new Error(message));
+        const code = typeof msg.error.code === "number" ? msg.error.code : undefined;
+        pending.reject(new CodexRpcError(message, code));
       } else {
         pending.resolve(msg.result);
       }
@@ -1338,7 +1696,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         if (sessionId && delta.length > 0) {
           this.ensureSession(sessionId);
           if (typeof params.itemId === "string") {
-            this.streamedAgentItems.add(params.itemId);
+            this.streamedAgentItems.add(`${sessionId}:${params.itemId}`);
           }
           this.emitEvent({ type: "agent_chunk", sessionId, text: delta });
         }
@@ -1352,7 +1710,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         if (sessionId && delta.length > 0) {
           this.ensureSession(sessionId);
           if (typeof params.itemId === "string") {
-            this.streamedReasoningItems.add(params.itemId);
+            this.streamedReasoningItems.add(`${sessionId}:${params.itemId}`);
           }
           this.emitEvent({ type: "thought_chunk", sessionId, text: delta });
         }
@@ -1367,10 +1725,17 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         const item = params.item as unknown as CodexThreadItem;
         const session = this.ensureSession(sessionId);
 
+        if (item.type === "plan") {
+          if (phase === "completed" && typeof item.text === "string" && item.text.length > 0) {
+            this.emitEvent({ type: "agent_chunk", sessionId, text: item.text });
+          }
+          return;
+        }
         if (phase === "completed" && item.type === "agentMessage") {
           const itemId = typeof item.id === "string" ? item.id : undefined;
-          const alreadyStreamed = itemId ? this.streamedAgentItems.has(itemId) : false;
-          if (itemId) this.streamedAgentItems.delete(itemId);
+          const streamKey = itemId ? `${sessionId}:${itemId}` : undefined;
+          const alreadyStreamed = streamKey ? this.streamedAgentItems.has(streamKey) : false;
+          if (streamKey) this.streamedAgentItems.delete(streamKey);
           if (!alreadyStreamed && typeof item.text === "string" && item.text.length > 0) {
             this.emitEvent({ type: "agent_chunk", sessionId, text: item.text });
           }
@@ -1378,10 +1743,11 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         }
         if (phase === "completed" && item.type === "reasoning") {
           const itemId = typeof item.id === "string" ? item.id : undefined;
-          const alreadyStreamed = itemId ? this.streamedReasoningItems.has(itemId) : false;
-          if (itemId) this.streamedReasoningItems.delete(itemId);
+          const streamKey = itemId ? `${sessionId}:${itemId}` : undefined;
+          const alreadyStreamed = streamKey ? this.streamedReasoningItems.has(streamKey) : false;
+          if (streamKey) this.streamedReasoningItems.delete(streamKey);
           if (!alreadyStreamed) {
-            const text = extractTextFromArray(item.summary) || extractTextFromArray(item.content);
+            const text = extractReasoningText(item);
             if (text.length > 0) {
               this.emitEvent({ type: "thought_chunk", sessionId, text });
             }
@@ -1403,6 +1769,10 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         const delta = typeof params.delta === "string" ? params.delta : "";
         if (!sessionId || !itemId || delta.length === 0) return;
         const session = this.ensureSession(sessionId);
+        const existing = session.tools.get(itemId);
+        if (existing && isTerminalToolStatus(existing.status)) {
+          return;
+        }
         const key = `${sessionId}:${itemId}`;
         const prev = this.commandOutputs.get(key) ?? "";
         let next = prev + delta;
@@ -1411,7 +1781,6 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         }
         this.commandOutputs.set(key, next);
 
-        const existing = session.tools.get(itemId);
         const tool: ToolCallState = existing
           ? {
               ...existing,
@@ -1435,7 +1804,16 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       case "turn/started": {
         const sessionId = typeof params.threadId === "string" ? params.threadId : undefined;
         if (sessionId && isRecord(params.turn) && typeof params.turn.id === "string") {
-          this.activeTurnIds.set(sessionId, params.turn.id);
+          const turnId = params.turn.id;
+          if (!this.earlyCompletedTurns.has(`${sessionId}:${turnId}`)) {
+            this.addActiveTurnId(sessionId, turnId);
+            const hasPendingCancel = Array.from(this.pendingTurns.values()).some(
+              (w) => w.sessionId === sessionId && !w.settled && !w.turnId && w.cancelRequested,
+            );
+            if (hasPendingCancel) {
+              void this.interruptTurn(sessionId, turnId).catch(() => {});
+            }
+          }
         }
         break;
       }
@@ -1443,7 +1821,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       case "turn/completed": {
         const sessionId = typeof params.threadId === "string" ? params.threadId : undefined;
         if (sessionId && isRecord(params.turn) && typeof params.turn.id === "string") {
-          this.finishTurn(sessionId, params.turn as unknown as CodexTurn);
+          this.finishTurn(sessionId, params.turn as unknown as CodexTurn, true);
         }
         break;
       }
@@ -1570,21 +1948,66 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
 
       case "fileChange": {
         const changes = Array.isArray(item.changes) ? item.changes : [];
-        const locations: ToolCallLocation[] = changes
-          .filter((c) => typeof c.path === "string" && c.path.length > 0)
-          .map((c) => ({ path: c.path }));
-        const title =
-          locations.length === 1
-            ? locations[0].path
-            : locations.length > 1
-              ? `${locations.length} files`
-              : existing?.title ?? "file change";
+        const locations: ToolCallLocation[] = [];
         const diffBlocks: ToolCallContent[] = [];
+
         for (const c of changes) {
+          const filePath = typeof c.path === "string" && c.path.length > 0 ? c.path : undefined;
+          const kindObj = isRecord(c.kind) ? c.kind : undefined;
+          const rawKind =
+            typeof c.kind === "string"
+              ? c.kind
+              : typeof kindObj?.type === "string"
+                ? kindObj.type
+                : undefined;
+          const movePath =
+            kindObj && typeof kindObj.move_path === "string" && kindObj.move_path.length > 0
+              ? kindObj.move_path
+              : undefined;
+          const kindLabel = movePath ? "move" : rawKind;
+
+          if (filePath) {
+            locations.push({ path: filePath });
+          }
+          if (movePath && movePath !== filePath) {
+            locations.push({ path: movePath });
+          }
+
+          const headerPath =
+            filePath && movePath
+              ? `${filePath} -> ${movePath}`
+              : filePath ?? movePath ?? "file";
+          const header = kindLabel ? `${kindLabel} ${headerPath}` : headerPath;
+
           if (typeof c.diff === "string" && c.diff.length > 0) {
-            diffBlocks.push(textContent(c.diff));
+            const parsed = parseSimpleUnifiedDiff(c.diff);
+            if (parsed) {
+              const isPureAdd = rawKind === "add" && !parsed.hasDeletions && parsed.oldText === "";
+              diffBlocks.push({
+                type: "diff",
+                path: movePath ?? filePath ?? "file",
+                oldText: isPureAdd ? null : parsed.oldText,
+                newText: parsed.newText,
+              });
+              if (movePath && filePath && movePath !== filePath) {
+                diffBlocks.push(textContent(`diff -- ${header}`));
+              }
+            } else {
+              diffBlocks.push(textContent(`diff -- ${header}\n${c.diff}`));
+            }
+          } else if (movePath || rawKind === "delete" || rawKind === "add") {
+            diffBlocks.push(textContent(`diff -- ${header}`));
           }
         }
+
+        const title =
+          changes.length === 1 && locations.length > 0
+            ? locations.length === 2
+              ? `${locations[0].path} -> ${locations[1].path}`
+              : locations[0].path
+            : locations.length > 1
+              ? `${changes.length} files`
+              : existing?.title ?? "file change";
         const status = mapItemStatus(item.status, phase);
         return {
           toolCallId: id,
@@ -1698,6 +2121,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
 
   private async requestPermissionDecision(params: {
     sessionId: string;
+    turnId?: string;
     title: string;
     kind: string;
     toolCallId?: string;
@@ -1723,7 +2147,11 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         this.pendingPermissions.delete(id);
         resolve(choice);
       };
-      this.pendingPermissions.set(id, done);
+      this.pendingPermissions.set(id, {
+        sessionId: params.sessionId,
+        turnId: params.turnId,
+        resolve: done,
+      });
 
       const request: PermissionRequestEvent = {
         id,
@@ -1752,6 +2180,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     switch (method) {
       case "item/commandExecution/requestApproval": {
         const sessionId = typeof p.threadId === "string" ? p.threadId : "";
+        const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
         const title =
           (typeof p.command === "string" && p.command) ||
           (typeof p.reason === "string" && p.reason) ||
@@ -1760,6 +2189,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           typeof p.cwd === "string" && p.cwd ? [{ path: p.cwd }] : undefined;
         const choice = await this.requestPermissionDecision({
           sessionId,
+          turnId,
           title,
           kind: "execute",
           toolCallId: typeof p.itemId === "string" ? p.itemId : undefined,
@@ -1779,6 +2209,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
 
       case "item/fileChange/requestApproval": {
         const sessionId = typeof p.threadId === "string" ? p.threadId : "";
+        const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
         const grantRoot = typeof p.grantRoot === "string" ? p.grantRoot : undefined;
         const title =
           (typeof p.reason === "string" && p.reason) ||
@@ -1786,6 +2217,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
         const locations = grantRoot ? [{ path: grantRoot }] : undefined;
         const choice = await this.requestPermissionDecision({
           sessionId,
+          turnId,
           title,
           kind: "edit",
           toolCallId: typeof p.itemId === "string" ? p.itemId : undefined,
@@ -1805,6 +2237,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
 
       case "item/permissions/requestApproval": {
         const sessionId = typeof p.threadId === "string" ? p.threadId : "";
+        const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
         const title =
           (typeof p.reason === "string" && p.reason) ||
           "Grant additional permissions";
@@ -1812,6 +2245,7 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
           typeof p.cwd === "string" && p.cwd ? [{ path: p.cwd }] : undefined;
         const choice = await this.requestPermissionDecision({
           sessionId,
+          turnId,
           title,
           kind: "other",
           toolCallId: typeof p.itemId === "string" ? p.itemId : undefined,
@@ -1904,6 +2338,11 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
     this.closePromise = (async () => {
       this.cancelAllPermissions();
       this.rejectAllPending(new Error("CodexAppServerClient closed"));
+      this.commandOutputs.clear();
+      this.streamedAgentItems.clear();
+      this.streamedReasoningItems.clear();
+      this.earlyCompletedTurns.clear();
+      this.interruptedTurnIds.clear();
 
       const child = this.child;
       this.child = null;
@@ -1918,6 +2357,11 @@ export class CodexAppServerClient extends EventEmitter implements AgentDriver {
       }
 
       if (child.exitCode !== null || child.signalCode !== null) {
+        try {
+          signalChildProcess(child, "SIGTERM");
+        } catch {
+          // Best-effort cleanup of surviving grandchildren.
+        }
         return;
       }
 

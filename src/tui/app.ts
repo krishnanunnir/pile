@@ -345,6 +345,7 @@ export class PileApp {
   private tui: TuiMainScreen;
   private transcript: Container;
   private header: PlainLinesComponent;
+  private emptyHint: PlainLinesComponent;
   private statusContainer: Container;
   private permissionContainer: Container;
   private editor: Editor;
@@ -356,6 +357,7 @@ export class PileApp {
   private removeInputListener?: () => void;
   private stopped = false;
   private toolsExpanded = false;
+  private transcriptEmpty = true;
   private activeThought: ThoughtComponent | null = null;
   private activeMarkdown: Markdown | null = null;
   private activeMarkdownText = "";
@@ -365,6 +367,9 @@ export class PileApp {
   private lastCtrlCAt = 0;
   private turnToken = 0;
   private loadingSessionId: string | null = null;
+  private replayBuffer: AcpEvent[] | null = null;
+  private modeEventReceived = false;
+  private busyStartedAt?: number;
   private systemPromptAppend: string;
   private needsPromptPrefix: boolean;
   private promptPrefixPending: boolean;
@@ -398,6 +403,7 @@ export class PileApp {
     );
 
     this.header = new PlainLinesComponent((width) => this.renderHeader(width));
+    this.emptyHint = new PlainLinesComponent((width) => this.renderEmptyHint(width));
     this.transcript = new Container();
     this.statusContainer = new Container();
     this.permissionContainer = new Container();
@@ -429,6 +435,7 @@ export class PileApp {
     });
 
     this.tui.addChild(this.header);
+    this.tui.addChild(this.emptyHint);
     this.tui.addChild(this.transcript);
     this.tui.addChild(this.statusContainer);
     this.tui.addChild(this.permissionContainer);
@@ -467,7 +474,27 @@ export class PileApp {
       costCurrency: this.session.usage?.costCurrency,
       mode: this.session.currentModeId,
       busy: this.session.busy,
+      elapsedMs:
+        this.session.busy && this.busyStartedAt != null
+          ? Math.max(0, Date.now() - this.busyStartedAt)
+          : undefined,
     };
+  }
+
+  private renderEmptyHint(width: number): string[] {
+    if (!this.transcriptEmpty || width <= 0) return [];
+    const hint = this.theme.dim("Ask anything · / commands · @ files · Ctrl+O details");
+    return [visibleWidth(hint) > width ? truncateToWidth(hint, width, "…") : hint];
+  }
+
+  private addTranscriptChild(child: Component): void {
+    this.transcriptEmpty = false;
+    this.transcript.addChild(child);
+  }
+
+  private clearTranscriptView(): void {
+    this.transcript.clear();
+    this.transcriptEmpty = true;
   }
 
   private syncFooter(): void {
@@ -494,34 +521,56 @@ export class PileApp {
           ? `~${rawCwd.slice(home.length)}`
           : rawCwd;
     const skillsCount = this.compat.skills.length;
+    const agentsCount = this.compat.agents.length;
 
     const brand = `${this.theme.accent("◆")} ${this.theme.bold(this.theme.accent("pile"))} ${this.theme.dim("·")} ${this.theme.text(agentName + version)}`;
     const cwdPart = this.theme.dim(cwd);
     const modelPart = model ? this.theme.muted(model) : undefined;
     const modePart = mode ? this.theme.dim(`mode:${mode}`) : undefined;
-    const skillsPart =
-      skillsCount > 0
-        ? this.theme.dim(`[${skillsCount} skill${skillsCount === 1 ? "" : "s"}]`)
-        : undefined;
-    const helpPart = this.theme.dim("/help");
+    const skillsLabel =
+      skillsCount > 0 ? `[${skillsCount} skill${skillsCount === 1 ? "" : "s"}]` : undefined;
+    const agentsLabel =
+      agentsCount > 0 ? `${agentsCount} agent${agentsCount === 1 ? "" : "s"}` : undefined;
+    const countsText = [skillsLabel, agentsLabel].filter((p): p is string => Boolean(p)).join(" · ");
+    const rightCounts = countsText ? this.theme.dim(countsText) : undefined;
     const sep = this.theme.dim(" · ");
 
-    const candidates: Array<Array<string | undefined>> = [
-      [brand, cwdPart, modelPart, modePart, skillsPart, helpPart],
-      [brand, cwdPart, modelPart, modePart, skillsPart],
-      [brand, cwdPart, modelPart, modePart],
-      [brand, cwdPart, modelPart],
-      [brand, modelPart],
+    const leftCandidates: Array<Array<string | undefined>> = [
+      [brand, modelPart, cwdPart, modePart],
+      [brand, modelPart, cwdPart],
       [brand, cwdPart],
+      [brand, modelPart],
       [brand],
     ];
 
     let summary = brand;
-    for (const parts of candidates) {
-      const line = parts.filter((p): p is string => Boolean(p)).join(sep);
-      if (visibleWidth(line) <= width) {
-        summary = line;
-        break;
+    if (rightCounts) {
+      let matched = false;
+      for (const parts of leftCandidates) {
+        const left = parts.filter((p): p is string => Boolean(p)).join(sep);
+        const gap = width - visibleWidth(left) - visibleWidth(rightCounts);
+        if (gap >= 2) {
+          summary = `${left}${" ".repeat(gap)}${rightCounts}`;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        for (const parts of [...leftCandidates, [brand]]) {
+          const line = parts.filter((p): p is string => Boolean(p)).join(sep);
+          if (visibleWidth(line) <= width) {
+            summary = line;
+            break;
+          }
+        }
+      }
+    } else {
+      for (const parts of leftCandidates) {
+        const line = parts.filter((p): p is string => Boolean(p)).join(sep);
+        if (visibleWidth(line) <= width) {
+          summary = line;
+          break;
+        }
       }
     }
 
@@ -533,18 +582,22 @@ export class PileApp {
     const safe = sanitizeTerminalText(text, { multiline: true });
     if (!safe) return;
     const styled = () => this.theme[style](safe);
-    this.transcript.addChild(new PlainLinesComponent((width) => wrapLines(styled(), width)));
+    this.addTranscriptChild(new PlainLinesComponent((width) => wrapLines(styled(), width)));
     this.tui.requestRender();
   }
 
   private appendUserMessage(text: string): void {
     const safe = sanitizeTerminalText(text, { multiline: true });
     if (!safe) return;
-    this.transcript.addChild(
+    const needsLeadBlank = !this.transcriptEmpty;
+    this.addTranscriptChild(
       new PlainLinesComponent((width) => {
         const prefix = this.theme.accent("❯ ");
         const wrapped = wrapTextWithAnsi(safe, Math.max(1, width - 2));
-        return wrapped.map((line, i) => (i === 0 ? `${prefix}${this.theme.bold(line)}` : `  ${this.theme.bold(line)}`));
+        const body = wrapped.map((line, i) =>
+          i === 0 ? `${prefix}${this.theme.bold(line)}` : `  ${this.theme.bold(line)}`,
+        );
+        return needsLeadBlank ? ["", ...body] : body;
       }),
     );
     this.tui.requestRender();
@@ -581,6 +634,7 @@ export class PileApp {
 
   private setBusy(busy: boolean, message?: string): void {
     this.session.busy = busy;
+    this.busyStartedAt = busy ? Date.now() : undefined;
     this.editor.setPlaceholder(busy ? "Queue follow-up…" : undefined);
     if (busy) {
       this.statusContainer.clear();
@@ -622,6 +676,28 @@ export class PileApp {
   private handleAcpEvent(ev: AcpEvent): void {
     if (this.stopped) return;
 
+    // While /resume is awaiting loadSession(), buffer target-session replay events
+    // so a failed loadSession() leaves the previous transcript completely untouched.
+    if (this.replayBuffer !== null) {
+      if (
+        ev.type === "agent_chunk" ||
+        ev.type === "thought_chunk" ||
+        ev.type === "user_chunk" ||
+        ev.type === "tool_call" ||
+        ev.type === "usage" ||
+        ev.type === "mode" ||
+        ev.type === "config_options" ||
+        ev.type === "commands" ||
+        ev.type === "session_info" ||
+        ev.type === "notice"
+      ) {
+        if (this.matchesActiveSession(ev.sessionId)) {
+          this.replayBuffer.push(ev);
+        }
+        return;
+      }
+    }
+
     switch (ev.type) {
       case "agent_chunk": {
         if (!this.matchesActiveSession(ev.sessionId)) return;
@@ -637,7 +713,7 @@ export class PileApp {
             0,
             () => makeMarkdownTheme(() => this.theme),
           );
-          this.transcript.addChild(this.activeMarkdown);
+          this.addTranscriptChild(this.activeMarkdown);
         } else {
           this.activeMarkdownText += safe;
           this.activeMarkdown.setText(this.activeMarkdownText);
@@ -655,7 +731,7 @@ export class PileApp {
             () => this.theme,
             () => this.toolsExpanded,
           );
-          this.transcript.addChild(this.activeThought);
+          this.addTranscriptChild(this.activeThought);
         }
         this.activeThought.append(safe);
         this.tui.requestRender();
@@ -686,7 +762,7 @@ export class PileApp {
             () => this.toolsExpanded,
           );
           this.toolComponents.set(ev.tool.toolCallId, comp);
-          this.transcript.addChild(comp);
+          this.addTranscriptChild(comp);
         }
         this.tui.requestRender();
         break;
@@ -701,6 +777,7 @@ export class PileApp {
 
       case "mode": {
         if (!this.matchesActiveSession(ev.sessionId)) return;
+        this.modeEventReceived = true;
         this.session.currentModeId = ev.modeId;
         this.syncFooter();
         break;
@@ -753,6 +830,8 @@ export class PileApp {
         this.permissionQueue.push(ev.request);
         if (this.permissionQueue.length === 1) {
           this.permissionIndex = 0;
+          // Prevent any in-progress bracketed paste in Editor from wedging when modal steals focus.
+          (this.editor as { resetPaste?: () => void }).resetPaste?.();
         }
         this.stopTitleSpinner();
         this.tabTitle.setState("blocked");
@@ -769,6 +848,7 @@ export class PileApp {
       case "exit": {
         if (!this.stopped) {
           const detail = ev.signal ? `signal ${ev.signal}` : `code ${ev.code ?? 0}`;
+          this.endCurrentAssistantBlocks();
           this.drainPermissionQueue("agent exited");
           this.appendNotice(`agent exited (${detail})`, "warning");
           this.setBusy(false);
@@ -1256,10 +1336,13 @@ export class PileApp {
           return true;
         }
         try {
+          this.modeEventReceived = false;
           await this.client.setMode(this.session.sessionId, args);
-          this.session.currentModeId = args;
+          if (!this.modeEventReceived) {
+            this.session.currentModeId = args;
+          }
           this.syncFooter();
-          this.appendNotice(`mode set to ${args}`, "success");
+          this.appendNotice(`mode set to ${this.session.currentModeId ?? args}`, "success");
         } catch (err) {
           this.appendNotice(`failed to set mode: ${err instanceof Error ? err.message : String(err)}`, "error");
         }
@@ -1323,28 +1406,43 @@ export class PileApp {
           return true;
         }
         const caps = this.client.getCapabilities?.();
-        if (caps !== undefined && caps.loadSession === false) {
+        if (caps !== undefined && caps.loadSession !== true) {
           this.appendNotice("agent does not support resuming sessions", "warning");
           return true;
         }
 
         const prevSessionId = this.session.sessionId;
         const wasBusy = this.session.busy;
-        this.turnToken++;
-        if (wasBusy) {
-          await this.client.cancel(prevSessionId).catch(() => {});
-        }
-        this.drainPermissionQueue("resuming session");
-        this.setBusy(false);
-        this.toolComponents.clear();
-        this.transcript.clear();
-        this.endCurrentAssistantBlocks();
+        const buffered: AcpEvent[] = [];
         this.loadingSessionId = args;
+        this.replayBuffer = buffered;
         try {
-          const next = await this.client.loadSession({ sessionId: args, cwd: this.session.cwd });
+          const next = await this.client.loadSession({
+            sessionId: args,
+            cwd: this.session.cwd,
+            systemPromptAppend: this.systemPromptAppend || undefined,
+          });
+          this.replayBuffer = null;
+
+          this.turnToken++;
+          if (wasBusy) {
+            await this.client.cancel(prevSessionId).catch(() => {});
+          }
+          this.drainPermissionQueue("resuming session");
+          this.setBusy(false);
+          this.toolComponents.clear();
+          this.clearTranscriptView();
+          this.endCurrentAssistantBlocks();
           this.session = next;
           this.needsPromptPrefix = !this.client.supportsSystemPrompt();
           this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
+
+          // Replay buffered history events into the freshly cleared transcript.
+          for (const ev of buffered) {
+            this.handleAcpEvent(ev);
+          }
+          this.endCurrentAssistantBlocks();
+
           this.tabTitle = new TabTitleController(
             this.session.sessionId,
             sanitizeTerminalText(this.session.title ?? path.basename(this.session.cwd), {
@@ -1355,8 +1453,10 @@ export class PileApp {
           this.syncFooter();
           this.appendNotice(`resumed session ${next.sessionId}`, "success");
         } catch (err) {
+          this.replayBuffer = null;
           this.appendNotice(`resume failed: ${err instanceof Error ? err.message : String(err)}`, "error");
         } finally {
+          this.replayBuffer = null;
           this.loadingSessionId = null;
         }
         return true;
@@ -1366,20 +1466,20 @@ export class PileApp {
         try {
           const prevSessionId = this.session.sessionId;
           const wasBusy = this.session.busy;
+          if (wasBusy) {
+            await this.client.cancel(prevSessionId).catch(() => {});
+          }
           const next = await this.client.newSession({
             cwd: this.session.cwd,
             systemPromptAppend: this.systemPromptAppend || undefined,
           });
           this.turnToken++;
-          if (wasBusy) {
-            await this.client.cancel(prevSessionId).catch(() => {});
-          }
           this.drainPermissionQueue("new session");
           this.session = next;
           this.needsPromptPrefix = !this.client.supportsSystemPrompt();
           this.promptPrefixPending = Boolean(this.needsPromptPrefix && this.systemPromptAppend);
           this.toolComponents.clear();
-          this.transcript.clear();
+          this.clearTranscriptView();
           this.endCurrentAssistantBlocks();
           this.setBusy(false);
           this.tabTitle = new TabTitleController(
@@ -1482,7 +1582,7 @@ export class PileApp {
           return true;
         }
         const snapshot = Array.from(this.session.tools.values());
-        this.transcript.addChild(
+        this.addTranscriptChild(
           new PlainLinesComponent((width) => {
             const lines: string[] = [];
             for (const tool of snapshot) {
@@ -1504,7 +1604,7 @@ export class PileApp {
         return true;
 
       case "clear":
-        this.transcript.clear();
+        this.clearTranscriptView();
         this.toolComponents.clear();
         this.endCurrentAssistantBlocks();
         this.tui.requestRender();
@@ -1530,6 +1630,7 @@ export class PileApp {
   }
 
   async start(): Promise<void> {
+    if (this.stopped) return;
     this.tabTitle.write();
     this.tui.start();
     // Kick off non-blocking file index warm-up if empty

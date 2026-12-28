@@ -18,9 +18,12 @@ const FE_ESC_PATTERN = /\x1b[@-Z\\-_]/g;
 // Remaining C0 controls (except \t=0x09 and \n=0x0A), DEL (0x7F), and C1 controls (0x80..0x9F).
 const CONTROL_EXCEPT_TAB_NL_PATTERN = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
-// Single-pass tokenizer matching terminated ANSI sequences (for width, truncate, wrap).
+// Single-pass tokenizer matching ANSI sequences (including unterminated trailing sequences at EOF).
 const ANSI_TOKEN_RE =
-  /(\x1b\]8;[^;\x07\x1b\x9c]*;[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x9d8;[^;\x07\x1b\x9c]*;[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c)|(?:\x1b[P_^X]|[\x90\x9f\x9e\x98])[\s\S]*?(?:\x1b\\|\x9c)|\x1b[@-Z\\-_])/g;
+  /(\x1b\]8;[^;\x07\x1b\x9c]*;[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|\x9d8;[^;\x07\x1b\x9c]*;[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|$)|(?:\x1b[P_^X]|[\x90\x9f\x9e\x98])[\s\S]*?(?:\x1b\\|\x9c|$)|\x1b[@-Z\\-_])/g;
+
+// Bidi embedding/override/isolate formatting characters (Trojan Source / spoofing).
+const BIDI_OVERRIDE_PATTERN = /[\u202a-\u202e\u2066-\u2069]/g;
 
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]*$/;
 const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
@@ -57,7 +60,7 @@ export function sanitizeControl(
   const multiline = opts?.multiline ?? false;
   const tabWidth = Math.max(0, Math.floor(opts?.tabWidth ?? 2));
   let out = input.replace(/\r\n?/g, "\n");
-  out = stripTerminalSequences(out);
+  out = stripTerminalSequences(out).replace(BIDI_OVERRIDE_PATTERN, "");
   if (out.includes("\t")) {
     out = out.replace(/\t/g, " ".repeat(tabWidth));
   }
@@ -169,8 +172,9 @@ function graphemeWidth(grapheme: string): number {
   // Combining keycap sequences like 1️⃣, #️⃣
   if (hasKeycap) return 2;
 
-  // Regional indicator flag pairs like 🇺🇸
+  // Regional indicator flag pairs like 🇺🇸 (width 2) vs unpaired indicator like 🇺 (width 1)
   if (regionalCount >= 2) return 2;
+  if (regionalCount === 1) return 1;
 
   // Explicit VS15 text presentation selector forces width 1 (e.g. ❤︎)
   if (hasVS15 && !hasVS16) return 1;
@@ -414,6 +418,9 @@ class AnsiStyleTracker {
         if (mode === 5 && i + 2 < parts.length) {
           consumed = `${part};${parts[i + 1]};${parts[i + 2]}`;
           i += 2;
+        } else if (mode === 2 && parts[i + 2] === "" && i + 5 < parts.length) {
+          consumed = `${part};${parts[i + 1]};${parts[i + 2]};${parts[i + 3]};${parts[i + 4]};${parts[i + 5]}`;
+          i += 5;
         } else if (mode === 2 && i + 4 < parts.length) {
           consumed = `${part};${parts[i + 1]};${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}`;
           i += 4;
@@ -498,7 +505,7 @@ function tokenizeAnsi(str: string): Token[] {
  * SGR sequences, closing open styles/hyperlinks, and never splitting a grapheme.
  */
 export function truncateToWidth(str: string, maxWidth: number, ellipsis = "…"): string {
-  const limit = Math.max(0, Math.floor(maxWidth));
+  const limit = Number.isFinite(maxWidth) ? Math.max(0, Math.floor(maxWidth)) : 0;
   if (limit === 0 || !str) return "";
   if (visibleWidth(str) <= limit) return str;
 
@@ -565,7 +572,7 @@ function isWhitespaceGrapheme(value: string): boolean {
  * closed at line end and reopened on the following line.
  */
 export function wrapTextWithAnsi(str: string, width: number): string[] {
-  const maxWidth = Math.max(1, Math.floor(width));
+  const maxWidth = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : 1;
   if (str === "") return [""];
 
   const hardLines = str.replace(/\r\n?/g, "\n").split("\n");

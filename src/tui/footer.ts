@@ -18,6 +18,7 @@ export interface FooterInfo {
   costCurrency?: string;
   mode?: string;
   busy?: boolean;
+  elapsedMs?: number;
 }
 
 type GitStatusResult =
@@ -148,9 +149,19 @@ function joinParts(parts: string[], theme: ThemeFns): string {
   return parts.join(theme.dim(" · "));
 }
 
+function formatBusyElapsed(ms?: number): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 1000) return "busy";
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.floor(totalSec % 60);
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
 /**
- * Render the single-line `minimal-footer`:
- * `● ready · folder · branch* · agent/model · thinking · ctx % · cost`
+ * Render the single-line balanced footer:
+ * Left:  `● ready · folder · branch* · agent/model · thinking · ctx %`
+ * Right: `$cost · Ctrl+O · /help`
  * Gracefully drops lowest-priority segments on narrow widths,
  * guaranteeing `visibleWidth(line) <= Math.max(0, width)`.
  */
@@ -158,7 +169,7 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
   if (width <= 0) return "";
 
   const cue = info.busy
-    ? `${theme.accent("⠋")} ${theme.dim("busy")}`
+    ? `${theme.accent("⠋")} ${theme.dim(formatBusyElapsed(info.elapsedMs))}`
     : `${theme.success("●")} ${theme.dim("ready")}`;
   const folder = theme.muted(formatFolder(info.cwd));
   const branch = info.branch
@@ -175,9 +186,35 @@ export function renderFooterLine(info: FooterInfo, theme: ThemeFns, width: numbe
   const formattedCost =
     info.costAmount != null ? formatCost(info.costAmount, info.costCurrency) : undefined;
   const cost = formattedCost !== undefined ? theme.dim(formattedCost) : undefined;
+  const hint = theme.dim("Ctrl+O · /help");
+
+  const leftFull = [cue, folder, branch, agentModel, thinking, ctx].filter(
+    (item): item is string => Boolean(item),
+  );
+  const leftNoThinking = [cue, folder, branch, agentModel, ctx].filter(
+    (item): item is string => Boolean(item),
+  );
+
+  // Balanced two-column layouts for wide/medium terminals
+  const balancedPairs: Array<{ left: string[]; right: string[] }> = [
+    { left: leftFull, right: cost ? [cost, hint] : [hint] },
+    { left: leftFull, right: cost ? [cost] : [] },
+    { left: leftNoThinking, right: cost ? [cost, hint] : [hint] },
+    { left: leftNoThinking, right: cost ? [cost] : [] },
+  ];
+
+  for (const pair of balancedPairs) {
+    if (pair.right.length === 0) continue;
+    const leftStr = joinParts(pair.left, theme);
+    const rightStr = joinParts(pair.right, theme);
+    const gap = width - visibleWidth(leftStr) - visibleWidth(rightStr);
+    if (gap >= 2) {
+      return `${leftStr}${" ".repeat(gap)}${rightStr}`;
+    }
+  }
 
   const candidates: Array<Array<string | undefined>> = [
-    // Full
+    // Full single-line
     [cue, folder, branch, agentModel, thinking, ctx, cost],
     // Drop cost
     [cue, folder, branch, agentModel, thinking, ctx],

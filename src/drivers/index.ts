@@ -23,10 +23,13 @@ export async function createAgentDriver(
       const { ClaudeStreamClient } = await import("./claude.js");
       return new ClaudeStreamClient(agent, sandbox, opts);
     }
-    case "acp":
-    default: {
+    case undefined:
+    case "acp": {
       const { AcpClient } = await import("../acp/client.js");
       return new AcpClient(agent, sandbox, opts);
+    }
+    default: {
+      throw new Error(`Unknown agent protocol "${String(agent.protocol)}"`);
     }
   }
 }
